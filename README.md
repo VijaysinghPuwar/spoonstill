@@ -164,8 +164,11 @@ is additionally cross-compiled for `x86_64-pc-windows-msvc` before a tag is cut
 `ffmpeg-findings.md` §13 is the first set of numbers in this project that is not
 macOS.
 
-The **40 `make gates` checks now run on Windows too** ([D-176](decisions.md)):
-M2 is 24/24 there under Git Bash. One M1 gate is the exception and says so when
+The **40 `make gates` checks are written to run on Windows too**
+([D-176](decisions.md)): M2 was 23/23 there under Git Bash when that was
+measured. The one added since — a caption changing on its narration's pauses,
+[D-214](decisions.md) — has been run on macOS only, and says nothing about
+Windows until somebody runs it there. One M1 gate is the exception and says so when
 it skips — cancellation is a console event on Windows and the harness has no way
 to send one, so that assertion stays macOS's. If you are the first person to hit something,
 an [issue](https://github.com/VijaysinghPuwar/spoonstill/issues) with
