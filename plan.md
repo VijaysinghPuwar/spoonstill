@@ -708,6 +708,11 @@ position.
   certificate. Both cost money and lead time; budget them at M0, not here.
 - Auto-update via the Tauri updater with signing keys configured and insecure
   transport rejected in release builds.
+  > **Done ahead of the rest of M5, 2026-11-30 (D-218).** It did not need the
+  > operating system's certificates: the updater's signature is this project's
+  > own key. The exit gate below — *an update is offered, downloaded, verified,
+  > and installed* — is `scripts/update-e2e.py`, on macOS and Windows, on every
+  > push. Every other line of this milestone is still open.
 - Third-party licence manifest generated at build time, covering every crate
   and npm package, plus the FFmpeg notice.
 - Windows first-class (D-071), including a Windows CI runner and the full

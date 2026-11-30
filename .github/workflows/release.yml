@@ -9,6 +9,13 @@ name: release
 # These are *unsigned preview* builds. Signing, notarization and a bundled
 # LGPL FFmpeg are M5 (D-062) — until then the README tells the operator why
 # Gatekeeper and SmartScreen object, and the installers use the system FFmpeg.
+#
+# "Unsigned" there means the operating system's code signing. The window's own
+# updates **are** signed (D-218), with a key that belongs to this project and
+# costs nothing: the two `TAURI_SIGNING_*` secrets, used by one step of one job
+# below and by nothing else. An installed copy trusts that key and no other,
+# so a release built without it is a release no copy will install — which is
+# why the publish job verifies every signature before anything is undrafted.
 
 on:
   push:
@@ -129,9 +136,9 @@ jobs:
 
           ## Opening it the first time
 
-          These are preview builds — unsigned, un-notarized, no updater. macOS
-          marks anything downloaded through a browser as quarantined, and for
-          an unsigned app it shows:
+          These are preview builds — unsigned and un-notarized. macOS marks
+          anything downloaded through a browser as quarantined, and for an
+          unsigned app it shows:
 
           > **"spoonstill" Not Opened** — Apple could not verify "spoonstill"
           > is free of malware... **[Move to Trash] [Done]**
@@ -156,6 +163,14 @@ jobs:
           installers refuse to install anything that does not match its line.
           You do not need to do anything with it — it is there so the install
           can check itself, and so you can, if you want to.
+
+          ## After this one, it updates itself
+
+          From 0.1.30 the app looks for a newer version when it opens and
+          offers it: **Update now** or **Later**, and **Settings > Updates**
+          any time. Each update is checked against this project's signature
+          before it is installed. The two `updater` files below are what the
+          app reads to do that — they are not for downloading by hand.
           NOTES
           )"
 
@@ -304,10 +319,15 @@ jobs:
           # One .dmg that runs on both Macs, rather than asking the operator
           # which processor they have. Tauri lipos the two slices together, so
           # the arm64 runner produces the whole thing.
+          #
+          # `app` is named as well as `dmg` (D-218): the archive an installed
+          # copy updates from is made from the `.app`, and only when the `.app`
+          # is a bundle that was asked for rather than a step on the way to the
+          # disk image.
           - os: macos-15
             target: universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             rust-targets: x86_64-pc-windows-msvc
@@ -342,20 +362,29 @@ jobs:
         # `-y` *is* `--no-confirm`; binstall rejects the pair as one argument twice.
         # An exact version, not a range (D-125). `^2` resolves at release
         # time, so two tags cut a week apart could bundle with two different
-        # CLIs and nothing would record which. 2.11.4 is the current stable and
-        # matches the `tauri` crate `Cargo.lock` pins at 2.11.5.
+        # CLIs and nothing would record which. 2.12.6 is the release that
+        # shipped with the `tauri` crate `Cargo.lock` pins at 2.12.7 (D-218),
+        # and the first line whose signatures name the version they are for.
         #
         # `--locked` because binstall falls back to compiling from source when
         # it cannot fetch a prebuilt binary, and without it that build takes
         # whatever versions of tauri-cli's dependencies resolved that day:
         # v0.1.18's macOS leg failed with `missing field bundle_vc_runtime in
         # WindowsSettings` an hour after v0.1.17's built (D-197).
-        run: cargo binstall --no-confirm --locked tauri-cli --version '=2.11.4'
+        run: cargo binstall --no-confirm --locked tauri-cli --version '=2.12.6'
 
       - name: Bundle
         # `--locked` for the same reason the CLI job has it: a release is built
         # from the dependency versions that were tested, not from whatever
         # resolved this morning (D-125).
+        #
+        # The only step that is handed the update signing key (D-218), and it
+        # is handed to the bundler, which signs what it has just built with
+        # the version it built. A tag pushed without the secrets fails here
+        # rather than publishing installers no installed copy will accept.
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: >
           cargo tauri build --target ${{ matrix.target }}
           --bundles ${{ matrix.bundles }} -- --locked
@@ -369,14 +398,37 @@ jobs:
           # carries a version the tag already states and an architecture nobody
           # chose. Renamed on the way out (D-098): the person downloading is
           # choosing an operating system, so the file is named after one.
-          find "target/${{ matrix.target }}/release/bundle" -type f -name '*.dmg' \
+          bundle="target/${{ matrix.target }}/release/bundle"
+          find "$bundle" -type f -name '*.dmg' \
                -exec cp {} "$out/spoonstill-macOS.dmg" \;
-          find "target/${{ matrix.target }}/release/bundle" -type f -name '*-setup.exe' \
+          find "$bundle" -type f -name '*-setup.exe' \
                -exec cp {} "$out/spoonstill-Windows-Installer.exe" \;
+          # What an installed copy updates from, and the signature it checks
+          # (D-218). On Windows that is the installer itself, so it is one file
+          # with two uses and only its signature is new. On macOS it is the
+          # `.app` in a tarball, named for what reads it: nobody downloads this
+          # by hand, and a name beginning `spoonstill-macOS` beside the `.dmg`
+          # would be a second thing to click.
+          find "$bundle" -type f -name '*-setup.exe.sig' \
+               -exec cp {} "$out/spoonstill-Windows-Installer.exe.sig" \;
+          find "$bundle" -type f -name '*.app.tar.gz' \
+               -exec cp {} "$out/updater-macOS.app.tar.gz" \;
+          find "$bundle" -type f -name '*.app.tar.gz.sig' \
+               -exec cp {} "$out/updater-macOS.app.tar.gz.sig" \;
           ls -1 "$out" | grep . || { echo "::error::the bundler produced nothing"; exit 1; }
+          # A bundle with no signature is the failure this cannot be allowed
+          # to upload: the publish gate would catch it by name, twenty minutes
+          # later, and this is where the reason is.
+          compgen -G "$out/*.sig" > /dev/null \
+            || { echo "::error::the bundler signed nothing — is createUpdaterArtifacts still on, and are the TAURI_SIGNING_* secrets set?"; exit 1; }
           cd "$out"
           sum() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1"; else sha256sum "$1"; fi; }
-          for f in *; do sum "$f" > "$f.sha256"; done
+          # A checksum for everything that is downloaded, and not for the
+          # signatures: those are folded into `updater.json` by the publish
+          # job and never reach the finished page.
+          for f in *; do
+            case "$f" in *.sig) ;; *) sum "$f" > "$f.sha256" ;; esac
+          done
           ls -l
 
       - name: Upload
@@ -393,7 +445,21 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      # At the tag, not at whatever branch a manual run was started from: this
+      # job reads the update key's public half out of `tauri.conf.json` and the
+      # release's notes out of the tag (D-218), and both have to be the ones
+      # the binaries were built from.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.draft.outputs.tag }}
+
+      # The reference implementation of the signature format, from the
+      # distribution's own archive. A second implementation on purpose: the
+      # app verifies with a Rust crate, and a gate that asked the same code
+      # the same question would agree with it about a bug they shared.
+      - name: Install minisign
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+
       - name: Undraft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -419,11 +485,13 @@ jobs:
           # construct, and a test in the workspace asserts they still agree.
           #
           # This is what the build jobs upload. It is **not** what the finished
-          # release shows: the five `.sha256` files are folded into one
-          # `SHA256SUMS.txt` below and then deleted (D-133).
+          # release shows: the `.sha256` files are folded into one
+          # `SHA256SUMS.txt` below and then deleted (D-133), and the two `.sig`
+          # files are folded into `updater.json` and deleted too (D-218).
           expected=$(cat <<'NAMES'
           spoonstill-Windows-Installer.exe
           spoonstill-Windows-Installer.exe.sha256
+          spoonstill-Windows-Installer.exe.sig
           spoonstill-macOS.dmg
           spoonstill-macOS.dmg.sha256
           still-Windows.zip
@@ -432,6 +500,9 @@ jobs:
           still-macOS-AppleSilicon.tar.gz.sha256
           still-macOS-Intel.tar.gz
           still-macOS-Intel.tar.gz.sha256
+          updater-macOS.app.tar.gz
+          updater-macOS.app.tar.gz.sha256
+          updater-macOS.app.tar.gz.sig
           NAMES
           )
           expected=$(echo "$expected" | sed 's/^ *//' | grep . | sort)
@@ -460,6 +531,34 @@ jobs:
           for sum in *.sha256; do
             sha256sum -c "$sum"
           done
+
+          # Every update signature verified against the key the app was built
+          # with, **and against the version in the tag**, before anyone can be
+          # offered either (D-218). A checksum says the upload arrived whole;
+          # only this says an installed copy will accept it. The three ways it
+          # fails are each a release that publishes cleanly and that no copy
+          # can install: built with the wrong key, built without the version
+          # in its signature, or built from a tree whose public key is not the
+          # one in the field.
+          #
+          # The `.sig` the bundler writes and the `pubkey` in the config are
+          # each a minisign file, base64'd once more so it can sit in JSON.
+          conf="$GITHUB_WORKSPACE/apps/desktop/tauri.conf.json"
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"]["updater"]["pubkey"])' "$conf" \
+            | base64 -d > update.pub
+          for artifact in updater-macOS.app.tar.gz spoonstill-Windows-Installer.exe; do
+            base64 -d < "$artifact.sig" > "$artifact.minisig"
+            minisign -V -p update.pub -m "$artifact" -x "$artifact.minisig"
+            # The trusted comment is covered by the signature just verified, so
+            # it is evidence now and was only a claim before.
+            signed=$(sed -n 's/^trusted comment: //p' "$artifact.minisig" | tr '\t' '\n' | sed -n 's/^version://p')
+            if [ "$signed" != "${TAG#v}" ]; then
+              echo "::error::$artifact is signed for version '${signed:-none}', and the tag is ${TAG#v} — an installed copy would refuse it (requireSignedVersion)"
+              exit 1
+            fi
+            echo "$artifact: signature good, signed for $signed"
+          done
+          rm -f update.pub ./*.minisig
 
           # One checksum file, not five beside five downloads (D-133). The
           # release page is read by someone choosing which file to click, and
@@ -491,15 +590,31 @@ jobs:
           cat SHA256SUMS.txt
           gh release upload "$TAG" SHA256SUMS.txt --clobber
 
-          # And then the twins go, so the finished page is five downloads and
-          # one list. Deleted only after SHA256SUMS.txt is up: a failure
-          # between the two leaves a release with too many checksums rather
-          # than none.
-          for sum in *.sha256; do
-            gh release delete-asset "$TAG" "$sum" --yes
+          # What an installed copy reads to find this release (D-218): the
+          # version, what to say about it, and for each kind of machine where
+          # the file is and what its signature is. Written by a script in the
+          # tree so that a test can run the same code on a made-up release —
+          # this YAML is checked by nobody until a tag is cut.
+          #
+          # The notes are the tag's own message: what the tag says is what the
+          # dialog shows. Fetched by name, because a checkout leaves an
+          # annotated tag as a bare pointer to its commit.
+          git -C "$GITHUB_WORKSPACE" fetch --quiet --force --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          git -C "$GITHUB_WORKSPACE" for-each-ref --format='%(contents)' "refs/tags/$TAG" > notes.txt
+          python3 "$GITHUB_WORKSPACE/scripts/updater-manifest.py" \
+            --tag "$TAG" --repo "$GH_REPO" --notes notes.txt --assets . > updater.json
+          cat updater.json
+          gh release upload "$TAG" updater.json --clobber
+
+          # And then the twins go, so the finished page is five downloads, one
+          # list, and the two files the app reads. Deleted only after
+          # SHA256SUMS.txt and updater.json are up: a failure between leaves a
+          # release with too many files rather than too few.
+          for twin in *.sha256 *.sig; do
+            gh release delete-asset "$TAG" "$twin" --yes
           done
 
-          echo "5 assets and one SHA256SUMS.txt, every checksum verified"
+          echo "5 downloads, one SHA256SUMS.txt, and what the updater reads — every checksum and both signatures verified"
 
           # `--latest` is conditional, because this workflow runs for whatever
           # tag was pushed and an old tag can be pushed again. It was: a

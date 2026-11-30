@@ -8,6 +8,10 @@
 //! would then be able to do something the shell cannot (or the reverse, which
 //! is worse).
 //!
+//! One stated exception: the `update_*` commands and `open_releases` act on
+//! this shell's own bundle rather than on a film (D-218), and `update.rs` says
+//! why that is not a question the command line could answer differently.
+//!
 //! ## What the frontend is allowed to do
 //!
 //! It passes **folders and files the operator picked** into a Rust command and
@@ -32,6 +36,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![warn(missing_docs)]
+
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -684,7 +690,8 @@ struct IngestView {
     skipped: Vec<String>,
     /// The one-line summary.
     summary: String,
-    /// Recordings and scripts with no photo to pair with.
+    /// Recordings and scripts with no photo to pair with, in the drop or
+    /// among the scenes already in the project (D-217).
     orphans: usize,
 }
 
@@ -1434,7 +1441,17 @@ async fn add_media(
 ) -> Result<IngestView, String> {
     let named = PathBuf::from(&root);
     let outcome = add_media_inner(&session, root, files).await;
-    journalled("add_media", Some(&named), outcome)
+    // What the drop did, not only that it finished (D-217). The report that
+    // led there was read back from this log, and its one `add_media` row said
+    // "window command finished" and nothing else — not how many files, of
+    // what kind, or where they went. The summary is counts and scene numbers;
+    // it holds no file name and none of a narration's words (D-194).
+    let said = outcome
+        .as_ref()
+        .map(|view| view.summary.clone())
+        .map_err(String::clone);
+    let _ = journalled_said("add_media", Some(&named), said);
+    outcome
 }
 
 async fn add_media_inner(
@@ -2425,6 +2442,104 @@ fn cancel_render(active: State<'_, Active>) -> Result<bool, String> {
     }
 }
 
+/// Ask whether a newer version has been published (D-218).
+///
+/// Takes no argument: where to ask, and whose signature to trust, are compiled
+/// in. Always answers — "could not ask" is a view with a `problem` in it and a
+/// time to ask again, because the page has to draw that too — and the outcome
+/// is written down either way.
+#[tauri::command]
+async fn update_check(
+    app: tauri::AppHandle,
+    updates: State<'_, update::Updates>,
+) -> Result<update::UpdateView, String> {
+    let view = update::check(&app, &updates).await;
+    let _ = journalled_said("update_check", None, view.said());
+    Ok(view)
+}
+
+/// "Later": leave the dialog down for a day for this version (D-218).
+#[tauri::command]
+fn update_later(updates: State<'_, update::Updates>) {
+    updates.later();
+}
+
+/// Install the version the last check found, and start it (D-218).
+///
+/// **Takes no argument**, for `open_film`'s reason: there is nothing here for a
+/// page to point somewhere else. What is installed is the release the check
+/// found, and only after its signature has been verified against the key this
+/// build was compiled with.
+///
+/// Refused while a render is running. Installing ends this process, and a
+/// render that has been going for two hours is not something to end on behalf
+/// of a dialog — the refusal is here, in Rust, beside the render slot, rather
+/// than left to a button the page is trusted to have disabled.
+#[tauri::command]
+async fn update_install(
+    app: tauri::AppHandle,
+    updates: State<'_, update::Updates>,
+    active: State<'_, Active>,
+    on_progress: Channel<update::Progress>,
+) -> Result<(), update::Failure> {
+    let outcome = update_install_inner(&updates, &active, on_progress).await;
+    let _ = journalled(
+        "update_install",
+        None,
+        outcome.clone().map_err(|failure| failure.said),
+    );
+    if outcome.is_ok() {
+        // The new version is where the old one was; this process is still the
+        // old one. Windows never reaches here — its installer has already
+        // ended this process and starts the new one itself.
+        app.restart();
+    }
+    outcome
+}
+
+async fn update_install_inner(
+    updates: &update::Updates,
+    active: &Active,
+    on_progress: Channel<update::Progress>,
+) -> Result<(), update::Failure> {
+    // A poisoned lock is read as "a render may be running": the cautious
+    // answer, to a question whose wrong answer ends somebody's render.
+    let rendering = active.0.lock().map_or(true, |slot| slot.is_some());
+    if rendering {
+        return Err(update::Failure::refused(
+            "A render is running, and installing would end it. Update when it has finished \
+             — or stop it first.",
+        ));
+    }
+    update::install(
+        updates,
+        |progress| {
+            let _ = on_progress.send(progress);
+        },
+        |what| {
+            spoonstill_app::Journal::for_surface(None)
+                .record(&Event::info("update_install", what.to_owned()));
+        },
+    )
+    .await
+}
+
+/// Open the page a build can be downloaded from by hand (D-218).
+///
+/// The way out when an update cannot install itself. The address is a
+/// constant in Rust: the page asks for "the downloads page" and cannot say
+/// which page that is.
+#[tauri::command]
+fn open_releases(app: tauri::AppHandle) -> Result<(), String> {
+    journalled(
+        "open_releases",
+        None,
+        app.opener()
+            .open_url(update::RELEASES_PAGE, None::<&str>)
+            .map_err(|e| e.to_string()),
+    )
+}
+
 /// The project named on the command line, if there was one.
 ///
 /// `spoonstill-desktop /path/to/film` opens that folder at startup — which is
@@ -2541,8 +2656,12 @@ fn main() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // D-218. Registered for its Rust API only: the page is granted none of
+        // this plugin's own commands (see `update.rs`).
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Active::default())
         .manage(Session::default())
+        .manage(update::Updates::default())
         // Closing the window during a render asks it to stop, the same way the
         // Cancel button does (D-115). Without this the process simply ended
         // mid-encode: the CLI has had a signal ladder since D-045 and the
@@ -2619,7 +2738,11 @@ fn main() {
             render_project,
             cancel_render,
             open_film,
-            reveal_project
+            reveal_project,
+            update_check,
+            update_later,
+            update_install,
+            open_releases
         ])
         .run(tauri::generate_context!())
         .expect("the spoonstill window could not start");
@@ -2922,6 +3045,116 @@ mod tests {
             PathBuf::from(&root)
         );
         assert!(project_root(&session, &elsewhere.display().to_string()).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-218. An update is not installed over a running render.
+    ///
+    /// Installing ends this process. A render that has been going for two
+    /// hours is ended with it, and the refusal therefore lives beside the
+    /// render slot rather than in a button the page is trusted to have
+    /// disabled. The refusal also has to come **before** the question of
+    /// whether there is anything to install — with a render running, "nothing
+    /// to install" would be the wrong thing to have said.
+    #[test]
+    fn an_update_is_not_installed_over_a_running_render() {
+        let updates = update::Updates::default();
+        let progress = || Channel::<update::Progress>::new(|_| Ok(()));
+
+        let rendering = Active::default();
+        let _claim = ActiveRender::claim(&rendering, Cancel::new()).expect("a render starts");
+        let refused =
+            tauri::async_runtime::block_on(update_install_inner(&updates, &rendering, progress()))
+                .expect_err("an install during a render");
+        assert!(
+            refused.said.contains("A render is running"),
+            "{}",
+            refused.said
+        );
+        assert!(
+            !refused.by_hand,
+            "the downloads page is not the answer to a render"
+        );
+
+        // With nothing rendering it gets as far as the next question, which
+        // here is that no check has found anything.
+        let idle = Active::default();
+        let refused =
+            tauri::async_runtime::block_on(update_install_inner(&updates, &idle, progress()))
+                .expect_err("nothing was found to install");
+        assert!(
+            refused.said.contains("no newer version"),
+            "{}",
+            refused.said
+        );
+    }
+
+    /// D-217, the reported sequence through the window's own command, with
+    /// only the webview left out: the pictures first, then the narration that
+    /// was already recorded and the lines that were already written.
+    ///
+    /// On 2026-11-29 that ended with 280 scenes marked SILENT and nothing in
+    /// the window to say why, because the second and third drops found "no
+    /// photo to pair with" — the photographs were already in the project and
+    /// pairing only looked inside the drop.
+    #[test]
+    fn narration_added_after_the_pictures_reaches_their_scenes() {
+        let dir = std::env::temp_dir().join(format!("spoonstill-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let session = Session::default();
+        let root = tauri::async_runtime::block_on(create_project_inner(
+            &session,
+            dir.join("Samir").display().to_string(),
+        ))
+        .expect("the folder is made");
+        let project = PathBuf::from(&root);
+
+        // The reporter's own layout: pictures counted `1.jpg`, recordings and
+        // lines counted `001.mp3` and `001.txt`, each kind in its own folder.
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("scratch");
+            std::fs::write(&path, bytes).expect("scratch");
+            path.display().to_string()
+        };
+        let add = |files: Vec<String>| {
+            tauri::async_runtime::block_on(add_media_inner(&session, root.clone(), files))
+                .expect("the drop")
+        };
+
+        let pictures = add(vec![
+            file("image 1-5/1.jpg", b"j"),
+            file("image 1-5/2.jpg", b"j"),
+        ]);
+        assert_eq!(pictures.rows.len(), 2);
+
+        // A whole folder, the way it is dropped — `.DS_Store` and all.
+        file("Audio 1-5/001.mp3", b"first");
+        file("Audio 1-5/002.mp3", b"second");
+        file("Audio 1-5/.DS_Store", b"finder");
+        let recordings = add(vec![dir.join("Audio 1-5").display().to_string()]);
+        assert_eq!(recordings.orphans, 0, "{}", recordings.summary);
+        assert_eq!(
+            recordings.summary,
+            "2 recordings added to the scenes they are named for, 1 skipped"
+        );
+        assert_eq!(
+            std::fs::read(project.join("002.mp3")).expect("on scene 002"),
+            b"second"
+        );
+
+        // And picked in the dialog, which hands over files rather than a folder.
+        let lines = add(vec![
+            file("ch 1-5/001.txt", b"one"),
+            file("ch 1-5/002.txt", b"two"),
+        ]);
+        assert_eq!(lines.orphans, 0, "{}", lines.summary);
+        assert_eq!(
+            lines.summary,
+            "2 captions added to the scenes they are named for"
+        );
+        assert!(project.join("001.txt").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

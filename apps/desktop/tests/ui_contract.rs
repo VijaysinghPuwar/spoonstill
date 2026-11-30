@@ -1226,3 +1226,221 @@ fn the_render_screen_recognises_the_stale_tool_sentence() {
         "the render failure path no longer offers the update"
     );
 }
+
+/// D-219. A scene with a recording shows what the recording says, and that
+/// can be written.
+///
+/// Reported 2026-11-30: *"when i insert the audio i do not have any option to
+/// import txt because of that the subtitle can not be generated"*. The words
+/// had been imported — the log says 280 of them — and the grid then drew the
+/// recording's file name in their place, in a cell that could not be opened.
+/// A caption is the only thing a subtitle is made of (D-106), so a film
+/// narrated by its author had no way to be captioned from this window.
+///
+/// Three properties, because each alone leaves the defect in place: the words
+/// are drawn, the cell opens, and the editor opens on the words that are there
+/// rather than on an empty line that would erase them when saved.
+#[test]
+fn a_recorded_scenes_words_are_shown_and_can_be_written() {
+    let js = code_only(&read("app.js"));
+
+    let branch = js
+        .split("} else if (scene.source === \"file\") {")
+        .nth(1)
+        .and_then(|rest| rest.split("} else if (scene.narration) {").next())
+        .expect("the grid's branch for a scene with a recording");
+    assert!(
+        branch.contains("cell.textContent = scene.caption"),
+        "a scene with a recording no longer shows its words in the grid — the \
+         operator imports 280 captions and sees 280 file names"
+    );
+
+    assert!(
+        !js.contains("scene.source !== \"file\" && project.convention"),
+        "the narration cell is closed again for a scene with a recording, so \
+         its caption cannot be written or corrected"
+    );
+    assert!(
+        js.contains("const before = recorded ? scene.caption : scene.narration;"),
+        "the editor no longer opens on a recorded scene's caption — it would \
+         open empty over words that exist, and saving it would delete them"
+    );
+}
+
+/// The page's own half of the updater, between its two section rules, with
+/// the comments taken out.
+///
+/// Cut from the file as written and *then* stripped: the rules it is cut
+/// between are themselves comments.
+fn updates_section() -> String {
+    let js = read("app.js");
+    let section = js
+        .split("// ------------------------------------------------------------------ updates")
+        .nth(1)
+        .and_then(|rest| {
+            rest.split(
+                "// ------------------------------------------------------------------ opening",
+            )
+            .next()
+        })
+        .expect("app.js has an updates section");
+    code_only(section)
+}
+
+/// D-218. The page is granted none of the updater plugin's own commands.
+///
+/// `plugin:updater|check` takes an address and headers, and
+/// `plugin:updater|download_and_install` takes a resource id — arguments a page
+/// that has gone wrong could fill in. The window reaches the updater through
+/// three commands of its own that take nothing, so the permission that would
+/// expose the plugin's must never appear.
+#[test]
+fn the_page_is_granted_none_of_the_updaters_own_commands() {
+    let capability = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities/default.json"),
+    )
+    .expect("capabilities/default.json");
+    let permissions = quoted_after(&capability, "\n    \"");
+    assert!(
+        !permissions.is_empty(),
+        "the scan found no permissions at all"
+    );
+    assert!(
+        permissions
+            .iter()
+            .all(|granted| !granted.contains("updater")),
+        "the webview is granted an updater permission: {permissions:?}"
+    );
+    assert!(
+        !read("app.js").contains("plugin:updater"),
+        "the page invokes the updater plugin directly"
+    );
+}
+
+/// D-218. Nothing the page sends chooses what is installed.
+///
+/// `open_film` set the rule and D-127 extended it: a command that acts on
+/// something takes no path to it. Here the "something" is the program itself.
+/// Both sides are checked — the Rust signatures, and what the page passes —
+/// because either alone can drift.
+#[test]
+fn the_update_commands_take_nothing_from_the_page() {
+    let main = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+        .expect("src/main.rs");
+    for command in [
+        "update_check",
+        "update_later",
+        "update_install",
+        "open_releases",
+    ] {
+        let signature = main
+            .split(&format!("fn {command}("))
+            .nth(1)
+            .and_then(|rest| rest.split('{').next())
+            .unwrap_or_else(|| panic!("{command} is gone"));
+        for carried in ["String", "PathBuf", "&str", "Vec<", "Option<"] {
+            let before_return = signature.split("->").next().unwrap_or(signature);
+            assert!(
+                !before_return.contains(carried),
+                "{command} now takes a {carried} from the page: {before_return}"
+            );
+        }
+    }
+
+    let js = code_only(&read("app.js"));
+    for command in ["update_check", "update_later", "open_releases"] {
+        assert!(
+            js.contains(&format!("invoke(\"{command}\")")),
+            "the page no longer calls {command} with no arguments"
+        );
+        assert!(
+            !js.contains(&format!("invoke(\"{command}\",")),
+            "the page passes something to {command}"
+        );
+    }
+    // The one thing `update_install` is handed is the channel its progress
+    // comes back on.
+    assert_eq!(
+        quoted_after(&js, "invoke(\"update_install").len(),
+        0,
+        "unexpected shape"
+    );
+    assert!(
+        js.contains("invoke(\"update_install\", { onProgress: progress })"),
+        "the page passes update_install something other than its progress channel"
+    );
+}
+
+/// D-218. A release's notes are a stranger's text.
+///
+/// They are fetched from the network and the signature does not cover them.
+/// Rust bounds them and strips control characters; this is the other half —
+/// they are set as text. The first rehearsal's notes held an `<img onerror>`
+/// on purpose, and it was drawn as those characters.
+#[test]
+fn release_notes_are_drawn_as_text_never_as_markup() {
+    let section = updates_section();
+    assert!(
+        section.contains("el(\"update-notes\").textContent = "),
+        "the release notes are no longer set with textContent"
+    );
+    assert!(
+        !section.contains("innerHTML") && !section.contains("insertAdjacentHTML"),
+        "something in the update dialog is built from markup"
+    );
+}
+
+/// D-218. The dialog does not arrive with its finger on the button.
+///
+/// The first time the update ran on the author's own machine it installed
+/// itself 2.7 seconds after the dialog appeared, and no test had pressed
+/// anything: the dialog opened with "Update now" focused, in front of somebody
+/// who was typing. Nobody asks for this dialog, so nothing in it is armed —
+/// the focus goes to the box, and Tab reaches the buttons.
+#[test]
+fn the_update_dialog_does_not_arm_its_own_button() {
+    let section = updates_section();
+    assert!(
+        !section.contains("el(\"update-install\").focus()"),
+        "the update dialog focuses \"Update now\" again — a space or a return \
+         typed as it appears restarts the app"
+    );
+    assert!(
+        section.contains("el(\"update-box\").focus()"),
+        "the update dialog no longer takes the focus at all, so the keyboard \
+         is left on whatever is behind it"
+    );
+    assert!(
+        read("index.html").contains("id=\"update-box\" class=\"modal-box\" role=\"dialog\"")
+            && read("index.html").contains("tabindex=\"-1\""),
+        "the dialog's box can no longer be focused"
+    );
+}
+
+/// D-218. An update waits for a render, on the page as well as in Rust.
+///
+/// Rust refuses the install while a render runs (`update_install_inner`, and
+/// its own test). This is the half that keeps the dialog off the render's
+/// progress in the first place, and brings it back when the render ends.
+#[test]
+fn the_update_dialog_waits_for_a_render_to_end() {
+    let js = code_only(&read("app.js"));
+    let offer = js
+        .split("function offerAppUpdate() {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("offerAppUpdate");
+    assert!(
+        offer.contains("if (rendering"),
+        "the update dialog can be raised over a running render"
+    );
+    let render = js
+        .split("async function render() {")
+        .nth(1)
+        .and_then(|rest| rest.split("\nfunction markRow").next())
+        .expect("render");
+    assert!(
+        render.contains("offerAppUpdate();"),
+        "an update found during a render is never offered when it ends"
+    );
+}

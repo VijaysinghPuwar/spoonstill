@@ -904,6 +904,11 @@ button.small { padding: 3px 9px; font-size: 11px; }
   white-space: nowrap;
 }
 
+/* A recorded scene names two files here — `001.jpg + 001.mp3` — so that the
+   cell beside it can hold what the recording says (D-219). Twice the names,
+   twice the cap. */
+.file.pair { max-width: 30ch; }
+
 .source-cell { display: flex; align-items: center; min-width: 0; }
 
 .narration {
@@ -1145,6 +1150,54 @@ button.small { padding: 3px 9px; font-size: 11px; }
   font-size: 16px;
   z-index: 20;
 }
+
+/* ---------------------------------------------------------- update dialog */
+
+/* D-218. Above the drop layer, and it takes the pointer: nothing behind it
+   can be pressed while it is asking. The text sits on `--panel` and
+   `--ground`, both of which the contrast test already holds every level of
+   ink to. */
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--ground) 80%, transparent);
+}
+.modal-box {
+  width: min(460px, 100%);
+  max-height: 100%;
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 20px 22px 16px;
+  box-shadow: 0 18px 60px rgb(0 0 0 / 0.35);
+}
+.modal-box h2 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+.modal-box .sub { margin: 6px 0 0; color: var(--ink-2); font-size: 13px; }
+/* Somebody else's words, shown as written: wrapped, never interpreted. */
+.modal-notes {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  max-height: 150px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  background: var(--ground);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.modal-box .progress { margin: 14px 0 0; }
+.modal-box .whisper { margin-top: 12px; max-width: none; line-height: 1.5; }
+.modal-box .whisper.bad { color: var(--warn); }
+.modal-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 
 /* ------------------------------------------------------------- status bar */
 

@@ -579,7 +579,7 @@ fn non_empty(value: Option<String>) -> Option<String> {
 /// reorders every convention-mode project, which re-seeds every motion
 /// (D-035) and misses every cache entry (D-043).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum NaturalPart {
+pub(crate) enum NaturalPart {
     /// A run of digits, as a number — which is the whole point.
     Number(u128),
     /// A run of text. Lowercased so `Scene` and `scene` file together.
@@ -591,7 +591,12 @@ enum NaturalPart {
 /// `scene2` before `scene10`, and `001` before `002` either way. A digit run
 /// too long to be a number stays text rather than overflowing, which is the
 /// only case where the order falls back to bytes.
-fn natural_key(stem: &str) -> Vec<NaturalPart> {
+///
+/// Shared with `ingest` (D-217), which places a recording that arrives after
+/// its photograph "on the nth scene that has none" — and the nth scene has to
+/// be the one this order calls nth, not a second sort that agrees with it on
+/// every folder anyone has tested.
+pub(crate) fn natural_key(stem: &str) -> Vec<NaturalPart> {
     let mut parts = Vec::new();
     let mut rest = stem;
 

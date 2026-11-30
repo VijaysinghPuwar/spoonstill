@@ -102,6 +102,19 @@ administrator and nothing is written outside your own user folder. On macOS the
 installer also clears the quarantine attribute itself, so the app just opens
 (see [unsigned builds](#unsigned-builds) below for why that matters).
 
+**After that, the app updates itself** ([D-218](decisions.md)). From 0.1.30 it
+looks for a newer version when it opens and every few hours while it is open,
+and offers it: **Update now** or **Later**. **Settings › Updates** shows the
+version you have and has **Check for updates** whenever you want to ask. Each
+update is checked against this project's signature before anything is
+installed, an update is never installed over a running render, and your
+projects are not touched.
+
+Two things it does not do. A copy older than 0.1.30 has no updater in it, so
+that one install is still by hand. And it updates the **app** — the `still`
+command is a separate file, and re-running the one-line installer above is
+still how that moves.
+
 ### 2. One thing to install first
 
 spoonstill does the thinking; **FFmpeg** does the pixels. It is not bundled yet
@@ -251,6 +264,12 @@ numbering for you; you can also number things yourself. Pairing is by **stem
 first, then by position** — so `beach.jpg` + `beach.m4a` pair by name whatever
 order you list them in, and unnamed leftovers are paired in natural sort order.
 
+**Narration can come later.** A recording or a `.txt` added after its picture
+goes onto the scene already there, by the same rule: `017.mp3` (or `17.mp3` —
+a number is compared as a number) onto scene 017, and a file whose name is not
+a scene's onto the next scene that has none. A scene that already has a
+recording keeps it; the newcomer is reported and not copied.
+
 **What it accepts:**
 
 | | Extensions |
@@ -278,7 +297,7 @@ rather than guessing:
 |---|---|
 | A recording (`001.m4a`) | It is the narration. The scene is exactly as long as it. |
 | A line of text (`001.txt`) | A neural voice reads it. The scene is as long as the speech. |
-| Both | The **recording** is the narration and the **text becomes the caption** for it — so your own voiceover can be subtitled without typing anything twice. |
+| Both | The **recording** is the narration and the **text becomes the caption** for it — so your own voiceover can be subtitled without typing anything twice. In the window, that caption is the scene's line: click it to write or correct it ([D-219](decisions.md)). |
 | Nothing | The still holds for `defaults.duration` seconds (4.0 by default), in silence. |
 
 **Length always comes from the audio**, measured with `ffprobe` on the
@@ -637,7 +656,7 @@ makes sense.
 | Command | What it does |
 |---|---|
 | `still new DIR [FILE…]` | Make a project folder and, optionally, fill it in one go. Folders are accepted as readily as files. |
-| `still add DIR FILE…` | Copy more photos and recordings in, numbered and paired. Never moves or overwrites an original. |
+| `still add DIR FILE…` | Copy more photos, recordings and scripts in, numbered and paired. Recordings and scripts added on their own go onto the scenes already there. Never moves or overwrites an original. |
 | `still import-chapter DIR CHAPTER [--apply] [--by time\|1\|2\|3]` | Cut a chapter into scenes — about 3–5 seconds each where the story allows a cut, or 1, 2 or 3 whole sentences each — and add them as scenes waiting for pictures. Shows the cuts; writes only with `--apply`. |
 | `still picture DIR SCENE FILE` · `--remove` · `--to SCENE` | Put a picture on one scene, take it off, or move it to another (two pictures swap). Nothing is deleted: a replaced or removed picture goes to `removed/`. |
 | `still remove DIR SCENE…` | Take scenes out, keeping their files in `removed/`. Several ids, highest first. |
@@ -900,14 +919,14 @@ before it is called a test**.
 
 | | |
 |---|---|
-| Rust | **~57,100 lines** across 6 crates + a Tauri app · edition 2024, pinned to 1.94 |
-| UI | ~5,000 lines of hand-written HTML/CSS/JS — no framework, no build step |
-| Tests | **891 `#[test]` functions** — 48 unit-test modules, 19 integration suites |
+| Rust | **~59,500 lines** across 6 crates + a Tauri app · edition 2024, pinned to 1.94 |
+| UI | ~5,400 lines of hand-written HTML/CSS/JS — no framework, no build step |
+| Tests | **922 `#[test]` functions** — 54 unit-test modules, 19 integration suites |
 | Exit gates | **39** shell gates that render real media and assert real properties |
-| Decisions | **183 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
-| Direct dependencies | **12 third-party crates** at runtime (plus one build-time, one dev-only) — and `spoonstill-core` has **none** |
+| Decisions | **186 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
+| Direct dependencies | **13 third-party crates** at runtime (plus one build-time, one dev-only) — and `spoonstill-core` has **none** |
 | `unsafe` | forbidden at the workspace root |
-| CI jobs per push | 6 — advisories, macOS, Windows, both installers executed, and the gates |
+| CI jobs per push | 8 — advisories, macOS, Windows, both installers executed, the update executed on both systems, and the gates |
 
 ### Measured, not guessed
 
@@ -950,7 +969,7 @@ build rather than a review:
 
 ### Continuous integration
 
-Every push runs six jobs:
+Every push runs eight jobs:
 
 | Job | |
 |---|---|
@@ -959,6 +978,7 @@ Every push runs six jobs:
 | **Windows** | the same, on `windows-2022`, rendering real media through real FFmpeg |
 | **installer · macOS** | runs `install.sh` for real, checks the installed binary is the released version, and asserts the `.app` carries **no quarantine attribute** |
 | **installer · Windows** | runs `install.ps1` for real and asserts its folder reached the user PATH |
+| **update · macOS**<br>**update · Windows** | builds the tree twice — as itself, signed with a key made for the run, and as version 0.0.1 — installs the old one the way an operator has it, and has it update itself through the app's own button. A download with one byte changed and a newer version number over a build signed for another **must be refused**; then the real one must install, start again by itself and find nothing newer ([D-218](decisions.md)). |
 | **exit gates** | `make gates` on a machine that is not the author's — deliberately *without* the voice service installed, so the gate exercises the half a developer machine cannot: a written line with no provider must **fail and name the missing tool**, never quietly substitute silence. |
 
 ### A few defects worth reading about
@@ -1024,7 +1044,7 @@ obvious fix was wrong, and the test that fails without it.
 | **M2** — whole projects: import, validation, speech, subtitles, parallel render | ✅ complete | 24/24 gates |
 | **M3** — state database and reporting index | goal met, deliverables owed — *resume already works, and not by a database* | — |
 | **M4** — the desktop window | shell exists, ahead of schedule | — |
-| **M5** — signing, notarization, bundled FFmpeg, auto-update | not started | — |
+| **M5** — signing, notarization, bundled FFmpeg, auto-update | auto-update shipped ([D-218](decisions.md)); the other three not started | — |
 
 So: it renders real films today, at 500 scenes, and the releases here are
 **unsigned preview builds** that use the FFmpeg already on your machine. Treat
@@ -1105,7 +1125,7 @@ Read in this order; later files never override earlier ones.
 
 | File | What it is |
 |---|---|
-| [`decisions.md`](decisions.md) | **Single source of truth.** 183 numbered decisions, each with the evidence that produced it. |
+| [`decisions.md`](decisions.md) | **Single source of truth.** 186 numbered decisions, each with the evidence that produced it. |
 | [`plan.md`](plan.md) | Milestones M0–M5, each with entry conditions, deliverables, and exit gates that are runnable commands. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks measured on real hardware, with reproduction commands. Evidence, not policy. |
 | [`PROCESS.md`](PROCESS.md) | How the work is actually done — reproduce, fix, prove the test fails without the fix. |

@@ -400,6 +400,245 @@ async function setFallbackVoice(id) {
   }
 }
 
+// ------------------------------------------------------------------ updates
+//
+// D-218. spoonstill replaces itself with a newer version, so that getting one
+// is a button and not "remove the old version, download, install, and talk
+// macOS round again".
+//
+// Everything that decides anything is in Rust (`update.rs`): where to ask,
+// whose signature to trust, how often to ask, how long "Later" lasts, and
+// whether installing is allowed right now. The commands take nothing from this
+// page — no version, no address, no file; only, for the install, the channel
+// its progress comes back on — so there is nothing here to get wrong. What is
+// left for the page is to draw the answer in two places, the dialog and the
+// card in Settings, and to keep the time.
+
+// What Rust last answered, or null before it has. Both places draw from this
+// one object, so they cannot say different things.
+let appUpdate = null;
+// True from "Update now" until the install fails. It never goes back to false
+// on success, because success ends this page.
+let appUpdating = false;
+// When to ask again, as a time on the wall clock. A laptop that is asleep runs
+// no timers, so one six-hour timer would mean six hours of being awake; a
+// short tick against a clock time means six hours.
+let appUpdateDue = 0;
+// What had the focus before the dialog took it, to give it back.
+let updateDialogReturn = null;
+
+const megabytes = (bytes) => (bytes / 1048576).toFixed(1);
+
+async function checkForAppUpdate() {
+  // Not while one is being installed: the answer would redraw the dialog that
+  // is showing its progress.
+  if (appUpdating) return;
+  let view;
+  try {
+    view = await invoke("update_check");
+  } catch (error) {
+    view = { problem: String(error) };
+  }
+  appUpdate = view;
+  appUpdateDue = Date.now() + (view.again_in || 900) * 1000;
+  drawAppUpdate();
+  offerAppUpdate();
+}
+
+// The card in Settings, and the word on Home that says to look there. In
+// words, not a dot (D-091): the dialog can be put off for a day, and a mark
+// nobody can read is how an update stays put off for a month.
+function drawAppUpdate() {
+  const view = appUpdate;
+  el("settings-open").textContent = view?.available ? "Settings · update available" : "Settings";
+  if (!view) return;
+  if (view.current) el("app-update-version").textContent = `version ${view.current}`;
+  const state = el("app-update-state");
+  if (view.available) {
+    state.className = "state missing";
+    state.textContent = `Version ${view.available.version} is available. You have ${view.current}.`;
+  } else if (view.problem) {
+    state.className = "state missing";
+    state.textContent = view.problem;
+  } else {
+    state.className = "state ready";
+    state.textContent = "You have the newest version.";
+  }
+  el("app-update-now").hidden = !view.available;
+  // A copy that cannot replace itself has nothing to check for: the sentence
+  // above says why, and the downloads page is the way on.
+  el("app-update-check").disabled = view.supported === false;
+}
+
+async function checkAppUpdateNow() {
+  const state = el("app-update-state");
+  state.className = "state";
+  state.textContent = "Checking…";
+  el("app-update-check").disabled = true;
+  try {
+    await checkForAppUpdate();
+  } finally {
+    el("app-update-check").disabled = appUpdate?.supported === false;
+  }
+}
+
+// Raise the dialog — when there is something newer, "Later" has not been said
+// to it today, and nothing would be interrupted. A render would be, so the
+// dialog waits for it to end rather than sit on its progress; `render()` asks
+// again when it has.
+function offerAppUpdate() {
+  if (!appUpdate?.available || !appUpdate.prompt) return;
+  if (rendering || appUpdating || !el("update-dialog").hidden) return;
+  showUpdateDialog();
+}
+
+function showUpdateDialog() {
+  const { available, current } = appUpdate;
+  el("update-versions").textContent = `Version ${available.version} is available. You have ${current}.`;
+  // Text from the network, set as text. Never `innerHTML`.
+  el("update-notes").textContent = available.notes || "";
+  el("update-notes").hidden = !available.notes;
+  el("update-progress").hidden = true;
+  const doing = el("update-doing");
+  doing.classList.remove("bad");
+  doing.textContent =
+    "spoonstill closes, installs the new version and opens again. Your projects are not touched.";
+  el("update-later").hidden = false;
+  el("update-later").textContent = "Later";
+  el("update-get").hidden = true;
+  el("update-install").disabled = false;
+  el("update-install").textContent = "Update now";
+  if (el("update-dialog").hidden) updateDialogReturn = document.activeElement;
+  el("update-dialog").hidden = false;
+  // The focus goes to the dialog, **not** to "Update now". Nobody asked for
+  // this dialog: it arrives while somebody is typing a narration, and with the
+  // button focused their next space or return would restart the app under
+  // them. Seen for real — the first time this was run on the author's own
+  // machine the update installed itself 2.7 s after the dialog appeared, and
+  // no test had pressed anything. Tab reaches the buttons; nothing is armed.
+  el("update-box").focus();
+}
+
+function closeUpdateDialog() {
+  el("update-dialog").hidden = true;
+  updateDialogReturn?.focus?.();
+  updateDialogReturn = null;
+}
+
+// "Later", and "Close" after a failure: the dialog stays down for a day, or
+// until the app is next opened. Settings offers the update all the while.
+async function laterAppUpdate() {
+  if (appUpdating) return;
+  closeUpdateDialog();
+  if (appUpdate) appUpdate.prompt = false;
+  try {
+    await invoke("update_later");
+  } catch {
+    // The dialog is down either way; the worst case is that it returns sooner.
+  }
+}
+
+// Download it, verify it, put it in place, start it. On success this page
+// does not see the end: Rust restarts the app from inside the command.
+async function installAppUpdate() {
+  if (appUpdating || !appUpdate?.available) return;
+  appUpdating = true;
+  showUpdateDialog();
+  el("update-versions").textContent =
+    `Installing version ${appUpdate.available.version}. You have ${appUpdate.current}.`;
+  el("update-notes").hidden = true;
+  el("update-later").hidden = true;
+  el("update-install").disabled = true;
+  el("update-install").textContent = "Updating…";
+  const bar = el("update-bar");
+  const doing = el("update-doing");
+  bar.style.width = "0%";
+  el("update-progress").hidden = false;
+  doing.textContent = "Downloading…";
+
+  const progress = new Channel();
+  progress.onmessage = (event) => {
+    if (event.kind === "downloading") {
+      const got = megabytes(event.received);
+      if (event.total) {
+        bar.style.width = `${Math.min(100, (event.received / event.total) * 100)}%`;
+        doing.textContent = `Downloading — ${got} of ${megabytes(event.total)} MB`;
+      } else {
+        doing.textContent = `Downloading — ${got} MB`;
+      }
+    } else if (event.kind === "installing") {
+      bar.style.width = "100%";
+      doing.textContent = "Installing — spoonstill will reopen in a moment.";
+    }
+  };
+
+  try {
+    await invoke("update_install", { onProgress: progress });
+  } catch (error) {
+    // Nothing was changed: the file is verified before it is unpacked and
+    // put in place in one step. Rust says why, and whether fetching it by
+    // hand is the way on — which it is not for a file that failed its
+    // signature, so the button to the downloads page is Rust's to offer.
+    appUpdating = false;
+    el("update-versions").textContent =
+      `Version ${appUpdate.available.version} was not installed. You still have ${appUpdate.current}.`;
+    el("update-progress").hidden = true;
+    doing.classList.add("bad");
+    doing.textContent = error?.said ?? String(error);
+    el("update-later").hidden = false;
+    el("update-later").textContent = "Close";
+    el("update-get").hidden = !error?.by_hand;
+    el("update-install").disabled = false;
+    el("update-install").textContent = "Try again";
+    el("update-box").focus();
+  }
+}
+
+// While the dialog is up it is the only thing that hears the keyboard. Taken
+// in the capture phase so the shortcuts behind it — Cmd+Z undoes a picture —
+// do not fire at a window the operator cannot see past. Tab stays inside it,
+// and Escape is "Later" unless an install is under way.
+function updateDialogKeys(event) {
+  const dialog = el("update-dialog");
+  if (dialog.hidden) return;
+  event.stopPropagation();
+  if (event.key === "Escape") {
+    event.preventDefault();
+    guard(laterAppUpdate());
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const stops = [...dialog.querySelectorAll("button")].filter((b) => !b.hidden && !b.disabled);
+  if (stops.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  const at = document.activeElement;
+  // From the dialog itself, or from anywhere behind it, Tab enters at an end.
+  if (!stops.includes(at)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  } else if (event.shiftKey && at === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && at === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+// Once shortly after the window opens — after it has drawn, so the first thing
+// on screen is the operator's projects — and then whenever Rust's answer says
+// it is time again.
+function startAppUpdates() {
+  setTimeout(() => guard(checkForAppUpdate()), 2500);
+  setInterval(() => {
+    if (appUpdateDue > 0 && Date.now() >= appUpdateDue) guard(checkForAppUpdate());
+  }, 5 * 60 * 1000);
+}
+
 // ------------------------------------------------------------------ opening
 
 async function newProject() {
@@ -521,7 +760,14 @@ async function addMedia(files) {
     const report = await invoke("add_media", { root: project.root, files });
     let line = report.summary;
     if (report.orphans > 0) line += " — add more photos to use the rest";
-    if (report.skipped.length > 0) line += ` · skipped ${report.skipped.join("; ")}`;
+    // The first two and a count (D-217). Every refusal now names its scene, so
+    // 280 recordings added a second time are 280 different sentences, and one
+    // status line cannot hold them. `still add` prints them all.
+    if (report.skipped.length > 0) {
+      const more = report.skipped.length - 2;
+      line += ` · skipped ${report.skipped.slice(0, 2).join("; ")}`;
+      if (more > 0) line += `; and ${more} more`;
+    }
     await load(project.root);
     setStatus(line);
   } catch (error) {
@@ -633,7 +879,11 @@ function drawRows() {
     tr.querySelector(".c-scene").textContent = scene.id;
     if (!scene.waiting) {
       tr.querySelector(".thumb").src = convertFileSrc(scene.image_path);
-      tr.querySelector(".file").textContent = scene.image;
+      // A recorded scene names its recording here, beside its picture, so the
+      // cell next to it is free for what the recording *says* (D-219).
+      const paired = scene.source === "file" && Boolean(scene.audio);
+      tr.querySelector(".file").textContent = paired ? `${scene.image} + ${scene.audio}` : scene.image;
+      tr.querySelector(".file").classList.toggle("pair", paired);
     }
 
     const badge = tr.querySelector(".badge");
@@ -646,9 +896,23 @@ function drawRows() {
       cell.textContent = scene.audio;
       cell.classList.add("blank");
     } else if (scene.source === "file") {
-      cell.textContent = scene.audio;
-      cell.classList.add("blank");
-      cell.title = "This scene has a recording. Its length is the recording's.";
+      // D-219. A recording is the scene's narration and the writing beside it
+      // is what the recording says — its caption, which is all a subtitle is
+      // made of (D-106). This cell used to show the recording's file name and
+      // nothing else, and could not be opened: so the words an operator had
+      // just imported vanished from the grid the moment their audio arrived,
+      // and a film recorded by its author had no way to be given subtitles
+      // from this window at all.
+      if (scene.caption) {
+        cell.textContent = scene.caption;
+        cell.title = `${scene.caption}\n\nShown as this scene's subtitle. The recording is what is heard.`;
+      } else {
+        cell.textContent = project.convention
+          ? "Write what this recording says, for its subtitle…"
+          : "no caption";
+        cell.classList.add("blank");
+        cell.title = "This scene has a recording. Its length is the recording's.";
+      }
     } else if (scene.narration) {
       cell.textContent = scene.narration;
       cell.title = scene.narration;
@@ -656,14 +920,17 @@ function drawRows() {
       cell.textContent = project.convention ? "Write what this scene should say…" : "silent";
       cell.classList.add("blank");
     }
-    if (scene.source !== "file" && project.convention && !(scene.waiting && !scene.narration)) {
+    if (project.convention && !(scene.waiting && !scene.narration)) {
       // A real control, not a `<span>` with a click handler (D-183). It had
       // no `tabindex` and no `role`, so writing a narration — the one thing
       // this grid exists to let you do — could not be reached from the
       // keyboard at all, and a screen reader announced it as text.
       cell.tabIndex = 0;
       cell.setAttribute("role", "button");
-      cell.setAttribute("aria-label", `Narration for scene ${scene.id}`);
+      cell.setAttribute(
+        "aria-label",
+        scene.source === "file" ? `Caption for scene ${scene.id}` : `Narration for scene ${scene.id}`,
+      );
       cell.addEventListener("click", () => editNarration(scene, cell));
       cell.addEventListener("keydown", (event) => {
         if (event.key === "Enter" || event.key === " ") {
@@ -719,11 +986,18 @@ function refocusNarration(scene) {
 // not a short field: D-095 exists because a scene can hold an hour of it.
 function editNarration(scene, cell) {
   if (rendering) return;
+  // The words this row holds. For a recorded scene they are its caption: the
+  // same `NNN.txt`, which Rust reads as a caption because a recording is
+  // beside it (D-106, D-219). Which it is comes from the row, never from here.
+  const recorded = scene.source === "file";
+  const before = recorded ? scene.caption : scene.narration;
   const input = document.createElement("textarea");
   input.className = "narration-input";
   input.rows = 1;
-  input.value = scene.narration;
-  input.placeholder = "What this scene says. Leave it empty for a silent scene.";
+  input.value = before;
+  input.placeholder = recorded
+    ? "What this recording says — shown as its subtitle. Leave it empty for none."
+    : "What this scene says. Leave it empty for a silent scene.";
   cell.replaceWith(input);
 
   // Capped, not unbounded: one very long line must not push every other row
@@ -753,7 +1027,7 @@ function editNarration(scene, cell) {
     // Escape, or nothing typed: the row is unchanged and the keyboard stays
     // on it. Without this an operator is dropped at the top of the document
     // after every edit (D-183).
-    if (!save || text === scene.narration) {
+    if (!save || text === before) {
       cell.focus();
       return;
     }
@@ -778,7 +1052,15 @@ function editNarration(scene, cell) {
         await load(project.root);
       }
       refocusNarration(scene);
-      setStatus(text.trim() ? `Scene ${scene.id} will be spoken.` : `Scene ${scene.id} is silent again.`);
+      // Said from the row Rust handed back, not from what was typed: a line
+      // written beside a recording is shown, not spoken.
+      if (scene.source === "file") {
+        setStatus(scene.caption
+          ? `Scene ${scene.id} has its caption — subtitles will show it over the recording.`
+          : `Scene ${scene.id} has no caption now. Its recording is unchanged.`);
+      } else {
+        setStatus(text.trim() ? `Scene ${scene.id} will be spoken.` : `Scene ${scene.id} is silent again.`);
+      }
     } catch (error) {
       cell.focus();
       setStatus(String(error));
@@ -1880,6 +2162,8 @@ async function render() {
     el("render").hidden = false;
     el("cancel").hidden = true;
     updateRender();
+    // An update found while this was rendering waited for it (D-218).
+    offerAppUpdate();
   }
 }
 
@@ -1987,6 +2271,9 @@ async function watchDrops() {
     dragPaths = [];
     endDrag();
     if (paths.length === 0) return;
+    // Not behind the update dialog (D-218): a copy started now would be cut
+    // off by the restart that is seconds away.
+    if (!el("update-dialog").hidden) return;
     // A folder dropped with no project open is a project being opened, which is
     // almost always what was meant.
     if (!project && paths.length === 1) {
@@ -2741,6 +3028,13 @@ el("chapter-add").addEventListener("click", () => guard(addChapter()));
 el("chapter-by").addEventListener("change", showSeconds);
 el("app-chapter-cut").addEventListener("change", (e) => guard(setCutDefault(e.target.value)));
 el("app-graphics").addEventListener("change", (e) => guard(setGraphics(e.target.value)));
+el("app-update-check").addEventListener("click", () => guard(checkAppUpdateNow()));
+el("app-update-now").addEventListener("click", () => guard(installAppUpdate()));
+el("app-update-page").addEventListener("click", () => guard(invoke("open_releases")));
+el("update-install").addEventListener("click", () => guard(installAppUpdate()));
+el("update-later").addEventListener("click", () => guard(laterAppUpdate()));
+el("update-get").addEventListener("click", () => guard(invoke("open_releases")));
+document.addEventListener("keydown", updateDialogKeys, true);
 el("chapter-text").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
     event.preventDefault();
@@ -2817,7 +3111,8 @@ function drawThemes() {
     ? "Nothing is burned into the picture."
     : withWords === total
       ? `All ${total} scenes have words to show.`
-      : `${withWords} of ${total} scenes have words — the rest render without a caption.`;
+      : `${withWords} of ${total} scenes have words — the rest render without a caption. `
+        + "Add their .txt files on Scenes, or click a scene's line there to write them.";
 
   // D-091: say which state this is, rather than leaving a highlight to imply it.
   const mine = chosenSubtitles !== null || chosenTheme !== null;
@@ -2947,6 +3242,7 @@ setTheme(startingTheme);
 show("start");
 loadHome();
 watchDrops();
+startAppUpdates();
 
 // `spoonstill-desktop /path/to/film` — a folder named on the command line, or
 // handed over by the file manager, opens straight into the grid.

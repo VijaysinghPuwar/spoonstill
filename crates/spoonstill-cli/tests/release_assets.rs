@@ -26,6 +26,18 @@ const ASSETS: [&str; 5] = [
 /// The one file that carries every checksum (D-133).
 const SUMS: &str = "SHA256SUMS.txt";
 
+/// What an installed copy on a Mac updates from (D-218). Not in [`ASSETS`],
+/// because that list is the five things a person downloads and this is not
+/// one of them — it is named for what reads it.
+const UPDATE_ARCHIVE: &str = "updater-macOS.app.tar.gz";
+
+/// The file every installed copy asks for to find a release (D-218).
+const UPDATE_MANIFEST: &str = "updater.json";
+
+/// The files an installed copy installs, each of which must arrive signed.
+/// On Windows the update *is* the installer.
+const SIGNED: [&str; 2] = [UPDATE_ARCHIVE, "spoonstill-Windows-Installer.exe"];
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -52,7 +64,7 @@ fn the_publish_gate_lists_every_asset_and_its_checksum() {
         .nth(1)
         .expect("the publish gate's heredoc");
 
-    for asset in ASSETS {
+    for asset in ASSETS.into_iter().chain([UPDATE_ARCHIVE]) {
         assert!(
             gate.contains(asset),
             "{asset} is built but the publish gate does not require it, so a \
@@ -62,6 +74,17 @@ fn the_publish_gate_lists_every_asset_and_its_checksum() {
             gate.contains(&format!("{asset}.sha256")),
             "{asset} has no checksum in the publish gate — the installers \
              verify before they install, so a missing one fails there instead"
+        );
+    }
+    // D-218: and a signature for each file an installed copy installs. A
+    // release that publishes without one looks complete on the page and is
+    // one no copy in the field will accept.
+    for asset in SIGNED {
+        assert!(
+            gate.lines()
+                .any(|line| line.trim() == format!("{asset}.sig")),
+            "{asset}.sig is not in the publish gate, so a release whose update \
+             was never signed would still be undrafted"
         );
     }
 }
@@ -76,14 +99,18 @@ fn the_publish_gate_demands_nothing_that_is_never_built() {
         .expect("the publish gate's heredoc");
 
     for line in gate.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let Some(name) = line.strip_suffix(".sha256").or(Some(line)) else {
+        let Some(name) = line
+            .strip_suffix(".sha256")
+            .or_else(|| line.strip_suffix(".sig"))
+            .or(Some(line))
+        else {
             continue;
         };
         if !name.contains('.') || name.starts_with(')') {
             continue;
         }
         assert!(
-            ASSETS.contains(&name),
+            ASSETS.contains(&name) || name == UPDATE_ARCHIVE,
             "the gate requires {name}, which this test does not know how to \
              build — one of the two lists is out of date"
         );
@@ -350,4 +377,448 @@ fn the_advisory_ignore_list_says_why_and_when_it_was_last_read() {
         ci.contains("cargo audit --deny warnings"),
         "nothing runs the audit, so a new advisory would never be noticed"
     );
+}
+
+// ---------------------------------------------------------------- D-218 ----
+//
+// The window updates itself. Everything below is the part of that which lives
+// in a YAML file, a JSON file and a Python script — none of it type-checked,
+// most of it executed only when a tag is cut, and all of it trusted by every
+// installed copy.
+
+fn config() -> serde_json::Value {
+    serde_json::from_str(&read("apps/desktop/tauri.conf.json")).expect("tauri.conf.json is JSON")
+}
+
+/// What an installed copy is compiled to ask, and whom it is compiled to
+/// believe.
+///
+/// Each line here is a way the updater could be made to install something it
+/// should not, or to install nothing ever again — and none of them would fail
+/// a build.
+#[test]
+fn an_installed_copy_asks_this_projects_releases_and_believes_only_its_key() {
+    let config = config();
+    let updater = &config["plugins"]["updater"];
+
+    // One address, on this project's own releases, over TLS, ending in the
+    // name the publish job uploads. `latest` is what makes a published
+    // release reach anyone: the workflow moves that word (D-138).
+    let endpoints: Vec<&str> = updater["endpoints"]
+        .as_array()
+        .expect("the updater has endpoints")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(
+        endpoints,
+        [format!(
+            "https://github.com/VijaysinghPuwar/spoonstill/releases/latest/download/{UPDATE_MANIFEST}"
+        )],
+        "an installed copy asks somewhere other than this project's latest release"
+    );
+
+    // The signature names its version, so a list that announces a new number
+    // over an old, genuinely signed installer is refused. Off, the version
+    // comparison is the only thing between an operator and a rollback, and the
+    // list it compares against is not signed.
+    assert_eq!(
+        updater["requireSignedVersion"],
+        serde_json::Value::Bool(true),
+        "requireSignedVersion is off: a tampered list can walk an installation backwards"
+    );
+
+    // Nothing with `dangerous` in its name, anywhere — plain HTTP, certificates
+    // that do not verify. `update-e2e.py` sets one through `--config` for a
+    // server on the runner itself; the file that ships must not.
+    let text = read("apps/desktop/tauri.conf.json");
+    assert!(
+        !text.to_lowercase().contains("dangerous") && !text.contains("allowDowngrades"),
+        "the shipped configuration relaxes a check the updater makes"
+    );
+
+    // The key is a *public* key. Its base64 is a two-line minisign file, and
+    // the first line says which half it is.
+    let key = updater["pubkey"].as_str().expect("the updater has a key");
+    assert!(
+        key.starts_with("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6"),
+        "pubkey is not a minisign public key (it should begin with the base64 of \
+         `untrusted comment: minisign public key:`)"
+    );
+
+    // And the bundler is told to make what the updater installs.
+    assert_eq!(
+        config["bundle"]["createUpdaterArtifacts"],
+        serde_json::Value::Bool(true),
+        "nothing builds the archive an installed Mac updates from, or signs anything"
+    );
+}
+
+/// The private half of the key is in two repository secrets and nowhere in
+/// the tree.
+///
+/// A secret key committed once is a key that has to be replaced, and every
+/// installed copy trusts the old one: they could never be updated again
+/// without being reinstalled by hand.
+#[test]
+fn the_signing_key_is_not_in_the_tree() {
+    // Spelled in two halves so this file is not the one place it appears.
+    let marker = ["encrypted ", "secret key"].concat();
+    // The base64 the Tauri CLI wraps that same line in, as it opens a key file.
+    let wrapped = [
+        "dW50cnVzdGVkIGNvbW1lbnQ6IHJzaWdu",
+        "IGVuY3J5cHRlZCBzZWNyZXQga2V5",
+    ]
+    .concat();
+
+    let mut stack = vec![root()];
+    let mut scanned = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                // Build output and checkouts of other people's code.
+                if !matches!(name.as_str(), "target" | ".git" | "plan" | "node_modules") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue; // not text
+            };
+            scanned += 1;
+            assert!(
+                !text.contains(&marker) && !text.contains(&wrapped),
+                "{} holds a signing key's private half",
+                path.display()
+            );
+        }
+    }
+    assert!(scanned > 100, "only {scanned} files were looked at");
+}
+
+/// Every update is signed by one step, and verified before anyone is offered
+/// it.
+///
+/// Four things, and each is a release that publishes cleanly and that no
+/// installed copy can use — or, for the second, a key that every step of
+/// every job could read.
+#[test]
+fn every_update_is_signed_in_one_place_and_verified_before_it_is_published() {
+    let workflow = read(".github/workflows/release.yml");
+
+    // The key reaches exactly one step: the bundler's. Named twice there — the
+    // key and its password — and nowhere else in any workflow.
+    assert_eq!(
+        workflow
+            .matches("secrets.TAURI_SIGNING_PRIVATE_KEY")
+            .count(),
+        2,
+        "the signing key is handed to more than the one step that signs"
+    );
+    let bundle = workflow
+        .split("- name: Bundle")
+        .nth(1)
+        .and_then(|rest| rest.split("- name:").next())
+        .expect("the Bundle step");
+    assert!(
+        bundle.contains("secrets.TAURI_SIGNING_PRIVATE_KEY }}")
+            && bundle.contains("secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}"),
+        "the Bundle step is not given the key it signs with"
+    );
+    assert!(
+        !read(".github/workflows/ci.yml").contains("TAURI_SIGNING_PRIVATE_KEY"),
+        "ci.yml reaches for the release key — it runs on every push and has no use for it"
+    );
+
+    // `app` is asked for by name on the Mac: the archive is made from the
+    // `.app`, and not when the `.app` is only a step towards the disk image.
+    assert!(
+        workflow.contains("bundles: app,dmg"),
+        "the macOS leg no longer asks for the `.app`, so no update archive is made"
+    );
+
+    let undraft = workflow
+        .split("- name: Undraft")
+        .nth(1)
+        .expect("the publish job's Undraft step");
+    let published = undraft
+        .find("--draft=false")
+        .expect("the step that publishes");
+
+    // Verified with the key in the tree, against the version in the tag, by a
+    // second implementation — and before the release is public.
+    let verified = undraft
+        .find("minisign -V")
+        .expect("nothing verifies an update's signature before it is published");
+    assert!(
+        verified < published,
+        "the signatures are verified after the release is already public"
+    );
+    assert!(
+        undraft.contains("is signed for version") && undraft.contains("${TAG#v}"),
+        "nothing checks that a signature names the version being released"
+    );
+
+    // And the list an installed copy reads is up before the word `latest`
+    // moves onto this release, or there is a moment when every copy asks for
+    // a file that is not there.
+    let listed = undraft
+        .find(&format!("upload \"$TAG\" {UPDATE_MANIFEST}"))
+        .expect("the list an installed copy reads is never uploaded");
+    assert!(
+        listed < published,
+        "{UPDATE_MANIFEST} is uploaded after the release is public"
+    );
+    assert!(
+        undraft.contains("scripts/updater-manifest.py"),
+        "the list is no longer written by the script the tests run"
+    );
+}
+
+/// The bundler that signs is the one the dependencies were tested with.
+///
+/// `release.yml` and `ci.yml` each install the Tauri CLI at an exact version
+/// (D-125), and `Cargo.lock` pins the `tauri` crate. A CLI from another minor
+/// line bundles a crate it was not released with — v0.1.18's macOS leg failed
+/// an hour after v0.1.17's built for exactly that kind of drift (D-197) — and
+/// D-218 added a second reason: a CLI before 2.12 writes signatures that do
+/// not name their version, which every installed copy now refuses.
+#[test]
+fn the_bundler_is_pinned_to_the_line_the_lockfile_was_tested_with() {
+    let lock = read("Cargo.lock");
+    let tauri = lock
+        .split("[[package]]")
+        .find(|package| package.contains("\nname = \"tauri\"\n"))
+        .and_then(|package| package.split("version = \"").nth(1))
+        .and_then(|rest| rest.split('"').next())
+        .expect("Cargo.lock pins tauri");
+    // `2.12.7` and `2.12.6` are one line; `2.11.4` is another.
+    let line = |version: &str| {
+        version
+            .rsplit_once('.')
+            .map_or(version, |(line, _patch)| line)
+            .to_owned()
+    };
+
+    for file in [".github/workflows/release.yml", ".github/workflows/ci.yml"] {
+        let text = read(file);
+        let pinned = text
+            .split("tauri-cli --version '=")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .unwrap_or_else(|| panic!("{file} does not install an exact tauri-cli"));
+        assert_eq!(
+            line(pinned),
+            line(tauri),
+            "{file} bundles with tauri-cli {pinned}, and Cargo.lock builds tauri {tauri}"
+        );
+        assert_eq!(
+            text.matches("tauri-cli --version '=").count(),
+            1,
+            "{file} installs the Tauri CLI in more than one place"
+        );
+    }
+}
+
+/// The update is executed, on both systems, on every push.
+#[test]
+fn the_update_is_run_for_real_on_both_systems() {
+    let ci = read(".github/workflows/ci.yml");
+    let job = ci
+        .split("\n  update:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n  gates:\n").next())
+        .expect("ci.yml has an `update` job");
+    for needed in ["macos-15", "windows-2022", "scripts/update-e2e.py"] {
+        assert!(
+            job.contains(needed),
+            "the update job no longer mentions {needed} — the updater would \
+             reach an operator on a system where it has never been run"
+        );
+    }
+
+    // And what it runs still tries the two things that must be refused. A
+    // check that has only been seen to say yes has not been seen to work.
+    let script = read("scripts/update-e2e.py");
+    for case in ["tampered", "rollback", "genuine"] {
+        assert!(
+            script.contains(&format!("\"{case}\"")) || script.contains(&format!("{case}:")),
+            "update-e2e.py no longer runs the {case} case"
+        );
+    }
+}
+
+/// A python to run the manifest script with, or `None` on a machine without
+/// one — which is said, and is not a pass.
+fn python() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|name| {
+        std::process::Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    })
+}
+
+/// A signature file as the bundler writes it: a minisign signature, base64'd,
+/// whose trusted comment names a version. The two signature lines are not
+/// real — the script reads what a signature *claims* and the publish job's
+/// `minisign -V` is what proves it.
+fn fake_signature(version: Option<&str>) -> String {
+    let named = version.map_or_else(String::new, |v| format!("\tversion:{v}"));
+    let text = format!(
+        "untrusted comment: signature from tauri secret key\nUlVUZmFrZQ==\n\
+         trusted comment: timestamp:1\tfile:x{named}\nZmFrZQ==\n"
+    );
+    // Base64, by hand: this crate has no encoder and the alphabet is short.
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in text.as_bytes().chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> shift) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A made-up release in a scratch folder, and the script run over it.
+fn manifest_for(tag: &str, prepare: impl Fn(&Path)) -> std::process::Output {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "spoonstill-manifest-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    for asset in SIGNED {
+        std::fs::write(dir.join(asset), b"an installer").expect("scratch");
+        std::fs::write(
+            dir.join(format!("{asset}.sig")),
+            fake_signature(Some("1.2.3")),
+        )
+        .expect("scratch");
+    }
+    std::fs::write(dir.join("notes.txt"), "What is new.\n\nSecond paragraph.\n").expect("scratch");
+    prepare(&dir);
+
+    let python = python().expect(
+        "no python on this machine — release.yml runs scripts/updater-manifest.py with \
+         one, and this test runs the same file",
+    );
+    let out = std::process::Command::new(python)
+        .arg(root().join("scripts/updater-manifest.py"))
+        .args([
+            "--tag",
+            tag,
+            "--repo",
+            "someone/film",
+            "--date",
+            "2026-01-02T03:04:05Z",
+        ])
+        .arg("--notes")
+        .arg(dir.join("notes.txt"))
+        .arg("--assets")
+        .arg(&dir)
+        .output()
+        .expect("the script runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+/// The list every installed copy reads is the list the plugin expects, and
+/// points at files the release really has.
+///
+/// The script is run, not read: `release.yml` executes it for the first time
+/// when a tag is cut, and what it gets wrong then is every "Update now" on
+/// every machine.
+#[test]
+fn the_list_an_installed_copy_reads_points_at_the_files_the_release_has() {
+    let out = manifest_for("v1.2.3", |_| {});
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).expect("it writes JSON");
+
+    assert_eq!(list["version"], "1.2.3", "the tag without its v");
+    assert_eq!(list["notes"], "What is new.\n\nSecond paragraph.");
+    assert_eq!(list["pub_date"], "2026-01-02T03:04:05Z");
+
+    // The three names the plugin looks a machine up as. One archive serves
+    // both Macs — the `.app` in it is universal.
+    let platforms = list["platforms"].as_object().expect("platforms");
+    let mut names: Vec<&String> = platforms.keys().collect();
+    names.sort();
+    assert_eq!(names, ["darwin-aarch64", "darwin-x86_64", "windows-x86_64"]);
+
+    let gate = read(".github/workflows/release.yml");
+    for (platform, entry) in platforms {
+        let url = entry["url"].as_str().expect("a url");
+        let file = url.rsplit('/').next().expect("a file name");
+        assert_eq!(
+            url,
+            format!("https://github.com/someone/film/releases/download/v1.2.3/{file}"),
+            "{platform} is sent somewhere other than this release's own assets"
+        );
+        // The name is one the publish gate requires, with a signature — so a
+        // rename that reaches only one of the two files fails here.
+        assert!(
+            SIGNED.contains(&file) && gate.contains(&format!("{file}.sig")),
+            "{platform} is pointed at {file}, which the release does not sign"
+        );
+        assert_eq!(entry["signature"], fake_signature(Some("1.2.3")));
+    }
+    assert_eq!(platforms["darwin-aarch64"], platforms["darwin-x86_64"]);
+}
+
+/// And it refuses, rather than write a list that would be refused later by
+/// every copy that reads it.
+#[test]
+fn a_list_is_not_written_for_a_release_no_copy_would_accept() {
+    let refused = |what: &str, tag: &str, prepare: &dyn Fn(&Path)| {
+        let out = manifest_for(tag, prepare);
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "a list was written for a release with {what}"
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    let why = refused("no signature", "v1.2.3", &|dir| {
+        std::fs::remove_file(dir.join(format!("{UPDATE_ARCHIVE}.sig"))).expect("scratch");
+    });
+    assert!(why.contains("no signature"), "{why}");
+
+    let why = refused("a signature for another version", "v1.2.4", &|_| {});
+    assert!(why.contains("signed for version 1.2.3"), "{why}");
+
+    let why = refused("a signature that names no version", "v1.2.3", &|dir| {
+        std::fs::write(
+            dir.join(format!("{UPDATE_ARCHIVE}.sig")),
+            fake_signature(None),
+        )
+        .expect("scratch");
+    });
+    assert!(why.contains("does not say which version"), "{why}");
+
+    let why = refused("no installer", "v1.2.3", &|dir| {
+        std::fs::remove_file(dir.join("spoonstill-Windows-Installer.exe")).expect("scratch");
+    });
+    assert!(why.contains("not among the release's assets"), "{why}");
+
+    let why = refused("a tag that is not a version", "latest", &|_| {});
+    assert!(why.contains("not a release tag"), "{why}");
 }

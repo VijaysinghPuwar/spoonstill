@@ -34,6 +34,11 @@ Object.defineProperty(globalThis, "navigator", {
   configurable: true,
 });
 globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+// The page looks for an update on a repeating tick (D-218), and a timer that
+// repeats keeps node alive for ever: this check would pass and never return.
+// The one-shot timers are left real, so the first check does run here — and
+// an exception in it fails this script like any other.
+globalThis.setInterval = () => 0;
 globalThis.innerHeight = 800;
 globalThis.CSS = { escape: (text) => text };
 globalThis.getComputedStyle = () => ({ lineHeight: "20" });

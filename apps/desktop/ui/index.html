@@ -79,6 +79,29 @@
 
     <div class="body scroll">
       <div class="cols">
+        <!-- D-218. Which version this is, whether there is a newer one, and
+             the two things to do about it — here because the dialog can be
+             put off, and this is where somebody then goes looking. -->
+        <section class="card">
+          <h3>Updates</h3>
+          <div class="about">
+            <img src="icon.svg" alt="" />
+            <div>
+              <div class="who-name">spoonstill</div>
+              <div class="who-rev" id="app-update-version">still · local only</div>
+            </div>
+          </div>
+          <p id="app-update-state" class="state">Not checked yet.</p>
+          <div class="row-actions">
+            <button id="app-update-now" class="primary" hidden>Update now</button>
+            <button id="app-update-check">Check for updates</button>
+            <button id="app-update-page">Downloads page</button>
+          </div>
+          <p class="whisper left">spoonstill looks for a newer version when it
+            opens and every few hours while it is open. A download is checked
+            against its author's signature before anything is installed.</p>
+        </section>
+
         <section class="card">
           <h3>Voice service</h3>
           <p id="app-provider-state" class="state">Checking…</p>
@@ -159,16 +182,7 @@
 
         </section>
 
-        <section class="card">
-          <div class="about">
-            <img src="icon.svg" alt="" />
-            <div>
-              <div class="who-name">spoonstill</div>
-              <div class="who-rev">still · local only</div>
-            </div>
-          </div>
 
-        </section>
       </div>
     </div>
   </section>
@@ -181,8 +195,8 @@
       <button id="fill-chapter" class="big">Import chapter…</button>
       <p class="whisper">
         Drop them here instead if you like. Recordings and <code>.txt</code>
-        scripts can come in the same drop, and anything you do not supply
-        becomes a silent scene you can write narration for.
+        scripts can come in the same drop or be added afterwards, and anything
+        you do not supply becomes a silent scene you can write narration for.
       </p>
       <button id="fill-back" class="link">← All projects</button>
     </div>
@@ -254,11 +268,13 @@
         <div>
           <h2>Scenes</h2>
           <p class="sub">Click a line to write what the scene says. Leave it empty and the scene is silent.
-        Use the arrows to reorder, and Remove to take a scene out — its files move to <code>removed/</code>, never deleted.</p>
+        Use the arrows to reorder, and Remove to take a scene out — its files move to <code>removed/</code>, never deleted.
+        Narration you already have can be added at any time: a recording or a <code>.txt</code> named after its scene
+        (<code>017.mp3</code>, <code>017.txt</code>) goes onto that scene.</p>
         </div>
         <div class="pane-tools">
           <button id="import-chapter">Import chapter…</button>
-          <button id="add">Add photos…</button>
+          <button id="add" title="Photos, recordings (.mp3, .m4a, .wav…) and .txt lines. A recording or a line named after a scene — 017.mp3 — goes onto that scene.">Add photos, audio, text…</button>
           <button id="reveal">Show in Finder</button>
           <button id="recheck">Re-check</button>
         </div>
@@ -577,6 +593,24 @@
 
     </main>
   </section>
+
+  <!-- D-218. A newer version, and the two answers to it. Not a <dialog>:
+       this window runs on macOS 12.0, whose WebKit has no showModal(). The
+       page keeps focus inside it and hears no other key while it is up. -->
+  <div id="update-dialog" class="modal" hidden>
+    <div id="update-box" class="modal-box" role="dialog" aria-modal="true" aria-labelledby="update-title" tabindex="-1">
+      <h2 id="update-title">A new version of spoonstill is ready</h2>
+      <p id="update-versions" class="sub"></p>
+      <p id="update-notes" class="modal-notes" hidden></p>
+      <div id="update-progress" class="progress" hidden><div id="update-bar" class="bar"></div></div>
+      <p id="update-doing" class="whisper left"></p>
+      <div class="modal-actions">
+        <button id="update-later">Later</button>
+        <button id="update-get" hidden>Downloads page</button>
+        <button id="update-install" class="primary">Update now</button>
+      </div>
+    </div>
+  </div>
 
   <div id="drop" class="drop" hidden><span>Drop to add at the end — or drop on one scene's row to put the picture there</span></div>
   <div id="drop-label" class="drop-label" hidden></div>

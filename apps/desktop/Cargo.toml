@@ -22,6 +22,12 @@ spoonstill-core = { workspace = true }
 tauri               = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
+# D-218. `~`, not `^`: `update.rs` hands the plugin a closure over its HTTP
+# client's builder, and the plugin's own docs say that client's crate can move
+# in a minor release. 2.14 is also the first line whose macOS install cannot
+# lose the installed app on failure (2.13.2) and whose signatures name the
+# version they are for (2.14.0) — an older one would compile and be worse.
+tauri-plugin-updater = "~2.14.1"
 serde      = { version = "1", features = ["derive"] }
 serde_json = "1"
 

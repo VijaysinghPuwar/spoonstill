@@ -29,6 +29,9 @@ ctrlc = "3"
 # Reads the workspace's own manifests to enforce D-010. A dev-dependency, so it
 # never reaches a shipped binary and never appears in a runtime dependency tree.
 toml = "1"
+# Reads `tauri.conf.json` and the list `scripts/updater-manifest.py` writes
+# (D-218). Already in the lockfile through the window; a dev-dependency here.
+serde_json = "1"
 
 [lints]
 workspace = true

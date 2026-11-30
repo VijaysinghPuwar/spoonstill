@@ -987,6 +987,10 @@ Rejected, with reasons:
 **What this is not:** M5. No notarization, no code signing, no auto-update, no
 third-party licence manifest, no pinned checksum-verified bundled FFmpeg. Every
 one of those is still in `plan.md` §M5 and none of them is discharged here.
+
+> **Amended 2026-11-30 by D-218:** the window updates itself from 0.1.30, with
+> updates signed by this project's own key. That is the one item on the list
+> above that has been discharged; the other four stand.
 `README.md` is the front door this creates, and it is the one document written
 for someone who has never read `decisions.md`.
 
@@ -3928,6 +3932,12 @@ twins — the second is the one that fails silently, since a release with the
 extra files works perfectly and is merely the thing this decision removed. The
 other asserts nothing anywhere mentions a `.msi`, in either direction: a dead
 reference or a returning bundle target both fail it.
+
+> **Amended 2026-11-30 by D-218:** five downloads, one list, **and two files
+> the app reads** — `updater-macOS.app.tar.gz` and `updater.json`, named for
+> what reads them and sorted below everything a person would click. The two
+> signatures are folded into `updater.json` and deleted, as the checksums are
+> folded into `SHA256SUMS.txt`.
 
 ### D-134 — The README opens with a real render, and it is generated · Accepted
 
@@ -10796,3 +10806,331 @@ do (*"Mah Shahn"*, *"Gahng"*).
 changed would re-speak a film. It re-speaks exactly the lines that were being
 read in the wrong voice, and no others: a line with no stray character, and
 every line of a project that names a voice, keys as it did.
+### D-217 — Narration that arrives after its pictures goes onto the scenes already there · Accepted
+
+**Reported 2026-11-29**, with a screenshot of a 280-scene project in which every
+scene read SILENT: *"i can import all the images but i can not imports all the
+naration files or if i have alreaady narated or made audio i can not import
+them"*. The folder holds `image 1-5/1.jpg … 280.jpg`, `Audio 1-5/001.mp3 …
+280.mp3` and `ch 1-5/001.txt … 280.txt`.
+
+**Reproduced on a copy of that folder before anything was changed.** With the
+280 pictures in the project as `001.jpg … 280.jpg`, `still add` of the 280
+recordings, of the 280 scripts, as a folder or as files, copied **nothing** and
+said *"nothing usable in those 280 arguments"*. `add_media` paired a recording
+only with a photograph **in the same drop** (D-080); whatever found none was
+counted as "no photo left to pair with" and not copied. The window's own log
+shows what the operator did instead: `Import chapter…` on `001.txt`, which made
+a scene 281, and then `New project` on the same folder, refused twice. The
+button that would have taken the files was labelled **Add photos…**.
+
+**What is left over after a drop's own photographs are served is now offered to
+the scenes already in the project, by the rule a drop has always used: by name
+first, then by position.**
+
+- **By name.** The same stem, folded for case (D-111), or the same **number**:
+  `17.mp3` and `017.mp3` both mean scene `017`. The zeros are ingest's and the
+  count is the operator's — the reporting folder counts its pictures `1.jpg`
+  and its recordings `001.mp3`. Digits only: `+17` parses as seventeen in Rust
+  and is not a count anyone wrote.
+- **By position.** A file whose name is no scene's — `Voice 014.m4a`, D-080's
+  ordinary case — goes onto the next scene that has none, in the folder scan's
+  own order (`import::rows::natural_key`, now shared, so "the nth scene" cannot
+  be a second sort). A `.md` is still never guessed (D-152).
+- **Nothing is replaced** (D-080's rule 2). A file that names a scene whose
+  place is taken is skipped with a reason naming the scene and the file that
+  holds it, and is **not** passed on to the position pass: a second take of
+  scene 1 placed on the first silent scene is the wrong voice on a scene nobody
+  named.
+- **A script's role is decided when it lands** (D-106, F-01): a caption if its
+  scene has a recording by then — including one from the same drop, which is
+  why recordings are placed first — and a line to speak if not.
+- A line waiting for its picture (D-193) is a scene and can be given its
+  recording. A number this drop's own photograph is about to take is not
+  offered, or two copies would claim one name and the drop would stop.
+- **Not in a manifest project.** A file beside `scenes.csv` belongs to no row
+  of it (D-050); leftovers there are counted as before.
+
+**Not changed:** pairing inside a drop, and what happens to files no scene is
+left for — counted, reported, not copied.
+
+**The limit of it, stated.** After the pictures are in, their own names are
+gone, so a recording is matched to the scene's number. If scenes were removed
+or reordered in between, the numbers no longer mean what the files meant, and
+neither rule can know.
+
+**Surfaces.** `still add` prints one row per file placed — the scene, what it
+is to it, and whether its place was a guess. The window's button reads **Add
+photos, audio, text…**, the Scenes header says narration can be added at any
+time, and the status line shows the first two refusals and a count instead of
+all of them. `add_media` now writes its summary to the activity log; the row
+this report was read back from said "window command finished" and nothing else.
+
+**Measured on the copy of the reporting folder:** 280 recordings added in
+**0.30 s**, then 280 scripts as captions; **0 of 560** files differ from the
+source of the same number; `still validate` went from *"0 narrated, 0 supplied,
+280 silent"* to *"0 narrated, 280 supplied, 0 silent"*; adding two of them again
+copied nothing and named both scenes. The first six scenes, scripts first and
+recordings second, rendered to **25.855 s against 25.833 s expected**.
+
+**Tests.** Eleven in `ingest`, one through the window's own command
+(`narration_added_after_the_pictures_reaches_their_scenes`). Nine mutations were
+run and each failed the test that guards it — the fix switched off fails eight.
+
+### D-218 — The window updates itself, and trusts one key · Accepted
+
+**Asked for 2026-11-29** by the author: *"everytime we have to remove the old
+version and install the new version … as long as the software or pc is
+connected to the internet it will give a update popup now later and we can also
+do from setting also update now or scan for update … make it secure"*.
+
+Thirty releases had reached an operator the same way: they heard there was one,
+downloaded it, dragged it over the old one and, on a Mac, talked Gatekeeper
+round again (D-099). `plan.md` put the cure in M5 beside code signing —
+*"Auto-update via the Tauri updater with signing keys configured and insecure
+transport rejected in release builds"* — and it does not need to wait there:
+the updater's signature is this project's own key and costs nothing, where an
+operating system's certificate costs money and lead time. **This discharges
+that one line of M5 and no other.** The builds are still not code-signed, not
+notarized, and still use the operator's FFmpeg (D-062, D-087).
+
+#### What it does
+
+- **When it opens, and every six hours while it is open**, the window asks
+  whether a newer version has been published. A check that could not be made is
+  retried after fifteen minutes, so a laptop opened before its Wi-Fi has joined
+  finds a release that afternoon. The time is kept against the wall clock on a
+  five-minute tick, not with one long timer: a machine that sleeps runs no
+  timers, and six hours has to mean six hours.
+- **When there is one, a dialog says so: Later, or Update now.** *Update now*
+  downloads it, verifies it, puts it where the old one was and starts it. On
+  the author's Mac that was **63 ms** from verified to in place and the new
+  version had finished its own first check **2.9 s** after that.
+- ***Later* is a day, for that version**, or until the app is next opened. A
+  newer release than the one put off is raised at once.
+- **Settings › Updates** has the version that is running, *Check for updates*,
+  *Update now* when there is one, and the downloads page. Home's Settings
+  button says *update available* in words while one is waiting (D-091).
+- **Never over a render.** The dialog waits for a render to end, and
+  `update_install` refuses while one is running — in Rust, beside the render
+  slot, because installing ends the process and a button the page is trusted
+  to have disabled is not a guard.
+
+#### What is trusted
+
+**The signature, and only the signature.** Each update is signed with an
+Ed25519 key (minisign). The public half is in `tauri.conf.json` and compiled
+into the binary; the private half is two repository secrets that one step of
+one job is handed. A file that does not verify is never unpacked.
+
+- **The signature names its version** (`requireSignedVersion`). The list of
+  releases is fetched over TLS and is not itself signed, so without this a
+  tampered list could announce a new number over the genuine, signed installer
+  of an **old** release. Turned on from the first release that has an updater,
+  so there is no older signature in the field it would have to forgive.
+- **`https`, enforced.** The plugin refuses any other endpoint in a release
+  build. Nothing depends on GitHub being honest, only on it being reachable.
+- **Never downwards.** Only a version greater than the running one is offered.
+- **The page chooses nothing.** `update_check`, `update_later` and
+  `update_install` take no argument: no address, no version, no file. The
+  plugin's own commands, which do take them, are never granted — the
+  capability file holds no `updater:` permission. A page that has gone wrong
+  can at most install the release this build's own key vouches for.
+- **The notes are a stranger's text.** They are not covered by the signature,
+  so Rust bounds them at 600 characters and strips control characters, and the
+  page sets them with `textContent`. The rehearsal's notes held an
+  `<img onerror=…>` on purpose; it was drawn as those characters.
+
+#### The plugin, and why that version
+
+`tauri-plugin-updater` **2.14.1**, pinned `~2.14`. Not the newest for its own
+sake — three things between 2.12.0 and it are the reason this is safe to ship:
+
+| | |
+|---|---|
+| 2.13.2 | On macOS **a failed install no longer deletes the installed app**: the bundles are swapped in one `renamex_np`, or the old one is restored. |
+| 2.13.3 | `minisign-verify` 0.3, which rejects a signature with a non-canonical `S`. |
+| 2.14.0 | The signature can name its version, and `install` verifies the bytes it is handed. |
+
+It needs Tauri 2.12, so **Tauri moved from 2.11.5 to 2.12.7** and the bundler
+from 2.11.4 to **2.12.6** (the release that shipped with it, and the first
+whose signatures carry a version). 53 crates arrived, `rustls` and `ring`
+among them: `cargo audit` found **nothing new in 581**, and five ignored
+advisories *left* with Tauri 2.11's `unic-*` (D-129's list is 18).
+
+#### Where it will not
+
+**A copy the bundler never made is not offered an update at all**, and this is
+a guard against destroying something rather than a nicety. The updater installs
+over "the bundle the executable is in"; for a bare binary that is the folder it
+sits in, so an update accepted from `target/release/spoonstill-desktop` would
+swap the whole of `target/release` for an application. A debug build, a binary
+outside a `.app`, and a Windows binary no installer placed all say why and
+point at the downloads page. So does a copy run from a disk image or from
+Gatekeeper's read-only translocation, before the download rather than after it.
+
+#### What a release publishes now
+
+Five downloads and one list (D-133), **and two files the app reads**:
+`updater-macOS.app.tar.gz` — the universal `.app`, named for what reads it so
+it is not a second thing to click beside the `.dmg` — and `updater.json`, which
+every installed copy asks for at `releases/latest/download/`. On Windows the
+update is the installer itself: one file, two uses. The two `.sig` files are
+folded into `updater.json` and deleted, as the checksums are folded into
+`SHA256SUMS.txt`.
+
+**Verified before it is public.** The publish job checks each signature with
+`minisign` — the reference implementation, a second one on purpose, since the
+app verifies with a Rust crate — against the key in the tree **and the version
+in the tag**, before the release is undrafted. Run under bash on a made-up
+release: it passes a good one and exits 1 for a file signed for another
+version, a file with one byte changed, and a file signed with another key.
+`updater.json` is written by `scripts/updater-manifest.py`, which a test runs
+on every push, because a workflow is executed by nobody until a tag is cut.
+
+**What the dialog says about a release is the tag's own message.**
+
+#### The first one is by hand
+
+0.1.29 and everything before it has no updater, so **0.1.30 is installed the
+old way, once**. After that it is the dialog.
+
+#### The key
+
+The private half is at `~/.tauri/spoonstill-updater.key` on the author's Mac,
+encrypted; its password is in the login Keychain as *spoonstill updater signing
+key*; and both are repository secrets (`TAURI_SIGNING_PRIVATE_KEY`,
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`). **If the key is lost, no installed copy
+can ever be updated again** — a release signed with a new key is, to them, a
+file somebody else signed — and every operator reinstalls by hand once. It is
+worth a second copy somewhere that is not this laptop.
+
+#### It ships no test hook
+
+A `--update` flag was written first — install without asking, then quit — so
+that the update could be executed where nothing can press a button. It was
+taken out before it shipped: it put an install-without-consent path into every
+copy for the benefit of a test, and it tested that path rather than the one an
+operator's click takes.
+
+`scripts/update-e2e.py` does it without one. It builds the tree twice — signed
+as itself, and as version 0.0.1 — and the old build's page is this tree's page
+**plus one line, appended to a copy**, that presses *Update now* when the
+dialog appears. The Rust is unchanged. It installs the old one as an operator
+has it, serves the new one from the same machine with a key made for the run,
+and has it update three times: a download with one byte changed and a new
+version number over a build signed for another **must be refused**, and then
+the real one must install, start again by itself and find nothing newer. The
+refusals come first because a signature check that has only been seen to say
+yes has not been seen to work. CI runs it on macOS and on Windows on every
+push; it needs neither the release key nor a release.
+
+**It found a defect on its first run, by accident.** The stand-in's window
+appeared on the author's screen while they were working, and the update
+installed itself **2.7 s** after the dialog opened without any test having
+pressed anything: the dialog arrived with *Update now* focused, in front of
+somebody typing. Nobody asks for this dialog, so nothing in it is armed now —
+the focus goes to the box, Tab reaches the buttons, Escape is *Later*.
+
+#### Measured
+
+On the author's Mac (macOS 27.2, Apple Silicon), `update-e2e.py`, start to
+finish in **108 s** including both builds:
+
+- *tampered* — refused with *"The signature verification failed"*, still 0.0.1.
+- *rollback* — refused with *"signed for version 0.1.30 but the update
+  endpoint announced version 9.9.9"*, still 0.0.1.
+- *genuine* — 6,796,611 bytes verified, in place 63 ms later, relaunched by
+  itself, and the relaunched 0.1.30 wrote *"0.1.30 is the newest version"*.
+
+And again with the old copy put in **`/Applications`** and opened through
+LaunchServices, as a double-click opens it — the place macOS guards, and an
+unsigned app replacing itself there was the thing most likely not to be
+allowed. All three cases the same, **109 s**, no request for a password, and
+nothing left beside the app.
+
+34 mutations, one per property a test claims — the key reaching a second step,
+`requireSignedVersion` off, the dialog arming its button, a build directory
+being offered an update — **34 caught**.
+
+#### What this is not, and what is not known
+
+- **Windows has been compiled and not run** by the author; there is no Windows
+  machine here. The `update` job is where it first executes.
+- **The command line is not updated by this.** `still` is a different file,
+  put somewhere else by `install.sh`, and re-running that is still how it
+  moves. The window links the same code and does not use the `still` on PATH.
+- **There is no switch to stop it asking.** A check is one `GET` of
+  `updater.json` from github.com, with `tauri-plugin-updater/2.14.1` as its
+  user agent and nothing about the operator or their projects in it.
+- **Not D-012's refusal.** D-012 refuses a *renderer* that fetches a build
+  nobody chose, because its output could not then be reproduced. This is the
+  shell replacing itself with the release its operator pressed a button for,
+  signed by the key they already trust; no render fetches anything.
+- **D-010 holds, with one stated exception.** Every other command in `main.rs`
+  is a translation of `spoonstill-app`. These are not, because what they act
+  on is the shell's own bundle and there is no question here the command line
+  could answer differently.
+
+### D-219 — A scene with a recording shows what the recording says, and it can be written · Accepted
+
+**Reported 2026-11-30**, the morning after D-217: *"when i insert the audio i do
+not have any option to import txt because of that the subtitle can not be
+gerateed"*.
+
+**Read back from the activity log before anything was changed** — which D-217
+had made possible that same morning, by having `add_media` write down what it
+did. The operator, in a build with D-217 in it, added the 280 text files
+(*"280 scripts to speak added to the scenes they are named for"*) and fourteen
+seconds later the 280 recordings (*"280 recordings added to the scenes they are
+named for"*). Both imports did exactly what they say. The folder held `001.mp3`
+and `001.txt` side by side, 280 times, which is a recorded scene with its
+caption (D-106).
+
+**And the window then showed none of the words.** For a scene with a recording
+the grid drew the recording's **file name** in the cell where a scene's words
+go, and left the cell closed: no click, no keyboard, a tooltip saying the scene
+has a recording. So the text the operator had just imported vanished from the
+screen at the moment their audio arrived, and what they concluded is what the
+screen told them — that a recorded scene has nowhere for words, and therefore
+no subtitles. The files were right and the report was right.
+
+`set_narration` already did the correct thing for such a scene, and a test has
+held it to that since D-106: writing words beside a recording leaves the scene
+recorded and makes the words its caption. The page simply never asked.
+
+**A recorded scene's cell now holds what the recording says.**
+
+- The words are drawn there. The recording is named beside the picture it
+  belongs with — `001.jpg + 001.mp3` — so both files are still on the row.
+- The cell opens, like any other row's, on the caption that is there, and
+  saves through the same command. An empty one reads *"Write what this
+  recording says, for its subtitle…"*.
+- The line under the grid says what was saved from the row Rust hands back,
+  not from what was typed: beside a recording a line is **shown**, not spoken,
+  and *"Scene 003 will be spoken"* would have been a second wrong sentence.
+- The Subtitles screen, when some scenes have no words, says where words come
+  from.
+
+**The editor opens on the existing caption, and that is the half that would
+have destroyed something.** Opening it empty over a scene that has words and
+pressing Enter is a save of nothing, which deletes `NNN.txt`. The test asserts
+the three properties separately — drawn, opens, opens on what is there —
+because each alone leaves the defect in place or adds a worse one.
+
+**Measured on the reporting folder's own files**, in the reported order —
+six pictures, then their six recordings, then their six text files, each added
+on its own: `6 photos, 6 silent`, `6 recordings added to the scenes they are
+named for`, `6 captions added to the scenes they are named for`. Rendered with
+`--subtitles recap --srt`: **25.855 s against 25.833 s expected**, a `.srt` of
+**20 cues** whose words are **identical** to the six text files end to end, and
+*"Base City D Six."* in the frame at 1.5 s.
+
+**What the same log shows and this does not change.** Between the two imports
+the operator also added the 280 pictures a second time, and the project now has
+560 scenes, the last 280 of them silent and byte for byte the first 280.
+Nothing was wrong with that drop — a second drop appends (D-080) — but it is
+the second time in two days that "import everything for this chapter" has
+meant three folders in a row, and a drop of pictures that are all already in
+the project is at least worth saying so. Not built here: whether the same
+photograph twice is a mistake or a title card is the author's call.

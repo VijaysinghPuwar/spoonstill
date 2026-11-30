@@ -40,6 +40,23 @@
 //! The sort is natural rather than lexicographic: `IMG_2.jpg` precedes
 //! `IMG_10.jpg`, because the operator counts in decimal and `sort` does not.
 //!
+//! ## Words and recordings that arrive after their photographs
+//!
+//! Everything above pairs a recording with a photograph **in the same drop**.
+//! Until D-217 that was the only pairing there was: a recording or a script
+//! that found no photograph beside it was counted and not copied. So the
+//! ordinary order of work — put the pictures in, then the narration — ended at
+//! *"nothing usable in those 280 arguments"*, and the only way through was to
+//! start again with everything in one drop.
+//!
+//! What is left over after a drop's own photographs are served is now offered
+//! to **the scenes already in the project**, by the same rule in the same
+//! order: by name first (`017.mp3` is scene `017`'s, and so is `17.mp3` — a
+//! number is compared as a number), then by position among the scenes that
+//! still have none. Rule 2 holds here too: a scene that already has a
+//! recording keeps it, and the file that named it is reported, never guessed
+//! onto some other scene.
+//!
 //! ## What this module never does
 //!
 //! It does not write `project.yaml`. An absent settings file is a valid project
@@ -55,7 +72,8 @@ use std::path::{Path, PathBuf};
 use spoonstill_core::path_safety::without_verbatim_prefix;
 
 use crate::import::rows::{
-    AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, POSITIONAL_TEXT_EXTENSIONS, TEXT_EXTENSIONS,
+    AUDIO_EXTENSIONS, DEFAULT_MANIFEST, IMAGE_EXTENSIONS, POSITIONAL_TEXT_EXTENSIONS,
+    TEXT_EXTENSIONS,
 };
 
 /// The smallest number of digits a scene name gets: `001`, not `1`.
@@ -98,6 +116,37 @@ pub struct Copied {
     pub name: String,
 }
 
+/// What a file is to the scene it joined (D-217).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinedAs {
+    /// The scene's narration, as recorded.
+    Recording,
+    /// Words a voice will speak: the scene has no recording.
+    Line,
+    /// Words shown over a recording (D-106): the scene has one, so nothing
+    /// here is spoken or billed.
+    Caption,
+}
+
+/// A recording or a script that went onto a scene **already in the project**
+/// (D-217).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joined {
+    /// Where it came from. Untouched.
+    pub source: PathBuf,
+    /// What it is called inside the project — `017.mp3`.
+    pub name: String,
+    /// The scene it went onto, as the folder spells it — `017`.
+    pub scene: String,
+    /// What it is to that scene.
+    pub role: JoinedAs,
+    /// Whether its own name said which scene — `017.mp3`, `17.mp3` — rather
+    /// than its place among the files it arrived with. Reported because a
+    /// placement by order is a guess, and the report is the only place an
+    /// operator can check one.
+    pub by_name: bool,
+}
+
 /// One file that was not copied, and the reason in the operator's terms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
@@ -118,7 +167,11 @@ pub struct Ingested {
     pub scripts: Vec<Copied>,
     /// Files that were not media, or could not be used.
     pub skipped: Vec<Skipped>,
-    /// Recordings with no photo left to pair with, so they were not copied.
+    /// Recordings and scripts that went onto scenes already in the project
+    /// (D-217), in the order they were placed.
+    pub joined: Vec<Joined>,
+    /// Recordings with no photo left to pair with — in the drop, or among the
+    /// scenes already in the project (D-217) — so they were not copied.
     ///
     /// This is the one mismatch worth naming: more narration than stills means
     /// the operator is missing photos, and silently dropping the tail would
@@ -142,7 +195,10 @@ impl Ingested {
     /// Whether anything at all landed in the project.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.images.is_empty() && self.audio.is_empty() && self.scripts.is_empty()
+        self.images.is_empty()
+            && self.audio.is_empty()
+            && self.scripts.is_empty()
+            && self.joined.is_empty()
     }
 
     /// The recording that came in with this still, if one did.
@@ -196,11 +252,17 @@ impl Ingested {
     /// One line, in the shape both the terminal and the window want.
     #[must_use]
     pub fn summary(&self) -> String {
-        let mut parts = vec![format!(
-            "{} photo{}",
-            self.images.len(),
-            plural(self.images.len())
-        )];
+        let mut parts = Vec::new();
+        // "0 photos" leads a drop that brought none only when it brought
+        // nothing else either. A drop of 280 recordings onto 280 scenes is not
+        // a drop of no photographs that happened to do something (D-217).
+        if !self.images.is_empty() || self.joined.is_empty() {
+            parts.push(format!(
+                "{} photo{}",
+                self.images.len(),
+                plural(self.images.len())
+            ));
+        }
         if !self.audio.is_empty() {
             parts.push(format!(
                 "{} narration{} paired",
@@ -226,6 +288,29 @@ impl Ingested {
         if self.image_without_audio > 0 {
             parts.push(format!("{} silent", self.image_without_audio));
         }
+        // Where they went, in the two ways they can have got there (D-217).
+        // A placement by order names the scene it started at, because that is
+        // the half that is a guess.
+        let named: Vec<&Joined> = self.joined.iter().filter(|j| j.by_name).collect();
+        if !named.is_empty() {
+            parts.push(format!(
+                "{} added to the scene{} named for",
+                counted(&named),
+                if named.len() == 1 {
+                    " it is"
+                } else {
+                    "s they are"
+                }
+            ));
+        }
+        let placed: Vec<&Joined> = self.joined.iter().filter(|j| !j.by_name).collect();
+        if let Some(first) = placed.first() {
+            parts.push(format!(
+                "{} added in order to the scenes that had none, from scene {}",
+                counted(&placed),
+                first.scene
+            ));
+        }
         let orphans = self.audio_without_image + self.script_without_image;
         if orphans > 0 {
             parts.push(format!("{orphans} file{} with no photo", plural(orphans)));
@@ -234,6 +319,27 @@ impl Ingested {
             parts.push(format!("{} skipped", self.skipped.len()));
         }
         parts.join(", ")
+    }
+}
+
+/// `3 recordings, 2 scripts to speak and 1 caption`, leaving out what is not
+/// there.
+fn counted(joined: &[&Joined]) -> String {
+    let count = |role: JoinedAs| joined.iter().filter(|j| j.role == role).count();
+    let mut said = Vec::new();
+    for (n, one) in [
+        (count(JoinedAs::Recording), "recording"),
+        (count(JoinedAs::Line), "script"),
+        (count(JoinedAs::Caption), "caption"),
+    ] {
+        if n > 0 {
+            let to_speak = if one == "script" { " to speak" } else { "" };
+            said.push(format!("{n} {one}{}{to_speak}", plural(n)));
+        }
+    }
+    match said.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => said.join(""),
     }
 }
 
@@ -547,13 +653,49 @@ pub fn add_media(root: &Path, sources: &[PathBuf]) -> Result<Ingested, IngestErr
 
     let (narration, spare_audio) = assign(&images, audio, any_recording);
     let (lines, spare_scripts) = assign(&images, scripts, a_plain_script);
-    report.audio_without_image = spare_audio.len();
+
+    let start = next_index(root);
+    let width = MIN_WIDTH.max(digits(start + images.len().saturating_sub(1)));
+
+    // D-217: what this drop's own photographs did not take is offered to the
+    // scenes already here. Decided before anything is copied, from the folder
+    // as it stands, so the answer does not depend on how far a copy got.
+    //
+    // Not in a project whose scenes come from a CSV: a file copied in beside
+    // `scenes.csv` belongs to no row of it, and that file is the operator's to
+    // edit (D-050). There the leftovers are counted exactly as they always
+    // were.
+    let scenes = if root.join(DEFAULT_MANIFEST).is_file() {
+        Vec::new()
+    } else {
+        // Without the numbers this drop's photographs are about to take: a
+        // line waiting at one of them (D-193) is being served by that
+        // photograph and whatever came with it, not by a leftover.
+        scenes_in(root, start..start + images.len())
+    };
+    let recordings = offer(
+        &scenes,
+        spare_audio,
+        |scene| scene.audio.as_deref(),
+        "a recording",
+        any_recording,
+    );
+    let words = offer(
+        &scenes,
+        spare_scripts,
+        |scene| scene.text.as_deref(),
+        "its words",
+        a_plain_script,
+    );
+    report.skipped.extend(recordings.refused);
+    report.skipped.extend(words.refused);
+    report.audio_without_image = recordings.spare.len();
 
     // A script that was left over for two different reasons: there was no still
     // for it, or it is a `.md` and this importer will not guess (D-152). Both
     // are reported, and the second says what to do about it — silence would
     // leave an operator wondering where their words went.
-    for script in spare_scripts {
+    for script in words.spare {
         if a_plain_script(&script) {
             report.script_without_image += 1;
         } else {
@@ -565,8 +707,6 @@ pub fn add_media(root: &Path, sources: &[PathBuf]) -> Result<Ingested, IngestErr
             });
         }
     }
-    let start = next_index(root);
-    let width = MIN_WIDTH.max(digits(start + images.len().saturating_sub(1)));
 
     for (offset, image) in images.iter().enumerate() {
         let stem = format!("{:0width$}", start + offset, width = width);
@@ -593,7 +733,244 @@ pub fn add_media(root: &Path, sources: &[PathBuf]) -> Result<Ingested, IngestErr
         }
     }
 
+    // Recordings before scripts, because what a script *is* depends on whether
+    // its scene has a recording by the time it lands (D-106): a caption if so,
+    // a line to speak if not. A script reported as a line to speak beside a
+    // recording that arrived in the same drop would overstate what the voice
+    // service is about to be asked for — F-01, again.
+    let mut recorded: Vec<usize> = Vec::new();
+    for (source, at, by_name) in recordings.placed {
+        let scene = &scenes[at];
+        let copied = copy_in(root, &source, &scene.stem)?;
+        recorded.push(at);
+        report.joined.push(Joined {
+            source: copied.source,
+            name: copied.name,
+            scene: scene.stem.clone(),
+            role: JoinedAs::Recording,
+            by_name,
+        });
+    }
+    for (source, at, by_name) in words.placed {
+        let scene = &scenes[at];
+        let copied = copy_in(root, &source, &scene.stem)?;
+        report.joined.push(Joined {
+            source: copied.source,
+            name: copied.name,
+            scene: scene.stem.clone(),
+            role: if scene.audio.is_some() || recorded.contains(&at) {
+                JoinedAs::Caption
+            } else {
+                JoinedAs::Line
+            },
+            by_name,
+        });
+    }
+
     Ok(report)
+}
+
+/// A scene already in the project, as far as a late arrival is concerned
+/// (D-217): what it is called, and which of its two places are taken.
+#[derive(Debug)]
+struct Existing {
+    /// Its stem as the folder spells it — `017`, or `Shot` — which is the name
+    /// a file has to take to belong to it.
+    stem: String,
+    /// Its recording's file name, when it has one.
+    audio: Option<String>,
+    /// Its script's file name, when it has one.
+    text: Option<String>,
+}
+
+/// Every scene in the folder, in film order, except the numbers in `arriving`.
+///
+/// The folder scan's own definition, so the two cannot disagree about what a
+/// scene is (`import::rows::from_convention`): files sharing a stem, folded
+/// for case (D-111), are one scene if one of them is a still — or if the stem
+/// is a number, which is a line waiting for its picture (D-193). A dotfile is
+/// never part of one (D-203), and the order is the scan's natural order, by
+/// the scan's own key.
+fn scenes_in(root: &Path, arriving: std::ops::Range<usize>) -> Vec<Existing> {
+    use crate::import::rows::natural_key as film_order;
+
+    #[derive(Default)]
+    struct Group {
+        stem: String,
+        still: bool,
+        audio: Option<String>,
+        text: Option<String>,
+    }
+
+    let mut names: Vec<String> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    // Sorted, so which of two files a scene is said to hold is the same answer
+    // on every filesystem — and the same one the scan gives (D-111).
+    names.sort_unstable();
+
+    let mut groups = std::collections::BTreeMap::new();
+    for name in names {
+        let path = Path::new(&name);
+        let (Some(stem), Some(kind)) = (path.file_stem().and_then(OsStr::to_str), kind_of(path))
+        else {
+            continue;
+        };
+        let group: &mut Group = groups
+            .entry((film_order(stem), stem.to_lowercase()))
+            .or_insert_with(|| Group {
+                stem: stem.to_owned(),
+                ..Group::default()
+            });
+        match kind {
+            Kind::Image => group.still = true,
+            Kind::Audio => {
+                group.audio.get_or_insert(name);
+            }
+            Kind::Text => {
+                group.text.get_or_insert(name);
+            }
+        }
+    }
+
+    groups
+        .into_values()
+        .filter(|group| group.still || group.stem.parse::<usize>().is_ok())
+        .filter(|group| {
+            group
+                .stem
+                .parse::<usize>()
+                .map_or(true, |number| !arriving.contains(&number))
+        })
+        .map(|group| Existing {
+            stem: group.stem,
+            audio: group.audio,
+            text: group.text,
+        })
+        .collect()
+}
+
+/// What became of the files offered to the scenes already in the project.
+struct Offered {
+    /// A file, the scene it goes onto (an index into the scenes offered), and
+    /// whether its own name chose that scene.
+    placed: Vec<(PathBuf, usize, bool)>,
+    /// Files that named a scene whose place was taken.
+    refused: Vec<Skipped>,
+    /// Files no scene was left for, in order.
+    spare: Vec<PathBuf>,
+}
+
+/// Offer leftover files of one kind to the scenes already in the project
+/// (D-217): **by name first, then by position** — [`assign`]'s rule, for the
+/// same reasons, against scenes instead of the drop's own stills.
+///
+/// `taken` says which file already holds this kind's place on a scene.
+/// `holding` is how to say so: *a recording*, *its words*.
+///
+/// A file that names a scene whose place is taken is **refused**, and is not
+/// passed on to the second pass. Its name is a statement about which scene it
+/// is for; placing a second take of scene 1 on the first scene that happens
+/// to be silent would put the wrong voice on a scene nobody named, in a film
+/// that reports success. And nothing here can replace a file (rule 2), so
+/// the recording that is already there stays.
+fn offer(
+    scenes: &[Existing],
+    pool: Vec<PathBuf>,
+    taken: fn(&Existing) -> Option<&str>,
+    holding: &str,
+    may_guess: fn(&Path) -> bool,
+) -> Offered {
+    let mut offered = Offered {
+        placed: Vec::new(),
+        refused: Vec::new(),
+        spare: Vec::new(),
+    };
+    // Which file, of this drop's, has claimed each scene's place so far.
+    let mut claimed: Vec<Option<String>> = vec![None; scenes.len()];
+    let mut unnamed = Vec::new();
+
+    for file in pool {
+        let Some(at) = scene_named_by(scenes, &file) else {
+            unnamed.push(file);
+            continue;
+        };
+        match taken(&scenes[at]).or(claimed[at].as_deref()) {
+            Some(holder) => offered.refused.push(Skipped {
+                reason: format!(
+                    "scene {} already has {holding}, {holder} — nothing is ever replaced, \
+                     so this one was not copied",
+                    scenes[at].stem
+                ),
+                source: file,
+            }),
+            None => {
+                claimed[at] = Some(file_name_of(&file));
+                offered.placed.push((file, at, true));
+            }
+        }
+    }
+
+    // What is left named no scene. Only what this caller will guess about
+    // goes into the second pass (D-152); the rest is handed back.
+    let (guessable, kept_back): (Vec<PathBuf>, Vec<PathBuf>) =
+        unnamed.into_iter().partition(|path| may_guess(path));
+    let mut free = (0..scenes.len())
+        .filter(|&at| taken(&scenes[at]).is_none() && claimed[at].is_none())
+        .collect::<Vec<_>>()
+        .into_iter();
+    for file in guessable {
+        match free.next() {
+            Some(at) => offered.placed.push((file, at, false)),
+            None => offered.spare.push(file),
+        }
+    }
+    offered.spare.extend(kept_back);
+    offered
+}
+
+/// The scene a file's own name points at, if it points at one.
+///
+/// The same spelling first — `Shot.wav` is `Shot.jpg`'s whatever the case
+/// (D-111). Then the same **number**: `17.mp3` and `017.mp3` both mean scene
+/// `017`, because the zeros are this program's (ingest pads to three) and the
+/// count is the operator's. The project that reported this kept its pictures
+/// as `1.jpg` and its recordings as `001.mp3`.
+fn scene_named_by(scenes: &[Existing], file: &Path) -> Option<usize> {
+    let stem = file.file_stem().and_then(OsStr::to_str)?;
+    let folded = stem.to_lowercase();
+    scenes
+        .iter()
+        .position(|scene| scene.stem.to_lowercase() == folded)
+        .or_else(|| {
+            let number = counted_as(stem)?;
+            scenes
+                .iter()
+                .position(|scene| counted_as(&scene.stem) == Some(number))
+        })
+}
+
+/// A stem that is a count and nothing else — `017`, `17` — as that count.
+///
+/// Digits only, checked rather than left to `parse`, which also accepts a
+/// leading `+` and would call `+17.mp3` scene seventeen's.
+fn counted_as(stem: &str) -> Option<u128> {
+    if stem.is_empty() || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse().ok()
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Decide which recording, or which script, belongs to which still.
@@ -973,6 +1350,301 @@ mod tests {
             fs::read_to_string(project.0.join("p/002.txt")).expect("kept"),
             "waiting line"
         );
+    }
+
+    /// D-217, as it was reported: the pictures were put in first — they became
+    /// `001.jpg` … — and the recordings afterwards, named `001.mp3` …. Every
+    /// one was refused as "no photo left to pair with", because pairing only
+    /// ever looked at the photographs in the same drop.
+    #[test]
+    fn recordings_added_after_the_photos_go_onto_the_scenes_they_name() {
+        let temp = Temp::new("late-audio");
+        let root = temp.0.join("p");
+        for n in ["001", "002", "003"] {
+            temp.file(&format!("p/{n}.jpg"), b"j");
+        }
+        let takes = vec![
+            temp.file("in/001.mp3", b"one"),
+            temp.file("in/002.mp3", b"two"),
+            temp.file("in/003.mp3", b"three"),
+        ];
+
+        let report = add_media(&root, &takes).expect("adds");
+
+        assert!(!report.is_empty(), "a drop that did something is not empty");
+        assert_eq!(report.audio_without_image, 0);
+        assert_eq!(
+            temp.names("p"),
+            [
+                "001.jpg", "001.mp3", "002.jpg", "002.mp3", "003.jpg", "003.mp3"
+            ]
+        );
+        assert_eq!(
+            fs::read(root.join("002.mp3")).expect("copied"),
+            b"two",
+            "each recording is on the scene its own name says"
+        );
+        assert!(
+            report
+                .joined
+                .iter()
+                .all(|j| j.by_name && j.role == JoinedAs::Recording),
+            "{:?}",
+            report.joined
+        );
+        assert_eq!(
+            report.summary(),
+            "3 recordings added to the scenes they are named for"
+        );
+        assert!(
+            takes.iter().all(|take| take.is_file()),
+            "copied, never moved"
+        );
+    }
+
+    /// D-217. The zeros are ours and the count is the operator's: the project
+    /// that reported this kept its pictures as `1.jpg` and its recordings as
+    /// `001.mp3`, and the reverse is as likely.
+    #[test]
+    fn a_number_names_its_scene_however_many_zeros_it_is_written_with() {
+        let temp = Temp::new("late-number");
+        temp.file("p/007.jpg", b"j");
+        temp.file("p/012.jpg", b"j");
+        let seven = temp.file("in/7.mp3", b"seven");
+        let twelve = temp.file("in/0012.txt", b"twelve");
+
+        let report = add_media(&temp.0.join("p"), &[seven, twelve]).expect("adds");
+
+        assert_eq!(
+            temp.names("p"),
+            ["007.jpg", "007.mp3", "012.jpg", "012.txt"]
+        );
+        assert!(
+            report.joined.iter().all(|j| j.by_name),
+            "{:?}",
+            report.joined
+        );
+        // `+7` parses as seven in Rust and is not a count anyone wrote.
+        assert_eq!(counted_as("+7"), None);
+        assert_eq!(counted_as("007"), counted_as("7"));
+    }
+
+    /// D-217, and rule 2 of the module note: nothing here can replace a file.
+    /// A second take of a scene that has one is reported against that scene —
+    /// and is **not** passed on to be guessed onto the next silent scene, which
+    /// would put the wrong voice on a scene nobody named.
+    #[test]
+    fn a_scene_that_has_a_recording_keeps_it_and_the_newcomer_is_not_guessed_elsewhere() {
+        let temp = Temp::new("late-taken");
+        temp.file("p/001.jpg", b"j");
+        temp.file("p/001.wav", b"the first take");
+        temp.file("p/002.jpg", b"j");
+        let retake = temp.file("in/001.mp3", b"a second take");
+
+        let report = add_media(&temp.0.join("p"), &[retake]).expect("adds");
+
+        assert_eq!(temp.names("p"), ["001.jpg", "001.wav", "002.jpg"]);
+        assert_eq!(
+            fs::read(temp.0.join("p/001.wav")).expect("kept"),
+            b"the first take"
+        );
+        assert!(report.joined.is_empty(), "{:?}", report.joined);
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        let said = &report.skipped[0].reason;
+        assert!(
+            said.contains("scene 001") && said.contains("001.wav"),
+            "the reason names the scene and what holds it: {said}"
+        );
+    }
+
+    /// D-217. Two files in one drop that both mean scene 1 cannot both have
+    /// it; the second says which file got there first.
+    #[test]
+    fn two_files_naming_one_scene_do_not_both_land_on_it() {
+        let temp = Temp::new("late-twice");
+        temp.file("p/001.jpg", b"j");
+        let a = temp.file("in/001.mp3", b"a");
+        let b = temp.file("in/1.wav", b"b");
+
+        let report = add_media(&temp.0.join("p"), &[a, b]).expect("adds");
+
+        assert_eq!(report.joined.len(), 1, "{:?}", report.joined);
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert_eq!(temp.names("p").len(), 2, "{:?}", temp.names("p"));
+    }
+
+    /// D-217. A recorder names its files `Voice 014.m4a`; that is D-080's
+    /// ordinary case and it has to work after the photographs are in as well
+    /// as with them. Placed in order on the scenes that have none — and said
+    /// to be, because it is a guess.
+    #[test]
+    fn recordings_that_name_no_scene_fill_the_scenes_that_have_none_in_order() {
+        let temp = Temp::new("late-order");
+        temp.file("p/001.jpg", b"j");
+        temp.file("p/001.wav", b"already narrated");
+        temp.file("p/002.jpg", b"j");
+        temp.file("p/003.jpg", b"j");
+        let a = temp.file("in/Voice 014.m4a", b"a");
+        let b = temp.file("in/Voice 015.m4a", b"b");
+        let c = temp.file("in/Voice 016.m4a", b"c");
+
+        let report = add_media(&temp.0.join("p"), &[c, a, b]).expect("adds");
+
+        assert_eq!(
+            fs::read(temp.0.join("p/002.m4a")).expect("first free"),
+            b"a"
+        );
+        assert_eq!(fs::read(temp.0.join("p/003.m4a")).expect("second"), b"b");
+        assert!(
+            report.joined.iter().all(|j| !j.by_name),
+            "{:?}",
+            report.joined
+        );
+        assert_eq!(report.audio_without_image, 1, "the third had no scene left");
+        let summary = report.summary();
+        assert!(
+            summary.contains(
+                "2 recordings added in order to the scenes that had none, from scene 002"
+            ),
+            "{summary}"
+        );
+        assert!(summary.contains("1 file with no photo"), "{summary}");
+    }
+
+    /// D-217 with D-106 and F-01: what a script is depends on whether its
+    /// scene has a recording by the time it lands. Beside one it is a caption
+    /// and nothing is spoken — including a recording that arrived in the same
+    /// drop, which is the order this was first written to get wrong.
+    #[test]
+    fn a_late_script_is_a_caption_beside_a_recording_and_a_line_to_speak_without_one() {
+        let temp = Temp::new("late-words");
+        temp.file("p/001.jpg", b"j");
+        temp.file("p/001.mp3", b"recorded earlier");
+        temp.file("p/002.jpg", b"j");
+        temp.file("p/003.jpg", b"j");
+        let sources = vec![
+            temp.file("in/001.txt", b"one"),
+            temp.file("in/002.txt", b"two"),
+            temp.file("in/002.mp3", b"recorded now"),
+            temp.file("in/003.txt", b"three"),
+        ];
+
+        let report = add_media(&temp.0.join("p"), &sources).expect("adds");
+
+        let role = |name: &str| {
+            report
+                .joined
+                .iter()
+                .find(|j| j.name == name)
+                .unwrap_or_else(|| panic!("{name} was not added: {:?}", report.joined))
+                .role
+        };
+        assert_eq!(role("001.txt"), JoinedAs::Caption);
+        assert_eq!(role("002.txt"), JoinedAs::Caption);
+        assert_eq!(role("002.mp3"), JoinedAs::Recording);
+        assert_eq!(role("003.txt"), JoinedAs::Line);
+        assert_eq!(
+            report.summary(),
+            "1 recording, 1 script to speak and 2 captions added to the scenes they are named for"
+        );
+    }
+
+    /// D-217 keeps D-152: a `.md` is words when its name says whose, and is
+    /// never guessed onto a scene. The `README.md` that comes along with a
+    /// folder of recordings is not scene 1's narration.
+    #[test]
+    fn a_markdown_file_is_never_guessed_onto_a_scene_that_is_already_there() {
+        let temp = Temp::new("late-md");
+        temp.file("p/001.jpg", b"j");
+        temp.file("p/002.jpg", b"j");
+        let readme = temp.file("in/README.md", b"# notes");
+        let named = temp.file("in/002.md", b"The second scene.");
+
+        let report = add_media(&temp.0.join("p"), &[readme, named]).expect("adds");
+
+        assert_eq!(temp.names("p"), ["001.jpg", "002.jpg", "002.md"]);
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert!(report.skipped[0].reason.contains(".txt"));
+    }
+
+    /// D-217 with D-193: a line waiting for its picture is a scene, and its
+    /// recording can arrive before its picture does.
+    #[test]
+    fn a_recording_can_join_a_line_that_is_still_waiting_for_its_picture() {
+        let temp = Temp::new("late-waiting");
+        temp.file("p/001.txt", b"a line, no picture yet");
+        let take = temp.file("in/001.mp3", b"take");
+
+        let report = add_media(&temp.0.join("p"), &[take]).expect("adds");
+
+        assert_eq!(temp.names("p"), ["001.mp3", "001.txt"]);
+        assert_eq!(report.joined.len(), 1);
+    }
+
+    /// D-217. A photograph in this drop that fills a waiting scene brings its
+    /// own recording to that number, so a leftover must not be aimed there
+    /// too: the two copies would claim one name and the whole drop would stop
+    /// on "a file of that name is already in the project".
+    #[test]
+    fn a_leftover_is_not_aimed_at_a_number_this_drops_photograph_is_taking() {
+        let temp = Temp::new("late-arriving");
+        temp.file("p/001.jpg", b"j");
+        temp.file("p/001.wav", b"narrated");
+        temp.file("p/002.txt", b"waiting for its picture");
+        let photo = temp.file("in/photo.jpg", b"j");
+        let first = temp.file("in/take-1.wav", b"1");
+        let second = temp.file("in/take-2.wav", b"2");
+
+        let report = add_media(&temp.0.join("p"), &[photo, first, second])
+            .expect("the drop does not collide with itself");
+
+        assert_eq!(
+            temp.names("p"),
+            ["001.jpg", "001.wav", "002.jpg", "002.txt", "002.wav"]
+        );
+        assert_eq!(
+            fs::read(temp.0.join("p/002.wav")).expect("the photo's own"),
+            b"1"
+        );
+        assert_eq!(
+            report.audio_without_image, 1,
+            "the second had nowhere to go"
+        );
+    }
+
+    /// D-217 stops at a manifest. A project whose scenes come from
+    /// `scenes.csv` is not one where a file's name puts it on a scene (D-050),
+    /// so leftovers there are counted, as they always were, and not copied.
+    #[test]
+    fn a_manifest_project_is_not_given_files_its_csv_does_not_name() {
+        let temp = Temp::new("late-manifest");
+        temp.file("p/001.jpg", b"j");
+        temp.file("p/scenes.csv", b"image\n001.jpg\n");
+        let take = temp.file("in/001.mp3", b"take");
+
+        let report = add_media(&temp.0.join("p"), &[take]).expect("adds");
+
+        assert!(report.joined.is_empty(), "{:?}", report.joined);
+        assert_eq!(report.audio_without_image, 1);
+        assert_eq!(temp.names("p"), ["001.jpg", "scenes.csv"]);
+    }
+
+    /// D-217. "The nth scene that has none" has to be the scan's nth: the
+    /// order here is `import::rows`' own key, where `scene2` precedes
+    /// `scene10` and a number precedes a word.
+    #[test]
+    fn scenes_are_offered_in_the_order_the_film_plays_them() {
+        let temp = Temp::new("late-film-order");
+        for name in ["scene10.jpg", "scene2.jpg", "intro.jpg", "003.jpg"] {
+            temp.file(&format!("p/{name}"), b"j");
+        }
+
+        let order: Vec<String> = scenes_in(&temp.0.join("p"), 0..0)
+            .into_iter()
+            .map(|scene| scene.stem)
+            .collect();
+
+        assert_eq!(order, ["003", "intro", "scene2", "scene10"]);
     }
 
     /// D-152, the reported case: a folder of photographs almost always holds a

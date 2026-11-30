@@ -37,7 +37,10 @@ struct Cli {
 enum Command {
     /// Make a new project folder, and optionally fill it in one go.
     New(NewArgs),
-    /// Copy photos and recordings into a project, numbered and paired.
+    /// Copy photos, recordings and scripts into a project, numbered and
+    /// paired. A recording or a `.txt` added on its own goes onto the scene
+    /// its name says — `017.mp3` onto scene 017 — or the next one that has
+    /// none (D-217).
     Add(AddArgs),
     /// Cut a chapter into scenes of a few seconds each, waiting for pictures
     /// (D-193). Shows the cuts; `--apply` adds them to the project.
@@ -94,7 +97,7 @@ struct AddArgs {
     #[arg(value_name = "DIR")]
     project: PathBuf,
 
-    /// Photos and recordings, or folders of them.
+    /// Photos, recordings and `.txt` scripts, or folders of them.
     #[arg(value_name = "FILE", required = true)]
     media: Vec<PathBuf>,
 }
@@ -817,6 +820,28 @@ fn add_media(root: &std::path::Path, media: &[PathBuf]) -> Result<(), String> {
             narration
         );
     }
+    // What went onto a scene that was already here (D-217), one row each for
+    // the reason the photographs get one: this is the only place an operator
+    // can check where a file was put, and a placement by order is a guess.
+    for joined in &report.joined {
+        use spoonstill_app::ingest::JoinedAs;
+        println!(
+            "  {:<12} {}  ->  scene {}, {}{}",
+            joined.name,
+            name_of(&joined.source),
+            joined.scene,
+            match joined.role {
+                JoinedAs::Recording => "its recording",
+                JoinedAs::Line => "to be spoken",
+                JoinedAs::Caption => "the caption for its recording",
+            },
+            if joined.by_name {
+                ""
+            } else {
+                " (placed in order — its name is not a scene's)"
+            }
+        );
+    }
     for skipped in &report.skipped {
         println!(
             "  {:<12} {} — {}",
@@ -837,7 +862,7 @@ fn add_media(root: &std::path::Path, media: &[PathBuf]) -> Result<(), String> {
 
     if report.audio_without_image > 0 {
         println!(
-            "  note: {} recording{} had no photo left to pair with and {} not copied",
+            "  note: {} recording{} had no photo and no scene left to pair with and {} not copied",
             report.audio_without_image,
             if report.audio_without_image == 1 {
                 ""
