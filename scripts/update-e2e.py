@@ -499,14 +499,35 @@ def installs(installed: Installed, work: pathlib.Path, new: str) -> None:
     say(f"  genuine: {OLD} became {new}, and {new} started by itself")
 
 
-def page_that_presses(work: pathlib.Path) -> pathlib.Path:
-    """A copy of the window's page with the one line that presses the button."""
-    page = work / "page"
+def pressing_page() -> pathlib.Path:
+    """Where the old build's page is kept while this runs: in build output."""
+    return target_dir() / "update-e2e-page"
+
+
+def page_that_presses() -> str:
+    """A copy of the window's page with the one line that presses the button.
+
+    Returns what to give `frontendDist`: the copy's path **relative to the
+    Tauri folder**, and never an absolute one. On Windows an absolute path
+    begins with a drive letter and a colon, and to the parser that reads this
+    setting `D:` is a URL whose scheme is `d` — so the build embedded no page
+    at all, and the installed copy opened on a listing of the folder. It never
+    asked for an update because it never ran a line of the page. The first
+    Windows run said only that nothing had been logged; the second had a
+    screenshot, and the listing was in it.
+    """
+    page = pressing_page()
     shutil.rmtree(page, ignore_errors=True)
     shutil.copytree(DESKTOP / "ui", page)
     with open(page / "app.js", "a", encoding="utf-8") as script:
         script.write(PRESS)
-    return page
+    try:
+        relative = os.path.relpath(page, DESKTOP)
+    except ValueError:
+        # Windows: no relative path exists between two drives.
+        fail(f"the build output ({page}) is on another drive than the checkout — "
+             "this needs CARGO_TARGET_DIR on the same one")
+    return relative.replace(os.sep, "/")
 
 
 def from_the_published_release(work: pathlib.Path, into: pathlib.Path | None) -> None:
@@ -521,7 +542,7 @@ def from_the_published_release(work: pathlib.Path, into: pathlib.Path | None) ->
     old_config.write_text(
         json.dumps({
             "version": OLD,
-            "build": {"frontendDist": str(page_that_presses(work))},
+            "build": {"frontendDist": page_that_presses()},
             # The key is the release's and is not here; this build signs nothing.
             "bundle": {"createUpdaterArtifacts": False},
         }),
@@ -541,6 +562,7 @@ def from_the_published_release(work: pathlib.Path, into: pathlib.Path | None) ->
         installed.stop()
         installed.remove()
         shutil.rmtree(made, ignore_errors=True)
+        shutil.rmtree(pressing_page(), ignore_errors=True)
     say(f"\nPASSED: an installed {OLD} updated itself to the published {published}")
 
 
@@ -602,7 +624,7 @@ def main() -> None:
             }
         }
     }
-    page = page_that_presses(work)
+    page = page_that_presses()
 
     new_config = work / "new.json"
     new_config.write_text(json.dumps(here), encoding="utf-8")
@@ -611,7 +633,7 @@ def main() -> None:
         json.dumps({
             **here,
             "version": OLD,
-            "build": {"frontendDist": str(page)},
+            "build": {"frontendDist": page},
             "bundle": {"createUpdaterArtifacts": False},
         }),
         encoding="utf-8",
@@ -658,6 +680,7 @@ def main() -> None:
         # to stop existing, beside an archive signed with it. Build output, so
         # nothing is lost — and nobody opens it by mistake next month.
         shutil.rmtree(made, ignore_errors=True)
+        shutil.rmtree(pressing_page(), ignore_errors=True)
         if not args.keep and args.work is None:
             shutil.rmtree(work, ignore_errors=True)
 
