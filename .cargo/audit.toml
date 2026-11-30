@@ -22,6 +22,16 @@
 # `cargo update -p tokio` to 1.54.1, **not** ignored. The other three are the
 # D-Bus stack below, Linux only. Twenty-two now.
 #
+# Re-run 2026-11-30 (v0.1.29's CI): five new, on a commit that changed no
+# dependency. Four have a fix and were **upgraded, not ignored**:
+# RUSTSEC-2026-0594 (`cookie`, private-cookie nonces after a fork) to 0.18.3,
+# RUSTSEC-2026-0592 (`url`, a stack overflow in `Url::origin()`) to 2.5.9,
+# RUSTSEC-2026-0486 (`rustix`, unsound xattr) to 1.1.6, and the yanked
+# `async-executor` 1.14.0 to 1.14.1. The fifth, `chrono`, is recorded below
+# and is the first entry here for something that is never built. Twenty-three
+# now. **The twenty-two older entries were not re-read in this pass**: the
+# review this header asked for by 2026-11-30 is still owed.
+#
 # The two targets this project ships are macOS and Windows (D-071, and the five
 # `target:` entries in .github/workflows/release.yml). There is no Linux build.
 # That is not a reason to ignore a Linux-only advisory forever — it is the
@@ -65,6 +75,20 @@ ignore = [
     "RUSTSEC-2026-0370", # zvariant        unmaintained
     "RUSTSEC-2026-0371", # zbus_names      unmaintained
     "RUSTSEC-2026-0372", # zvariant_derive unmaintained
+
+    # --- Locked, and never built ----------------------------------------------
+    #
+    # `chrono` is in `Cargo.lock` because `serde_with` — reached through
+    # `tauri-utils` — lists it as an *optional* dependency, behind a feature
+    # nothing here turns on. Checked 2026-11-30: `cargo tree --target all -e all
+    # -i chrono` prints nothing, with and without `--all-features`, and no
+    # `libchrono` is in `target/` after the whole workspace has been built for
+    # macOS and checked for Windows. It reaches no target at all, shipped or
+    # not, at build time or run time.
+    #
+    # If that command ever prints a path, this entry is wrong, and the path is
+    # the thing to deal with.
+    "RUSTSEC-2026-0543", # chrono          unmaintained
 
     # --- Build-time only ------------------------------------------------------
     #
