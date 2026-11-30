@@ -46,8 +46,23 @@ fn root() -> PathBuf {
         .to_path_buf()
 }
 
+/// A file in the tree, **with its line endings as the repository stores
+/// them**.
+///
+/// A Windows checkout writes every text file but the shell scripts with CRLF
+/// (D-189 pinned only those), so the same `Cargo.lock` reads
+/// `"\r\nname = \"tauri\"\r\n"` there. D-218's first push matched across a
+/// line break in two tests — `"\nname = \"tauri\"\n"`, `"\n  update:\n"` —
+/// which passed on the Mac that wrote them and failed the Windows leg on a
+/// tree with nothing wrong in it. Reproduced before it was changed: a
+/// `core.autocrlf=true` clone on that same Mac fails exactly those two.
+///
+/// Nothing here asserts a line ending, so nothing is lost by reading every
+/// file one way; a test that did would have to read the bytes itself.
 fn read(relative: &str) -> String {
-    std::fs::read_to_string(root().join(relative)).unwrap_or_else(|e| panic!("{relative}: {e}"))
+    std::fs::read_to_string(root().join(relative))
+        .unwrap_or_else(|e| panic!("{relative}: {e}"))
+        .replace("\r\n", "\n")
 }
 
 /// The publish gate lists the exact set, so every asset — and every checksum

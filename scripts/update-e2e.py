@@ -33,6 +33,13 @@ Rust command, the download, the verification, the swap and the relaunch.
 It uses a key made here and thrown away, and an address on this machine, both
 through `--config`. The release key is not needed and is never read.
 
+`--published` asks the other question, the one only a release can answer:
+does the copy that was *published* install? It builds the old version with the
+shipped configuration untouched — the release key's public half, the real
+address — and lets it update itself from GitHub. Nothing is served or signed
+here, and there are no refusals to stage: it passes when an installed 0.0.1
+becomes whatever version is published and starts by itself.
+
 Needs: cargo, `cargo tauri` (the version release.yml pins), and a desktop
 session — it opens the real window. Windows uses the NSIS installer exactly as
 the release does; macOS uses the `.app`.
@@ -56,6 +63,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from typing import NoReturn
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -267,17 +275,96 @@ class Log:
         self.path = log_path()
         self.start = self.path.stat().st_size if self.path.is_file() else 0
 
-    def rows(self) -> list[str]:
+    def everything(self) -> list[str]:
+        """Every row since this was made, whatever wrote it."""
         if not self.path.is_file():
             return []
-        with open(self.path, "rb") as handle:
-            # A rolled-over log is shorter than where we started: read it all.
-            handle.seek(self.start if self.path.stat().st_size >= self.start else 0)
-            text = handle.read().decode("utf-8", "replace")
-        return [row for row in text.splitlines() if '"update_' in row]
+        try:
+            with open(self.path, "rb") as handle:
+                # A rolled-over log is shorter than where we started: read it all.
+                handle.seek(self.start if self.path.stat().st_size >= self.start else 0)
+                return handle.read().decode("utf-8", "replace").splitlines()
+        except OSError:
+            # The app locks the file for the length of one append (D-135), and
+            # on Windows a read that lands inside that is refused. Nothing new
+            # was learned this time; the caller asks again in half a second.
+            return []
+
+    def rows(self) -> list[str]:
+        return [row for row in self.everything() if '"update_' in row]
 
     def has(self, *needles: str) -> bool:
         return any(all(needle in row for needle in needles) for row in self.rows())
+
+
+def powershell(command: str) -> str:
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return (done.stdout + done.stderr).strip()
+
+
+def describe(installed: "Installed", log: "Log", work: pathlib.Path) -> None:
+    """Everything this machine can say about an update that did not happen.
+
+    Written after the first run on a Windows runner ended with *"waited 180 s
+    and never saw the install being refused"* and nothing else: no row had been
+    logged at all, and the output could not say whether the program had not
+    started, had started with no page, or had a page that never asked. A
+    failure nobody can read costs a push to investigate, so this says what is
+    running, shows what was logged by anything, and takes a picture of the
+    screen — which is where a window that never drew, or a dialog nobody
+    pressed, can actually be seen.
+    """
+    notes = work / "diagnostics"
+    notes.mkdir(parents=True, exist_ok=True)
+    say("\n--- what this machine can say about it")
+    say(f"  the app is {'running' if installed.running() else 'NOT running'}: {installed.exe}")
+    exists = log.path.is_file()
+    say(f"  activity log {log.path}: " + (f"{log.path.stat().st_size} bytes, was {log.start}" if exists else "does not exist"))
+    rows = log.everything()
+    say(f"  rows written since the app was started: {len(rows)}")
+    for row in rows[-25:]:
+        say("    " + row[:400])
+    (notes / "rows.txt").write_text("\n".join(rows), encoding="utf-8")
+
+    picture = notes / "screen.png"
+    if MAC:
+        subprocess.run(["screencapture", "-x", str(picture)], check=False)
+    else:
+        say("  session: " + powershell(
+            "'interactive=' + [Environment]::UserInteractive + ' session=' + (Get-Process -Id $PID).SessionId"
+        ))
+        say("  WebView2 runtime: " + (powershell(
+            "$k='{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';"
+            "foreach ($r in 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\',"
+            "'HKLM:\\SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\','HKCU:\\SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\')"
+            " { $v=(Get-ItemProperty -Path ($r+$k) -ErrorAction SilentlyContinue).pv; if ($v) { $r+' '+$v } }"
+        ) or "not found in the registry"))
+        say("  processes: " + powershell(
+            "Get-Process | Where-Object { $_.ProcessName -match 'spoonstill|msedgewebview2|setup' } |"
+            " ForEach-Object { $_.ProcessName + '(' + $_.Id + ',session ' + $_.SessionId + ',window ' +"
+            " $_.MainWindowHandle + ' \"' + $_.MainWindowTitle + '\",responding ' + $_.Responding + ')' }"
+        ))
+        say("  application errors in the last ten minutes:")
+        say("    " + (powershell(
+            "Get-WinEvent -FilterHashtable @{LogName='Application'; Level=1,2; StartTime=(Get-Date).AddMinutes(-10)}"
+            " -ErrorAction SilentlyContinue | Select-Object -First 6 |"
+            " ForEach-Object { $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ': ' +"
+            " (($_.Message -split \"`n\")[0..2] -join ' | ') }"
+        ) or "none").replace("\n", "\n    "))
+        say("  screenshot: " + (powershell(
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+            "$b=[System.Windows.Forms.SystemInformation]::VirtualScreen;"
+            "$bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height;"
+            "$g=[System.Drawing.Graphics]::FromImage($bmp);"
+            "$g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size);"
+            f"$bmp.Save('{picture}'); 'saved ' + $b.Width + 'x' + $b.Height"
+        ) or "nothing"))
+    say(f"  kept in {notes}")
 
 
 def wait_for(what: str, seconds: int, check) -> None:
@@ -339,10 +426,26 @@ def publish(folder: pathlib.Path, port: int, artifact: pathlib.Path, signature: 
 # ------------------------------------------------------------------- the cases
 
 
-def refused(installed: Installed, name: str, because: str) -> None:
+def started(installed: Installed, log: "Log", work: pathlib.Path, name: str) -> None:
+    """Start the installed copy and see it ask whether there is anything newer.
+
+    Its own step, so that "the program never started" and "its page never
+    asked" are said as themselves rather than as a refusal that did not come.
+    """
+    installed.start()
+    try:
+        wait_for("its process", 60, installed.running)
+        wait_for("it asking whether there is a newer version", 120, lambda: log.has('"update_check"'))
+    except TimeoutError as slow:
+        describe(installed, log, work)
+        installed.stop()
+        fail(f"{name}: {slow}")
+
+
+def refused(installed: Installed, work: pathlib.Path, name: str, because: str) -> None:
     """The old build is offered something it must not install."""
     log = Log()
-    installed.start()
+    started(installed, log, work, name)
     try:
         wait_for(
             f"{name}: the install being refused",
@@ -350,7 +453,7 @@ def refused(installed: Installed, name: str, because: str) -> None:
             lambda: log.has('"update_install"', "window command failed"),
         )
     except TimeoutError as slow:
-        say("\n".join(log.rows()))
+        describe(installed, log, work)
         installed.stop()
         fail(f"{name}: {slow} — and it is now version {installed.version()}")
     rows = log.rows()
@@ -366,10 +469,10 @@ def refused(installed: Installed, name: str, because: str) -> None:
     say(f"  {name}: refused, and still {OLD}")
 
 
-def installs(installed: Installed, new: str) -> None:
+def installs(installed: Installed, work: pathlib.Path, new: str) -> None:
     """The old build is offered the real thing."""
     log = Log()
-    installed.start()
+    started(installed, log, work, "genuine")
     try:
         wait_for(f"version {new} on the disk", 240, lambda: installed.version() == new)
         # And it came back by itself, as the new version, with a page that ran:
@@ -381,7 +484,7 @@ def installs(installed: Installed, new: str) -> None:
             lambda: log.has('"update_check"', f"{new} is the newest version"),
         )
     except TimeoutError as slow:
-        say("\n".join(log.rows()))
+        describe(installed, log, work)
         installed.stop()
         fail(f"genuine: {slow} — the installed version is {installed.version()}")
     alive = installed.running()
@@ -396,6 +499,51 @@ def installs(installed: Installed, new: str) -> None:
     say(f"  genuine: {OLD} became {new}, and {new} started by itself")
 
 
+def page_that_presses(work: pathlib.Path) -> pathlib.Path:
+    """A copy of the window's page with the one line that presses the button."""
+    page = work / "page"
+    shutil.rmtree(page, ignore_errors=True)
+    shutil.copytree(DESKTOP / "ui", page)
+    with open(page / "app.js", "a", encoding="utf-8") as script:
+        script.write(PRESS)
+    return page
+
+
+def from_the_published_release(work: pathlib.Path, into: pathlib.Path | None) -> None:
+    """An installed 0.0.1, built from this tree as it ships, updates from GitHub."""
+    shipped = json.loads((DESKTOP / "tauri.conf.json").read_text(encoding="utf-8"))
+    endpoint = shipped["plugins"]["updater"]["endpoints"][0]
+    with urllib.request.urlopen(endpoint, timeout=60) as answer:  # noqa: S310 - https, from the config
+        published = json.load(answer)["version"]
+    say(f"updating {OLD} to the published {published}, from {endpoint}")
+
+    old_config = work / "old.json"
+    old_config.write_text(
+        json.dumps({
+            "version": OLD,
+            "build": {"frontendDist": str(page_that_presses(work))},
+            # The key is the release's and is not here; this build signs nothing.
+            "bundle": {"createUpdaterArtifacts": False},
+        }),
+        encoding="utf-8",
+    )
+    say("\n[1/2] the old version, with the shipped key and address")
+    made = bundle(old_config)
+    installed = Installed(work, into if MAC else None)
+    installed.stop()
+    installed.install(made / "spoonstill.app" if MAC else one(f"*{OLD}*-setup.exe", made))
+    if installed.version() != OLD:
+        fail(f"the old build says it is {installed.version()!r}, not {OLD}")
+    say("\n[2/2] and it updates itself from the release")
+    try:
+        installs(installed, work, published)
+    finally:
+        installed.stop()
+        installed.remove()
+        shutil.rmtree(made, ignore_errors=True)
+    say(f"\nPASSED: an installed {OLD} updated itself to the published {published}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--work", type=pathlib.Path, help="scratch folder (default: a new temporary one)")
@@ -406,10 +554,26 @@ def main() -> None:
         help="macOS: put the old copy in this folder, as `spoonstill update test.app` "
         "(try /Applications — it is where an operator's copy is, and macOS guards it)",
     )
+    parser.add_argument(
+        "--published",
+        action="store_true",
+        help="update from the release that is published, with the key and address "
+        "this tree ships, instead of from a build made and served here",
+    )
     args = parser.parse_args()
 
     if not (MAC or WINDOWS):
         fail("there is no published build for this system to update (D-071)")
+
+    if args.published:
+        work = (args.work or pathlib.Path(tempfile.mkdtemp(prefix="spoonstill-update-e2e-"))).resolve()
+        work.mkdir(parents=True, exist_ok=True)
+        try:
+            from_the_published_release(work, args.into)
+        finally:
+            if not args.keep and args.work is None:
+                shutil.rmtree(work, ignore_errors=True)
+        return
 
     new = tree_version()
     # Not under the repository by default: on macOS a checkout often lives in
@@ -438,11 +602,7 @@ def main() -> None:
             }
         }
     }
-    page = work / "page"
-    shutil.rmtree(page, ignore_errors=True)
-    shutil.copytree(DESKTOP / "ui", page)
-    with open(page / "app.js", "a", encoding="utf-8") as script:
-        script.write(PRESS)
+    page = page_that_presses(work)
 
     new_config = work / "new.json"
     new_config.write_text(json.dumps(here), encoding="utf-8")
@@ -482,13 +642,13 @@ def main() -> None:
     server = serve(served, port)
     try:
         publish(served, port, artifact, signature, new, spoil=True)
-        refused(installed, "tampered", "The signature verification failed")
+        refused(installed, work, "tampered", "The signature verification failed")
         publish(served, port, artifact, signature, "9.9.9", spoil=False)
-        refused(installed, "rollback", "announced version 9.9.9")
+        refused(installed, work, "rollback", "announced version 9.9.9")
 
         say("\n[4/4] and the one that must install")
         publish(served, port, artifact, signature, new, spoil=False)
-        installs(installed, new)
+        installs(installed, work, new)
     finally:
         installed.stop()
         installed.remove()

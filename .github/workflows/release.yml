@@ -637,6 +637,29 @@ jobs:
           if [ "$newest" = "$TAG" ]; then
             gh release edit "$TAG" --draft=false --latest
             echo "$TAG is the newest published release, and is now marked latest"
+
+            # And now the address every installed copy asks (D-218) has to
+            # answer with this release, and what it points at has to be
+            # there. Asked from outside, without the token, the way a copy
+            # asks: everything above read the release through the API, and
+            # `latest/download` is a different door. A few tries, because
+            # the word `latest` takes a moment to move.
+            ask="https://github.com/$GH_REPO/releases/latest/download/updater.json"
+            for try in 1 2 3 4 5 6; do
+              said=$(curl -fsSL "$ask" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null || true)
+              [ "$said" = "${TAG#v}" ] && break
+              echo "  $ask says '${said:-nothing}' (try $try)"; sleep 10
+            done
+            if [ "$said" != "${TAG#v}" ]; then
+              echo "::error::$ask answers '${said:-nothing}', not ${TAG#v} — installed copies will not be offered this release"
+              exit 1
+            fi
+            for url in $(curl -fsSL "$ask" | python3 -c 'import json,sys; print("\n".join(sorted({p["url"] for p in json.load(sys.stdin)["platforms"].values()})))'); do
+              curl -fsSL -o /dev/null -r 0-0 "$url" \
+                || { echo "::error::$url is in updater.json and cannot be downloaded"; exit 1; }
+              echo "  reachable: $url"
+            done
+            echo "installed copies are now offered ${TAG#v}"
           else
             gh release edit "$TAG" --draft=false --latest=false
             echo "published $TAG, but $newest is newer — latest is left where it is"
