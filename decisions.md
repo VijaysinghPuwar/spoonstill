@@ -11053,10 +11053,45 @@ nothing left beside the app.
 `requireSignedVersion` off, the dialog arming its button, a build directory
 being offered an update — **34 caught**.
 
+#### What the first three pushes found
+
+CI ran the update on a macOS runner and a Windows runner for the first time on
+2026-11-30. macOS passed all three cases each time. Windows took three pushes,
+and neither thing it found was in the updater.
+
+- **Two tests matched across a line break.** `release_assets.rs` looked for
+  `"\nname = \"tauri\"\n"` in `Cargo.lock` and `"\n  update:\n"` in `ci.yml`. A
+  Windows checkout writes every text file but the shell scripts with CRLF
+  (D-189 pinned only those), so neither string exists there. Reproduced before
+  it was changed: a `core.autocrlf=true` clone on the Mac that wrote them
+  fails exactly those two. The file now reads everything with the
+  repository's line endings; the 406 tests of the three crates involved pass
+  on the same clone, and the job passes on the runner.
+- **The test's old build had no page.** Both builds, the signature and the
+  silent install all worked on the runner, and then the installed 0.0.1 logged
+  nothing for three minutes. The first run's output could not say why. The
+  second kept a screenshot: the app was open, on a real desktop, showing
+  *"Index of D:\a\_temp\update-e2e\page\"*. The script gave the old build its
+  page through `build.frontendDist` as an absolute path, and on Windows that
+  begins `D:` — which the parser of that setting reads as a URL whose scheme
+  is `d`. Nothing was embedded, so no line of the page ever ran. The copy is
+  now named by a path relative to the Tauri folder.
+- **Third push: all eight jobs pass**, the Windows update among them — a
+  download with one byte changed refused, a rollback refused, the genuine
+  update installed by the NSIS installer and the new version started by
+  itself and found nothing newer.
+
+The lesson is PROCESS.md's, again: the plausible reading of *"it never asked
+for an update"* was a WebView2 or a desktop-session problem on the runner, and
+either would have been "fixed" by a change to the app. The screenshot cost one
+push and pointed at four lines of the test.
+
 #### What this is not, and what is not known
 
-- **Windows has been compiled and not run** by the author; there is no Windows
-  machine here. The `update` job is where it first executes.
+- **Windows has been run on a runner and on no other machine.** There is no
+  Windows machine here; see *What the first three pushes found*, above. It
+  passed there on the third, and what an operator's own Windows 10 or 11 does
+  with it is still not known.
 - **The command line is not updated by this.** `still` is a different file,
   put somewhere else by `install.sh`, and re-running that is still how it
   moves. The window links the same code and does not use the `still` on PATH.

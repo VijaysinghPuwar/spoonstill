@@ -171,8 +171,9 @@ Skip the voice if you are only using recordings you made yourself.
 Windows is a supported target and it is not an afterthought. Every push runs the
 full suite on a Windows runner — formatting, clippy with warnings denied, and
 `cargo test --workspace`, which renders real media through real FFmpeg — the
-installer is executed end to end on a Windows runner on every push, and the code
-is additionally cross-compiled for `x86_64-pc-windows-msvc` before a tag is cut
+installer is executed end to end on a Windows runner on every push, so is the
+app updating itself ([D-218](decisions.md)), and the code is additionally
+cross-compiled for `x86_64-pc-windows-msvc` before a tag is cut
 ([D-132](decisions.md)). A session has now been run on real Windows hardware:
 `ffmpeg-findings.md` §13 is the first set of numbers in this project that is not
 macOS.
