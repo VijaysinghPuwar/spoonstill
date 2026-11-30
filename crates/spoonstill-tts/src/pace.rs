@@ -66,6 +66,11 @@ pub struct Pace {
     /// The same, before this process has spoken anything: a service that has
     /// never answered is more likely a blocked network than a throttle.
     pub patience_cold: Duration,
+    /// How long one line waits before it is asked again, after the service
+    /// answered it with no audio three times running; doubled each time
+    /// (D-215). Only that line waits — nobody else's request is held, because
+    /// the service is answering them.
+    pub unanswered: Duration,
 }
 
 impl Pace {
@@ -80,6 +85,7 @@ impl Pace {
             max_cooldown: Duration::from_secs(120),
             patience: Duration::from_secs(60 * 60),
             patience_cold: Duration::from_secs(3 * 60),
+            unanswered: Duration::from_secs(5),
         }
     }
 
@@ -93,6 +99,7 @@ impl Pace {
             max_cooldown: Duration::ZERO,
             patience: Duration::ZERO,
             patience_cold: Duration::ZERO,
+            unanswered: Duration::ZERO,
         }
     }
 
@@ -356,6 +363,7 @@ mod tests {
         max_cooldown: Duration::from_secs(120),
         patience: Duration::from_secs(60 * 60),
         patience_cold: Duration::from_secs(3 * 60),
+        unanswered: Duration::from_secs(5),
     };
 
     #[test]

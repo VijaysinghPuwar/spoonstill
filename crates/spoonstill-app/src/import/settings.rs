@@ -120,6 +120,14 @@ pub struct Settings {
     pub subtitle_theme: SubtitleTheme,
     /// Which edge they sit against.
     pub subtitle_placement: Placement,
+    /// Whether the film's subtitles are also saved as a `.srt` beside it
+    /// (D-214).
+    ///
+    /// Off unless asked for, like the burned-in kind and for a reason of its
+    /// own: the file goes in the operator's folder under the film's name, and
+    /// a `.srt` somebody corrected by hand must not be replaced by a render
+    /// that was never asked to write one.
+    pub subtitle_file: bool,
     /// Which rule decides each scene's Ken Burns move (D-153).
     ///
     /// **Absent means [`MotionSeed::V1`]**, which is every project made before
@@ -148,6 +156,7 @@ impl Default for Settings {
             subtitles: DEFAULT_SUBTITLES,
             subtitle_theme: DEFAULT_THEME,
             subtitle_placement: Placement::Bottom,
+            subtitle_file: false,
             // The default is the old rule, and that is the whole point of the
             // key: a folder that says nothing is a folder that was made before
             // there was anything to say (D-153).
@@ -186,6 +195,7 @@ struct RawSubtitles {
     enabled: Option<bool>,
     theme: Option<String>,
     position: Option<String>,
+    srt: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -505,6 +515,12 @@ fn resolve(raw: RawSettings) -> (Settings, Vec<Problem>) {
                 })),
             }
         }
+        // Independent of `enabled`, on purpose (D-214): the file is for the
+        // place the film gets uploaded, and it is wanted by people who burn
+        // the words in and by people who do not.
+        if let Some(srt) = subtitles.srt {
+            settings.subtitle_file = srt;
+        }
     }
 
     if let Some(seed) = non_empty(raw.motion_seed) {
@@ -607,6 +623,27 @@ mod tests {
         assert_eq!(s.crf, 20);
         assert_eq!(s.silent_seconds, 2.5);
         assert_eq!(s.amount, 0.2);
+    }
+
+    /// D-214. The subtitle file is its own answer: off unless asked for, and
+    /// asking for it says nothing about burning the words in — nor the other
+    /// way about.
+    #[test]
+    fn the_subtitle_file_is_asked_for_on_its_own() {
+        assert!(!Settings::default().subtitle_file);
+        assert!(!settings("subtitles:\n  enabled: true\n").subtitle_file);
+
+        let file_only = settings("subtitles:\n  srt: true\n");
+        assert!(file_only.subtitle_file);
+        assert!(!file_only.subtitles, "the file does not burn anything in");
+
+        let both = settings("subtitles:\n  enabled: true\n  theme: recap\n  srt: true\n");
+        assert!(both.subtitle_file && both.subtitles);
+        assert!(!settings("subtitles:\n  enabled: true\n  srt: false\n").subtitle_file);
+
+        // Present-but-wrong is an error, like every other key (D-055).
+        assert!(parse("subtitles:\n  srt: yes please\n").is_err());
+        assert!(parse("subtitles:\n  sidecar: true\n").is_err());
     }
 
     /// D-055 applied to the settings file. A misspelled key must not be a

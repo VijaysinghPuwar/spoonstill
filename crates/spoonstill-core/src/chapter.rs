@@ -567,7 +567,9 @@ fn without_closers(word: &str) -> &str {
     word.trim_end_matches(['"', '\'', ')', ']', '»', '”', '’', '*', '_'])
 }
 
-fn ends_sentence(word: &str) -> bool {
+/// Whether a word ends a sentence. Shared with [`crate::captions`], which cuts
+/// a caption where a chapter would be cut and for the same reasons (D-214).
+pub(crate) fn ends_sentence(word: &str) -> bool {
     let bare = without_closers(word);
     if !bare.ends_with(['.', '!', '?', '…', '।', '॥', '。', '！', '？']) {
         return false;
@@ -598,7 +600,9 @@ const ABBREVIATIONS: [&str; 13] = [
     "mr", "mrs", "ms", "dr", "st", "jr", "sr", "prof", "vs", "etc", "e.g", "i.e", "mt",
 ];
 
-fn ends_clause(word: &str) -> bool {
+/// Whether a word ends a clause — the comma, semicolon, colon or dash a voice
+/// pauses on. Shared with [`crate::captions`] (D-214).
+pub(crate) fn ends_clause(word: &str) -> bool {
     let bare = without_closers(word);
     bare.ends_with([',', ';', ':', '—', '–']) || bare == "-" || bare.ends_with("--")
 }

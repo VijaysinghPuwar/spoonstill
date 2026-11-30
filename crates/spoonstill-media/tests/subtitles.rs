@@ -291,3 +291,83 @@ fn a_soft_shadow_is_not_clipped_by_the_edge_of_its_own_canvas() {
         }
     }
 }
+
+/// D-214. A cue that starts **exactly on a frame's own time** is on that
+/// frame. 3.700 s is frame 111 at 30 fps, and `111 x (1/30)` is
+/// `3.6999999999999997` in floating point — so a window written as the cue's
+/// own time compared *less than* it, and the cue arrived a frame late. Found
+/// by checking every frame of a 965-cue film against its subtitle file: the
+/// one cue that started at exactly 3.700 s was on frame 112.
+///
+/// The value matters, and the first one tried proved nothing: 1.300 s is
+/// frame 39, `39 x (1/30)` happens to round to exactly 1.3, and this test
+/// passed against the old window. Frame 110 has no caption and frame 111 has.
+/// Sampled by frame number, not by seeking to a time, because a seek rounds
+/// too.
+#[test]
+fn a_cue_starting_exactly_on_a_frame_is_on_that_frame() {
+    let tools = common::tools();
+    let dir = common::out_dir("subtitles-frame-edge");
+    let path = dir.join("segment.mp4");
+    let mut request = SceneRequest::new(
+        common::still(1600, 900),
+        common::narration(4.5),
+        path.clone(),
+        output(),
+    );
+    request.encode.preset = "veryfast".to_string();
+    request.subtitles = Some(one_cue(
+        "From frame one hundred and eleven.",
+        3.700,
+        4.2,
+        SubtitleTheme::Band,
+    ));
+    render_scene(
+        &tools,
+        &request,
+        &Cancel::new(),
+        &spoonstill_core::diagnostics::Noop,
+        &mut |_| {},
+    )
+    .expect("the scene renders");
+
+    let luma_of_frame = |frame: u32| -> f64 {
+        let raw = path.with_extension(format!("f{frame}.gray"));
+        let mut command = FfmpegCommand::new(common::tools().ffmpeg());
+        command
+            .args(["-hide_banner", "-v", "error", "-y"])
+            .input(&path)
+            .arg("-vf")
+            .arg(format!("select=eq(n\\,{frame}),crop=640:45:0:315"))
+            .args(["-frames:v", "1", "-fps_mode", "passthrough"])
+            .args(["-f", "rawvideo", "-pix_fmt", "gray"])
+            .arg(&raw);
+        let finished = command
+            .spawn()
+            .expect("ffmpeg starts")
+            .wait()
+            .expect("ffmpeg runs");
+        assert!(
+            finished.status.success(),
+            "frame {frame}: {}",
+            finished.stderr
+        );
+        let bytes = std::fs::read(&raw).expect("the sampled frame");
+        assert!(!bytes.is_empty(), "no pixels for frame {frame}");
+        bytes.iter().map(|&b| f64::from(b)).sum::<f64>() / bytes.len() as f64
+    };
+
+    let (before, at, after) = (luma_of_frame(110), luma_of_frame(111), luma_of_frame(112));
+    assert!(
+        at < before - 30.0,
+        "the cue is not on frame 111: {before:.1} on 110, {at:.1} on 111, {after:.1} on 112"
+    );
+    assert!(
+        (at - after).abs() < 5.0,
+        "{at:.1} on 111 against {after:.1} on 112"
+    );
+    // And it leaves on time at the other end: 4.2 s is frame 126, so 125 has
+    // it and 126 does not.
+    let (last, gone) = (luma_of_frame(125), luma_of_frame(126));
+    assert!(gone > last + 30.0, "{last:.1} on 125, {gone:.1} on 126");
+}

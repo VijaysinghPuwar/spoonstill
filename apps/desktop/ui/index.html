@@ -445,6 +445,17 @@
             <input id="subs-text" class="search" spellcheck="false"
                    placeholder="Preview with your own words" />
           </div>
+          <!--
+            D-214. A second, separate answer: the words as a file beside the
+            film, which is what an upload form asks for. It does not depend on
+            a look being chosen above, so it is not a row in that list.
+          -->
+          <div class="preview-tools">
+            <select id="subs-file" class="select">
+              <option value="">No subtitle file</option>
+              <option value="srt">Also save a subtitle file (.srt) beside the film</option>
+            </select>
+          </div>
           <p class="whisper" id="subs-note"></p>
         </div>
       </div>

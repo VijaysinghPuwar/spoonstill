@@ -735,6 +735,99 @@ gate_reorder() {
 }
 check "moving a scene re-encodes nothing, and an older project is unchanged" gate_reorder
 
+# --- gate 4h: a caption changes on the narration's pause, and is saved -------
+# D-214. Two claims, both about a film rather than about a function, so both
+# are asserted on one:
+#
+#   - a caption's changes sit on the pauses in its own narration — a
+#     *recording's*, which nobody supplies word timings for; and
+#   - `--srt` saves the same lines beside the film, and saving them re-encodes
+#     nothing, because the file and the picture are separate decisions.
+#
+# The narration is built with its pause in a known place: 1.2 s of tone, half
+# a second of nothing, 1.8 s of tone. By share of the characters the second
+# sentence would appear at 1.10 s, inside the first stretch; on the pause it
+# appears at 1.65 s, a twentieth of a second before the second one starts.
+gate_subtitle_file() {
+  local proj="$WORK/srt"
+  local film="$WORK/srt film.mp4"
+  local srt="$WORK/srt film.srt"
+  mkdir -p "$proj"
+  local i
+  for i in 1 2 3; do
+    cp fixtures/generated/land.jpg "$proj/00$i.jpg" || return 1
+    "$FFMPEG" -y -loglevel error \
+      -f lavfi -i "sine=frequency=220:duration=1.2" \
+      -f lavfi -i "anullsrc=r=48000:cl=mono:d=0.5" \
+      -f lavfi -i "sine=frequency=220:duration=1.8" \
+      -filter_complex "[0:a][1:a][2:a]concat=n=3:v=0:a=1[a]" -map "[a]" \
+      -ar 48000 -ac 1 "$proj/00$i.wav" || return 1
+    echo "The boat came in. The harbour was already full of them." > "$proj/00$i.txt"
+  done
+
+  # Without the flag there is no file: a `.srt` is never written unasked.
+  local out
+  out=$("$STILL" render "$proj" --out "$film" --no-subtitles 2>&1) || { echo "$out"; return 1; }
+  [ ! -e "$srt" ] || { echo "a subtitle file was written without --srt"; return 1; }
+
+  # With it, and still not burning anything in: every segment is reused.
+  out=$("$STILL" render "$proj" --out "$film" --no-subtitles --srt 2>&1) || {
+    echo "$out"; return 1; }
+  grep -q "3 segments reused" <<<"$out" || {
+    echo "asking for the subtitle file re-encoded the film:"; echo "$out"; return 1; }
+  grep -q "subtitles saved beside it: .*srt film.srt (6 lines)" <<<"$out" || {
+    echo "the run did not say where the subtitles went:"; echo "$out"; return 1; }
+  [ -s "$srt" ] || { echo "no subtitle file beside the film"; return 1; }
+
+  # SubRip, to the line: six blocks of counter, window, words, blank — CRLF.
+  [ "$(wc -l < "$srt" | tr -d ' ')" -eq 24 ] || {
+    echo "expected 24 lines:"; cat "$srt"; return 1; }
+  # Counted as bytes, not matched as line ends: a `grep` built for Windows
+  # may strip a carriage return before the pattern ever sees it.
+  [ "$(tr -cd '\r' < "$srt" | wc -c | tr -d ' ')" -eq 24 ] || {
+    echo "not every line ends CRLF"; return 1; }
+  local plain; plain=$(tr -d '\r' < "$srt")
+  [ "$(sed -n '1p;5p;9p;13p;17p;21p' <<<"$plain" | tr '\n' ' ')" = "1 2 3 4 5 6 " ] || {
+    echo "the counters are not 1 to 6:"; echo "$plain"; return 1; }
+  [ "$(sed -n '3p' <<<"$plain")" = "The boat came in." ] || { echo "$plain"; return 1; }
+  [ "$(sed -n '7p' <<<"$plain")" = "The harbour was already full of them." ] || {
+    echo "$plain"; return 1; }
+
+  # Each scene is 3.5 s — 105 frames — so scene N starts at (N-1) x 3.5 s, and
+  # its second line at 1.65 s after that: on the pause, not at 1.10 s.
+  local n at want
+  for n in 1 2 3; do
+    at=$(sed -n "$(( (n - 1) * 8 + 6 ))p" <<<"$plain" | awk -F'[:, ]' \
+      '{ print $1 * 3600 + $2 * 60 + $3 + $4 / 1000 }')
+    want=$(awk -v n="$n" 'BEGIN { print (n - 1) * 3.5 + 1.65 }')
+    awk -v at="$at" -v want="$want" 'BEGIN { d = at - want; exit !(d > -0.03 && d < 0.03) }' || {
+      echo "scene $n: the second line starts at ${at}s, the pause puts it at ${want}s"
+      echo "$plain"; return 1; }
+  done
+
+  # The log says what happened (D-151): one change a scene, on one pause.
+  [ "$(grep -h '"subtitles timed"' "$proj/$STATE"/logs/*.jsonl \
+      | grep -c '"cues":"2","on_pauses":"1","pauses":"1"')" -ge 3 ] || {
+    echo "the journal does not record three captions timed on their pauses"; return 1; }
+
+  # Burning them in changes the picture and not the file: same lines, same
+  # times, byte for byte.
+  cp "$srt" "$WORK/srt-unburned.srt" || return 1
+  out=$("$STILL" render "$proj" --out "$film" --subtitles classic --srt 2>&1) || {
+    echo "$out"; return 1; }
+  grep -q "0 segments reused" <<<"$out" || {
+    echo "burning subtitles in reused unsubtitled segments:"; echo "$out"; return 1; }
+  cmp -s "$srt" "$WORK/srt-unburned.srt" || {
+    echo "the subtitle file changed when the words were burned in"; return 1; }
+
+  # And nothing hidden is left beside the film (D-178).
+  local litter
+  litter=$(find "$WORK" -maxdepth 1 -name '.srt film*' | wc -l | tr -d ' ')
+  [ "$litter" -eq 0 ] || { echo "$litter temporaries left beside the film"; return 1; }
+}
+check "a caption changes on its narration's pause, and --srt saves it re-encoding nothing" \
+  gate_subtitle_file
+
 # --- gate 5: two renders of one project do not interleave -------------------
 # D-113. The lock is the operating system's, taken with `File::try_lock`, so
 # this gate holds a **real** one: a render running in the background. Writing

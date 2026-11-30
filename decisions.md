@@ -4484,6 +4484,11 @@ D-023's internal build. D-106's cue timings are proportional to character count
 precisely because word boundaries are the thing we do not have, and a supplied
 recording does not have them at all.
 
+**2026-11-29: the sidecar file is D-214**, and so is the half of the timing
+question that did not need a provider — a cue now changes on the pauses in its
+own narration, recorded or spoken. What stays open here is word-by-word
+highlighting, which still wants the provider's word boundaries.
+
 ### D-073 — Project name is `spoonstill`; binary is `still` · Accepted
 
 Decided by the author 2026-08-24, re-confirmed 2026-08-26. Neither `vidio` nor
@@ -10581,3 +10586,213 @@ the operator could see.
 Not changed, deliberately: how many lines a machine may speak, and how long a
 render waits. Both are D-195/D-199's and were right here; the voice service
 answered normally the next morning (checked 2026-11-02).
+
+### D-214 — A caption changes where its narration pauses, and the film's words can be saved beside it · Accepted
+
+**Asked for by the author on 2026-11-29**: the subtitles his other renderer
+gained two days earlier — *"scene texts drawn as one timed line, plus an .srt
+next to the video"* — here as well, tested on one of his own chapters: 280
+stills, 280 narrations already recorded, 280 texts.
+
+This closes what D-106 left open, and withdraws the reason it gave. D-106 timed
+a cue by its share of the characters because *"the only source of true word
+timing is the provider's own word-boundary events … which a supplied recording
+does not have at all."* A recording does not need anybody's events. A voice
+stops at a full stop and breathes at a comma, and both are in the samples.
+D-072's other half — the sidecar file it called *"nearly free"* and deferred —
+is the second thing here. Its word-level karaoke stays open.
+
+**What changed, in the order a scene meets it.**
+
+1. **The cut is a sentence at a time** (`captions::cut`). It used to pack words
+   up to the theme's budget and break where the next one did not fit, which is
+   a rule about the screen. Now each sentence is its own cue; one longer than
+   the budget becomes the *fewest* pieces that fit, cut at its commas where it
+   has them and evenly where it does not; and a piece too short to read joins
+   the rest of its own sentence before it joins anybody else's. D-116's floor
+   and D-095's ceiling are unchanged and still swept.
+2. **The narration is listened to** (`spoonstill_media::audio::levels`,
+   `spoonstill_core::speech`). One loudness figure per hundredth of a second,
+   read straight out of the normalized artifact — no decoder, no process; 0.28 s
+   for all 280. A pause is 80 ms or more that is 22 dB under the speech. Only
+   for a caption of more than one cue, and never for a silent scene.
+3. **The punctuation is lined up against the pauses, in order**
+   (`pauses_of_marks`), and a change that falls on a mark takes that mark's
+   pause, starting 50 ms before the voice does. A change in the middle of a
+   phrase is placed by its share of the characters *between the two nearest
+   marks that were heard*.
+4. **The picture's window is stated in frames** (`scene::first_frame_at`). It
+   was the cue's own time, which asks FFmpeg whether `111 x (1/30)` is at least
+   `3.700` — it is `3.6999999999999997`. A cue timed on a pause starts on a
+   hundredth of a second, and at 30 fps one in ten of those is a frame's own
+   time.
+5. **`--srt`** (and `subtitles.srt:`, and a box on the window's Subtitles
+   screen) saves the same cues as `film.srt` beside `film.mp4`, offset by the
+   *frames* of the scenes before them.
+
+**Measured.** Three ways, because each can only see part of it.
+
+*Against the voice service's own time for every word*, on 70 takes, at
+`recap`'s budget — the error nine changes in ten are inside:
+
+| | v0.1.28 | now |
+|---|---|---|
+| a change after a full stop or comma | 0.47 s (64 changes) | **0.11 s** (87) |
+| …of which more than 0.3 s *before* the word | 22 | 2 |
+| a change in the middle of a phrase | 0.43 s (101) | 0.25 s (98) |
+
+*Against its sentence boundaries*, on 213 takes: of the changes that begin a
+sentence, **158 of 159 within 0.15 s**, where v0.1.28 had 34 of the 61 it made
+at all. The one that is not follows a comma the voice ran straight through,
+beside a long pause that the line-up gives to the comma.
+
+*Against the film*, every frame of it — 41 128 frames and 965 lines of a film
+cut to the author's recordings, then 43 076 and 985 of one spoken by the live
+service. Every line's words first appear on exactly the frame its time in the
+`.srt` names; on no frame inside a line do they change; and no frame inside
+one is without them. That sentence took two fixes to become true, and the
+check is how both were found: one cue at exactly 3.700 s was a frame late,
+which is item 4; and one line was named a frame before its picture, because
+the file rounded *scene offset plus cue time* to a millisecond where the
+picture rounds the cue's own time — so the file now rounds the cue first.
+
+**Three things were tried on the way, and measured out.** Matching each
+change to the nearest pause by distance alone — the other renderer's rule,
+ported first — left 12 of those 159 more than 0.15 s out, the worst 1.44 s.
+Letting a mid-phrase change take any free pause in the same reach put two of
+seven at `punch`'s budget more than 0.3 s early; it may take one within 0.12 s
+now. And counting a numeral as it is written — *"128"* is three characters and
+six words aloud — put both changes of one scene on the pause after their own,
+so a digit counts as five.
+
+**The file is asked for, not assumed**, though the other renderer writes one
+whenever there is text. It lands in the operator's own folder under the film's
+name and **replaces** what is there — and a `.srt` somebody corrected by hand
+must not be replaced by a render that was never asked for one. It is also
+independent of burning in: `--no-subtitles --srt` is a clean picture and a
+file, and adding the file to a finished film re-encodes nothing, because cues
+reach a segment's key only when they reach its pixels (D-043). A film with no
+words writes no file and says so. A file that cannot be written fails the run
+*and says the film is finished* — both halves, or an operator renders an hour
+again for four kilobytes.
+
+**What an existing project sees.** A scene whose caption is one cue keeps its
+segment: that path is unchanged to the bit, and a test holds it there. A scene
+with more re-renders once, because its cues really are different; its narration
+is reused.
+
+**Not done.** No new look — the other renderer's yellow line is `punch` with a
+thinner edge on one line, and ten themes were already nine more than it has. No words
+wrapped inside the file: a player wraps, and a break we chose would be wrong
+at somebody's width. And a mid-phrase change is still an estimate, 0.25 s at
+the ninetieth percentile; closing that needs the word timings D-072 is waiting
+for.
+
+**Found on the way, and not this decision's:** `findings.md` F-24 — a joined
+film holds two audio packets a scene more than its timeline has room for.
+
+### D-215 — A line the voice service did not finish is asked for again, and never kept · Accepted
+
+**Reported by the author on 2026-11-29**: *"sometimes it makes gibberish sound,
+hard to understand English, like the TTS engine crashed."* Nothing in his own
+cache is such a take — all 229 of the lines the service spoke for that chapter
+were transcribed by a speech recogniser and every one says its line, give or
+take a name no recogniser can spell — so the
+service was put under the same load and watched. Three defects, each
+reproduced, and D-216 is the fourth.
+
+**1. A line cut off half-way was kept as a whole one.** `edge-tts` 7.3.1, run
+against a stand-in service that closes the connection half-way through,
+**writes half the audio and exits 0** — 11 520 bytes of 23 760, nothing on
+stderr. Its loop over the websocket simply ends when the socket does, and the
+only thing it checks afterwards is that *some* audio arrived. Here that half
+then became the line for ever: the speech cache never asks twice (D-084), so
+every later render spoke half a sentence. `edge-tts` 7.4.0, released the same
+day, raises `IncompleteAudio` for exactly this.
+
+So a take is held to **the service's own account of the line**. `edge-tts
+--write-subtitles` gives each sentence's start and end as the service sent
+them, and a whole take is as long as the last of those says. Measured on 213
+takes and seven chosen to be awkward: the audio ends between 0.051 s before
+that and 0.96 s after — a short line is padded with silence — so only a
+shortfall is evidence, and one beyond 0.15 s is a cut. The length is read off
+the byte count, which is exact for the constant 48 kbit/s the service sends
+and is trusted for nothing else: a take that starts any other way is not
+judged. Neither is one with no account. The account is the operator's words,
+so it never outlives the call (D-016).
+
+**2. A dropped connection ended the render.** *Measured 2026-11-29*, 280 lines
+asked for once each, one at a time: **67 answered with no audio — 24% — in
+runs of up to eight**, 27 seconds from the first request to the last answer.
+A line had three attempts in two seconds, so any run of three lost it, and that
+sample holds five. A 280-line render that evening stopped with eighteen lines
+spoken and 258 scenes never started — the *"answered with silence … render
+again"* in the author's own log, twice, five days earlier.
+
+A line answered with nothing now rests and is asked again — 5, 10, 20 and 40
+seconds, fifteen requests in all — while every other line carries on.
+Deliberately **not** D-199's wait: that one closes the gate for the whole
+machine, which is right when the service is turning the machine away and
+wrong when it is speaking the lines either side of this one.
+
+**3. The release that fixed (1) would have made (2) worse.** `edge-tts` 7.4
+reports a dropped connection as `ConnectionClosedBeforeAudio` and a cut one as
+`IncompleteAudio`. Neither name was in `classify`'s lists, and its default is
+*permanent* — one request, no retry, a Python class name for a message. Install
+is also Update (D-207), so the next operator to press it would have had a
+render fail on its first dropped connection. Both are in the family (2) waits
+for, and the tests hold the two lines 7.4.1 really prints.
+
+**Measured after.** The same 280 lines, the same evening, the released build
+having stopped at eighteen: **a finished film**, 370 requests for 261 lines,
+109 of them answered with nothing, fourteen lines needing more than three and
+one needing ten. Every take transcribed again, and then the film's own audio
+cut at its scene boundaries and transcribed: 280 scenes, each saying its own
+line. The number of requests a line took is in the log now (`attempts`),
+because afterwards nothing else says the service was having a bad evening.
+
+**What (1) cannot see**, stated rather than left to be found: a cut that falls
+in the breath between two sentences, before the next sentence's boundary has
+arrived, leaves audio exactly as long as its account. 7.4 closes that by
+refusing any stream that did not finish. A check on the words — that the
+account covers the whole line — would catch it too and was not added: an
+English voice given a line that is half Hindi accounts for the English half
+only, measured, and that line would then never pass.
+
+### D-216 — A line is read by the voice for the script most of it is written in · Accepted
+
+**Found 2026-11-29, looking for D-215's gibberish**, and of the four it is the
+one that sounds like the report. With no voice chosen, D-158 picks one from the
+script a line is written in — and it counted only the scripts that are not
+Latin, so the largest of them won *however small it was*.
+
+Measured against v0.1.28, three scenes with no voice chosen:
+
+| The line | Read by |
+|---|---|
+| *"Kai walks into the hall and bows to the old master…"* | `en-US-AvaNeural` |
+| *"Kai walks into the 武道館 and bows to the old master…"* | `zh-CN-YunxiNeural` |
+| *"…about −40 °C, and the Ω symbol glowed on the panel."* | `el-GR-NestorasNeural` |
+
+One Greek letter made the sentence Greek. A speech recogniser heard the third
+as *"…about Sarada Sea, a diosymbol glowed on the panel"*, and the film
+changed voice for one scene and back.
+
+**Latin has a vote now, and still is not an answer.** The script most of the
+line's letters are in wins; a line that is mostly Latin gets no language from
+`language::of`, exactly as a line that is all Latin does, and falls through to
+the voice it was always going to have. An even split goes to the other script,
+whose voice at least attempts both halves. After: all three in
+`en-US-AvaNeural`, and the third heard as *"…about minus 40 degrees Celsius,
+and the omega symbol glowed on the panel."*
+
+**The cost, said plainly.** A voice handed a word it cannot read leaves it
+out: the second line is now *"Kai walks into the … and bows"*. That is one word
+lost where a sentence was mangled, and the operator who wants the name spoken
+writes it the way it sounds — which is what the author's own scripts already
+do (*"Mah Shahn"*, *"Gahng"*).
+
+**This moves a cache key, on purpose.** D-158 warned that an answer which
+changed would re-speak a film. It re-speaks exactly the lines that were being
+read in the wrong voice, and no others: a line with no stray character, and
+every line of a project that names a voice, keys as it did.

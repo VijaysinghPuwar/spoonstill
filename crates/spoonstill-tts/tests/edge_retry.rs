@@ -749,6 +749,7 @@ fn a_refused_connection_waits_out_the_cool_down_before_trying_again() {
         max_cooldown: cooldown,
         patience: Duration::ZERO,
         patience_cold: Duration::ZERO,
+        unanswered: Duration::ZERO,
     };
     let started = std::time::Instant::now();
     say(
@@ -784,4 +785,201 @@ fn silence_for_an_ordinary_sentence_is_asked_again_and_speaks() {
     .expect("the second attempt speaks");
     assert_eq!(runs(&directory, "silent-once"), 2);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+// ----------------------------------------------------------------- D-215
+
+/// A stand-in `edge-tts` that behaves like the real 7.3.1 did against a
+/// service that hung up half-way: it writes `cut_bytes` of a take whose own
+/// account says it is `whole_bytes` long, **and exits 0**. It does that for
+/// its first `cuts` runs and then writes the whole take.
+///
+/// The take is the format the real service sends — MPEG-2 Layer III at a
+/// constant 48 kbit/s, so 6 000 bytes a second — because that is the only
+/// format whose length this provider reads off its size.
+fn cutting_edge_tts(
+    directory: &Path,
+    name: &str,
+    cuts: u32,
+    cut_bytes: u32,
+    whole_bytes: u32,
+) -> PathBuf {
+    let script = directory.join(name);
+    let counter = directory.join(format!("{name}.runs"));
+    let millis = u64::from(whole_bytes) * 1000 / 6000;
+    let end = format!("00:00:{:02},{:03}", millis / 1000 % 60, millis % 1000);
+    let body = format!(
+        r#"#!/bin/sh
+printf 'x' >> "{counter}"
+runs=$(wc -c < "{counter}" | tr -d ' ')
+
+media=""; account=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --write-media) media="$2"; shift 2 ;;
+    --write-subtitles) account="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+if [ "$runs" -le {cuts} ]; then bytes={cut_bytes}; else bytes={whole_bytes}; fi
+printf '\377\363\144\304' > "$media"
+head -c $((bytes - 4)) /dev/zero >> "$media"
+# The service's account is of the line it meant to send, cut or not.
+printf '1\n00:00:00,100 --> {end}\nThe harbour was empty by the time we arrived.\n\n' > "$account"
+exit 0
+"#,
+        counter = counter.display(),
+    );
+    std::fs::write(&script, body).expect("write the script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    script
+}
+
+/// Whatever this provider left beside the take it was asked for.
+fn litter(directory: &Path, keep: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .expect("the scratch directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            !keep
+                .iter()
+                .any(|kept| name == kept || name.starts_with(kept))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// **The defect.** `edge-tts` 7.3.1 run against a service that closes the
+/// connection half-way writes half the line and exits 0 — proved with a
+/// stand-in service, which got 11 520 bytes of 23 760 back as a success. That
+/// half was then the line, for ever: the speech cache never asks twice
+/// (D-084), so every later render of the project spoke half a sentence.
+///
+/// Now the take is held to the service's own account of the line, and one
+/// that stops 1.2 s early is asked for again.
+#[test]
+fn a_line_the_service_cut_off_half_way_is_asked_for_again_not_kept() {
+    let directory = scratch("cut-once");
+    let script = cutting_edge_tts(&directory, "cut-once", 1, 7_200, 14_400);
+    let destination = directory.join("line.mp3");
+
+    let spoken = Edge::at(&script)
+        .with_pace(Pace::unpaced())
+        .with_retry(brisk())
+        .speak(
+            &Request {
+                text: "The harbour was empty by the time we arrived.",
+                voice: "en-US-AvaNeural",
+                settings: &[],
+            },
+            &destination,
+            &Cancel::new(),
+        )
+        .expect("the second take is whole");
+
+    assert_eq!(runs(&directory, "cut-once"), 2, "asked for once more");
+    assert_eq!(spoken.attempts, 2, "and the log can say so");
+    assert_eq!(
+        std::fs::metadata(&destination).expect("the take").len(),
+        14_400,
+        "what is kept is the whole line, not the half that came first"
+    );
+    // The service's account never outlives the call: it holds the operator's
+    // own words (D-016).
+    assert_eq!(
+        litter(&directory, &["cut-once", "line.mp3"]),
+        Vec::<String>::new()
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// A service that cuts the line every time is reported, in a sentence, and
+/// nothing half-spoken is left where a take belongs.
+#[test]
+fn a_line_cut_off_every_time_is_refused_and_nothing_is_kept() {
+    let directory = scratch("cut-always");
+    let script = cutting_edge_tts(&directory, "cut-always", u32::MAX, 7_200, 14_400);
+    let destination = directory.join("line.mp3");
+
+    let error = say(
+        &Edge::at(&script)
+            .with_pace(Pace::unpaced())
+            .with_retry(brisk()),
+        &destination,
+    )
+    .expect_err("half a line is not a line");
+
+    let said = error.to_string();
+    assert!(said.contains("stopping part-way"), "{said}");
+    assert!(said.contains("1.20s") && said.contains("2.40s"), "{said}");
+    // Three attempts, and four more rounds of three: fifteen requests.
+    assert_eq!(runs(&directory, "cut-always"), 15, "{said}");
+    assert!(!destination.exists(), "a cut take must not be kept");
+    assert_eq!(litter(&directory, &["cut-always"]), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Measured 2026-11-29: the service answered 67 of 280 requests with no
+/// audio, in runs of up to eight. Three attempts lose a line to a run of
+/// three — and did: a 280-line render stopped with eighteen lines spoken.
+#[test]
+fn a_line_answered_with_silence_five_times_running_still_speaks() {
+    let directory = scratch("silent-five");
+    let script = fake_edge_tts(
+        &directory,
+        "silent-five",
+        5,
+        "edge_tts.exceptions.NoAudioReceived: No audio was received. Please verify that \
+         your parameters are correct.",
+    );
+    say(
+        &Edge::at(&script)
+            .with_pace(Pace::unpaced())
+            .with_retry(brisk()),
+        &directory.join("line.mp3"),
+    )
+    .expect("the sixth request speaks");
+    assert_eq!(runs(&directory, "silent-five"), 6);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// The same hang-up as `edge-tts` 7.4.1 reports it — its real stderr, from its
+/// own command line against a stand-in service. Unrecognised, that line was a
+/// *permanent* failure: one request, no retry, and a render that the upgrade
+/// meant to protect failed on its first dropped connection.
+#[test]
+fn a_hang_up_as_edge_tts_7_4_reports_it_is_asked_again() {
+    for (name, stderr) in [
+        (
+            "closed-74",
+            "edge_tts.exceptions.ConnectionClosedBeforeAudio: The service closed the \
+             connection before sending any audio (close code 1006, received: turn.start). \
+             This is usually a temporary problem with the voice on the service side, or rate \
+             limiting or blocking of your IP address; try again later, or use a different \
+             voice or network. See \
+             https://github.com/rany2/edge-tts/blob/master/TROUBLESHOOTING.md",
+        ),
+        (
+            "cut-74",
+            "edge_tts.exceptions.IncompleteAudio: The service closed the connection before \
+             it finished sending the audio, so the audio is truncated (close code 1006, \
+             received: turn.start). See \
+             https://github.com/rany2/edge-tts/blob/master/TROUBLESHOOTING.md",
+        ),
+    ] {
+        let directory = scratch(name);
+        let script = fake_edge_tts(&directory, name, 4, stderr);
+        say(
+            &Edge::at(&script)
+                .with_pace(Pace::unpaced())
+                .with_retry(brisk()),
+            &directory.join("line.mp3"),
+        )
+        .unwrap_or_else(|error| panic!("{name}: the fifth request speaks, got: {error}"));
+        assert_eq!(runs(&directory, name), 5, "{name}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

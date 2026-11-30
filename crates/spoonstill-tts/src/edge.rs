@@ -863,6 +863,159 @@ fn endure<T>(
     }
 }
 
+/// [`endure`], again, for a line the service keeps answering with nothing
+/// (D-215).
+///
+/// `round` is one whole [`endure`]. When it ends on an [`unanswered`] failure
+/// the line rests — `first_pause`, doubled each time — and is asked for again,
+/// up to `rounds` more times. Anything else ends it exactly as `endure` left
+/// it. Attempts are counted across every round, so the sentence an operator
+/// reads says how many requests the line really cost.
+///
+/// Separate from `endure` rather than folded into it, because the two waits
+/// are different things: that one is the whole machine standing back from a
+/// service that is turning it away, and its pause lives in the gate; this one
+/// is a single line trying its luck again while the rest carry on.
+fn outlast<T>(
+    rounds: u32,
+    first_pause: Duration,
+    mut round: impl FnMut() -> (Result<T, (u32, Failure)>, bool),
+    mut rest: impl FnMut(Duration),
+    stopped: impl Fn() -> bool,
+) -> (Result<T, (u32, Failure)>, bool) {
+    let mut before = 0u32;
+    let mut waited = false;
+    let mut asked_again = 0u32;
+    loop {
+        let (outcome, waited_in_round) = round();
+        waited |= waited_in_round;
+        match outcome {
+            Err((attempts, Failure::Transient(reason)))
+                if unanswered(&reason) && asked_again < rounds && !stopped() =>
+            {
+                before = before.saturating_add(attempts);
+                rest(
+                    first_pause
+                        .checked_mul(2u32.saturating_pow(asked_again))
+                        .unwrap_or(first_pause),
+                );
+                asked_again += 1;
+                waited = true;
+            }
+            Err((attempts, failure)) => {
+                return (Err((before.saturating_add(attempts), failure)), waited);
+            }
+            Ok(value) => return (Ok(value), waited),
+        }
+    }
+}
+
+/// How much shorter than the service's own timings a take may be and still be
+/// the whole line, in seconds (D-215).
+///
+/// **Measured 2026-11-29** on 213 takes of the author's own lines and seven
+/// chosen to be awkward — one word, digits only, mixed scripts, symbols: the
+/// audio ended between 0.051 s *before* the end of the last sentence boundary
+/// and 0.96 s after it. This is about three times the worst shortfall seen.
+const CUT_SHORT_SLACK: f64 = 0.15;
+
+/// A take with no timings at all and less audio than this, in seconds, never
+/// got as far as its first sentence boundary. In the one stream whose message
+/// order was watched (same day, three sentences), the first boundary arrived
+/// after 0.72 s of audio.
+const BARELY_STARTED: f64 = 0.75;
+
+/// How many letters and digits a line needs before "under a second of audio"
+/// is certainly not all of it. A greeting is under a second, whole.
+const A_REAL_LINE: usize = 40;
+
+/// Whether this take stops before its line does — and how it shows (D-215).
+///
+/// The evidence is the service's own: with every line it sends where each
+/// sentence starts and ends, and `account` is that, as `edge-tts` wrote it.
+/// A whole take is as long as the last of those boundaries says. One that is
+/// shorter was cut — the connection closed while the audio was still coming,
+/// which `edge-tts` before 7.4 reports as success (proved against a stand-in
+/// service: half the audio, exit 0).
+///
+/// `None` means *no evidence of a cut*, and three things give it that are not
+/// the same as a whole take, on purpose:
+///
+/// - **No account** — the tool wrote none. Nothing to hold the take to.
+/// - **Not the format the arithmetic is true of** — the length is read off
+///   the byte count, which is exact for the constant 48 kbit/s MPEG-2 the
+///   service sends (`edge-tts` relies on the same sum) and wrong for anything
+///   else. A take that starts any other way is not judged.
+/// - **Longer than its account** — a short line is padded with up to a second
+///   of silence, so only a shortfall means anything.
+///
+/// It cannot see a cut that falls in the breath between two sentences while
+/// the next boundary has not arrived: the audio then ends where the account
+/// does. `edge-tts` 7.4 closes that gap properly, by refusing any stream that
+/// did not finish — which is why [`classify`] learned its two new names in the
+/// same change.
+fn cut_short(text: &str, bytes: u64, head: &[u8], account: Option<&str>) -> Option<String> {
+    let account = account?;
+    let seconds = service_seconds(bytes, head)?;
+    let last = account_ends(account).into_iter().reduce(f64::max);
+    match last {
+        Some(last) if seconds < last - CUT_SHORT_SLACK => Some(format!(
+            "it sent {seconds:.2}s of a line its own timings put at {last:.2}s"
+        )),
+        Some(_) => None,
+        None if seconds < BARELY_STARTED
+            && text.chars().filter(|c| c.is_alphanumeric()).count() >= A_REAL_LINE =>
+        {
+            Some(format!(
+                "it sent {seconds:.2}s of audio and no timings for any of the line"
+            ))
+        }
+        None => None,
+    }
+}
+
+/// How long a take of `bytes` is, when it is in the one format whose length
+/// can be read off its size: MPEG-2 Layer III at a constant 48 kbit/s, 24 kHz —
+/// frames of exactly 144 bytes and 24 ms, which is what the Edge service
+/// sends. `None` for anything that starts any other way.
+fn service_seconds(bytes: u64, head: &[u8]) -> Option<f64> {
+    match head {
+        // Sync and MPEG-2 Layer III, then bitrate index 6 and sample-rate
+        // index 1 in the top six bits; the low two are padding and private.
+        [0xFF, 0xF3, third, ..] if third & 0xFC == 0x64 => {
+            #[allow(clippy::cast_precision_loss)]
+            let seconds = bytes as f64 * 8.0 / 48_000.0;
+            Some(seconds)
+        }
+        _ => None,
+    }
+}
+
+/// When each boundary in an account ends, in seconds.
+///
+/// Read from the `-->` lines, which SubRip and WebVTT share but for the
+/// decimal mark — `edge-tts` has written both. A line that does not parse is
+/// skipped rather than guessed at.
+fn account_ends(account: &str) -> Vec<f64> {
+    account
+        .lines()
+        .filter_map(|line| line.split_once("-->"))
+        .filter_map(|(_, end)| clock_seconds(end.split_whitespace().next()?))
+        .collect()
+}
+
+/// `HH:MM:SS,mmm` or `HH:MM:SS.mmm` as seconds.
+fn clock_seconds(clock: &str) -> Option<f64> {
+    let mut parts = clock.split(':');
+    let hours: f64 = parts.next()?.parse().ok()?;
+    let minutes: f64 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.replace(',', ".").parse().ok()?;
+    if parts.next().is_some() || [hours, minutes, seconds].iter().any(|n| !n.is_finite()) {
+        return None;
+    }
+    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
 /// Read a failing `edge-tts` run and decide whether waiting could help.
 ///
 /// Classified on the **last** line of stderr, which is where Python puts the
@@ -905,6 +1058,14 @@ fn classify(stderr: &str) -> Fault {
     // installed `edge-tts` has not caught up — worth one more attempt, because
     // it is also what a proxy returns when it is having a moment.
     const TRANSIENT: &[&str] = &[
+        // edge-tts 7.4.0 (2026-11-29) stopped returning a cut-off line as a
+        // success and stopped calling a dropped connection `NoAudioReceived`
+        // (D-215). Both are the service's moment, never the line's, and
+        // neither name is in the list above — so an upgrade to the release
+        // that *fixed* this would have turned every one of them into a
+        // permanent failure, reported with a Python class name and no retry.
+        "IncompleteAudio",
+        "ConnectionClosedBeforeAudio",
         "WebSocketError",
         "UnexpectedResponse",
         "UnknownResponse",
@@ -951,6 +1112,41 @@ const STALE_TOOL: &str = "Microsoft's voice service turned this request away bef
 /// What a retry loop remembers when the service answered with silence for a
 /// line that has words in it (D-195).
 const NO_AUDIO_AGAIN: &str = "the service returned no audio for a line with words in it";
+
+/// What a retry loop remembers when a take ended before its line did (D-215).
+const CUT_SHORT: &str = "the service stopped part-way through this line";
+
+/// How many more times a line is asked for after the service has answered it
+/// with nothing through all its ordinary attempts (D-215).
+///
+/// With [`Pace::unanswered`] at five seconds and doubling, four is fifteen
+/// requests with eighty-five seconds of waiting between them: 5, 10, 20 and
+/// 40 between the rounds, and two inside each of the five. **Measured 2026-11-29**, 280 lines
+/// asked for once each, one at a time: 67 came back with no audio — 24% — in
+/// runs of up to **eight in a row**, 27 seconds from the first request to the
+/// last answer. The three attempts in two seconds this replaced lose a line to
+/// any run of three, and that sample holds five; a 280-line render the same
+/// evening stopped with eighteen lines spoken and 258 scenes never started.
+const UNANSWERED_ROUNDS: u32 = 4;
+
+/// Whether the service took the request and did not say the line: no audio at
+/// all, or audio that stops before the line does (D-215).
+///
+/// One family, because the cause is one — the service, briefly unable to do
+/// what it accepted — and so is the cure: this line waits a little and is
+/// asked for again, while every other line carries on. It is **not** a
+/// refusal (`is_refusal`): nothing here closes the gate, because the service
+/// is answering the lines either side of this one.
+///
+/// The two class names are edge-tts 7.4's; the two constants are how the same
+/// things look through an older one, which reports the first as
+/// `NoAudioReceived` and the second as success.
+fn unanswered(reason: &str) -> bool {
+    reason.contains(NO_AUDIO_AGAIN)
+        || reason.contains(CUT_SHORT)
+        || reason.contains("ConnectionClosedBeforeAudio")
+        || reason.contains("IncompleteAudio")
+}
 
 /// Whether an empty answer could be the service's momentary fault rather than
 /// the line's: it has letters, and they are in a script the voice reads.
@@ -1190,7 +1386,11 @@ fn network_hint(reason: &str) -> &'static str {
     } else if SLOW.iter().any(|marker| reason.contains(marker)) {
         "the voice service did not answer in time — check your internet \
          connection and try again"
-    } else if reason.contains(NO_AUDIO_AGAIN) {
+    } else if reason.contains(CUT_SHORT) || reason.contains("IncompleteAudio") {
+        "the voice service kept stopping part-way through this line — it does \
+         that when it is overloaded, and a line cut off like that is not kept. \
+         Render again; every line already spoken is"
+    } else if reason.contains(NO_AUDIO_AGAIN) || reason.contains("ConnectionClosedBeforeAudio") {
         "the voice service answered with silence for this line several times \
          in a row — it has always spoken such a line on a later try, so render \
          again; every line already spoken is kept"
@@ -1332,6 +1532,18 @@ fn looks_like_audio(head: &[u8]) -> bool {
     }
 }
 
+/// The three files one attempt at one line works with, all of them
+/// temporaries beside the destination.
+#[derive(Clone, Copy)]
+struct Attempt<'a> {
+    /// The words, for `--file` (D-016: never an argument).
+    script: &'a Path,
+    /// Where the audio lands.
+    audio: &'a Path,
+    /// Where the service's own timings for the line land (D-215).
+    account: &'a Path,
+}
+
 /// Microsoft's neural voices, via `edge-tts`.
 #[derive(Debug, Clone)]
 pub struct Edge {
@@ -1403,10 +1615,17 @@ impl Edge {
         voice: &str,
         text: &str,
         knobs: &Knobs,
-        script: &Path,
-        audio: &Path,
+        files: &Attempt<'_>,
         cancel: &Cancel,
     ) -> Result<Spoken, Failure> {
+        let Attempt {
+            script,
+            audio,
+            account,
+        } = *files;
+        // Never read an earlier attempt's account as this one's.
+        let _ = std::fs::remove_file(account);
+
         let mut command = FfmpegCommand::new(&self.program);
         command
             .arg("--voice")
@@ -1420,7 +1639,13 @@ impl Edge {
             .arg("--file")
             .arg(script)
             .arg("--write-media")
-            .arg(audio);
+            .arg(audio)
+            // The service's own timings for the line, kept only long enough
+            // to check the audio against them (D-215). Sentence boundaries:
+            // no word the operator wrote is in the *command*, which is what
+            // D-016 logs, and the file is gone before this call returns.
+            .arg("--write-subtitles")
+            .arg(account);
 
         let how = command.display();
         let outcome = command
@@ -1469,17 +1694,30 @@ impl Edge {
             }));
         }
 
-        if !head_of(audio).is_some_and(|head| looks_like_audio(&head)) {
+        let head = head_of(audio).unwrap_or_default();
+        if !looks_like_audio(&head) {
             let _ = std::fs::remove_file(audio);
             return Err(Failure::Transient(format!(
                 "it wrote {bytes} bytes that are not an audio file"
             )));
         }
 
+        // Exit zero and an audio file is not yet a line (D-215): an `edge-tts`
+        // older than 7.4 returns both when the service closes the connection
+        // half-way through, and the half it got is then kept for ever, because
+        // the speech cache never asks twice (D-084).
+        let said = std::fs::read_to_string(account).ok();
+        let _ = std::fs::remove_file(account);
+        if let Some(why) = cut_short(text, bytes, &head, said.as_deref()) {
+            let _ = std::fs::remove_file(audio);
+            return Err(Failure::Transient(format!("{CUT_SHORT} — {why}")));
+        }
+
         Ok(Spoken {
             bytes,
             how,
             voice: voice.to_owned(),
+            attempts: 1,
         })
     }
 
@@ -1495,6 +1733,14 @@ impl Edge {
     ) -> Result<Spoken, TtsError> {
         let script = atomic::partial_path(&destination.with_extension("txt"));
         write_script(&script, text)?;
+        let account = atomic::partial_path(&destination.with_extension("srt"));
+        // Every request this line costs, across every round, for the log.
+        let asked = std::cell::Cell::new(0u32);
+        let files = Attempt {
+            script: &script,
+            audio,
+            account: &account,
+        };
 
         // Retries reuse the script — the words have not changed, and rewriting
         // them would be the one part of this loop that can fail for a reason
@@ -1517,64 +1763,87 @@ impl Edge {
         // the pace's patience. Everything else gives up exactly as before.
         let gate = Gate::shared();
         let started = std::time::Instant::now();
-        let (outcome, waited_through) = endure(
-            self.retry,
-            |_attempt| {
-                if cancel.is_requested() {
-                    return Err(Failure::Permanent(TtsError::Cancelled {
-                        provider: ID.to_owned(),
-                    }));
-                }
-                // Every request waits its turn on the machine-wide gate
-                // (D-195): a throttled service is one this whole process
-                // shares, not one render's.
-                let Some(slot) = gate.enter(self.pace, cancel) else {
-                    return Err(Failure::Permanent(TtsError::Cancelled {
-                        provider: ID.to_owned(),
-                    }));
-                };
-                let outcome = self.attempt_speak(voice, text, knobs, &script, audio, cancel);
-                drop(slot);
-                match &outcome {
-                    Ok(_) => gate.spoke(self.pace),
-                    Err(Failure::Transient(reason)) if worth_a_round(reason, gate.has_spoken()) => {
-                        gate.refused(self.pace, reason);
+        let mut round = || {
+            endure(
+                self.retry,
+                |_attempt| {
+                    if cancel.is_requested() {
+                        return Err(Failure::Permanent(TtsError::Cancelled {
+                            provider: ID.to_owned(),
+                        }));
                     }
-                    Err(_) => {}
-                }
-                outcome
+                    // Every request waits its turn on the machine-wide gate
+                    // (D-195): a throttled service is one this whole process
+                    // shares, not one render's.
+                    let Some(slot) = gate.enter(self.pace, cancel) else {
+                        return Err(Failure::Permanent(TtsError::Cancelled {
+                            provider: ID.to_owned(),
+                        }));
+                    };
+                    asked.set(asked.get().saturating_add(1));
+                    let outcome = self.attempt_speak(voice, text, knobs, &files, cancel);
+                    drop(slot);
+                    match &outcome {
+                        Ok(_) => gate.spoke(self.pace),
+                        Err(Failure::Transient(reason))
+                            if worth_a_round(reason, gate.has_spoken()) =>
+                        {
+                            gate.refused(self.pace, reason);
+                        }
+                        Err(_) => {}
+                    }
+                    outcome
+                },
+                |pause| cancel.sleep(pause),
+                |reason| worth_a_round(reason, gate.has_spoken()),
+                // Two clocks. The streak's says the service is still turning this
+                // machine away; the line's own bounds the whole wait, because a
+                // service that lets one line through every few minutes resets the
+                // streak each time — measured on the author's 431 scenes on
+                // 2026-10-07 — and without it a render could wait for hours.
+                //
+                // **And the line's clock yields to a service that is answering
+                // (D-209).** On 2026-10-12 a Windows render waited out a throttle
+                // for 61 minutes and gave up on scene 489 at 06:26:50 — while seven
+                // other lines had been spoken in the 22 seconds before it. One
+                // unlucky line failed the render and 181 scenes never started,
+                // just as the service came back.
+                || {
+                    still_worth_waiting(
+                        cancel.is_requested(),
+                        gate.keep_waiting(self.pace),
+                        gate.answered_within(ANSWERING),
+                        started.elapsed(),
+                        self.pace,
+                    )
+                },
+            )
+        };
+        // **And a line the service answers with nothing is asked for again
+        // (D-215)** — after a wait that is this line's alone. That is the
+        // difference from the throttle above: the gate stays open, because
+        // the service is speaking the lines either side of this one.
+        let (outcome, waited_through) = outlast(
+            UNANSWERED_ROUNDS,
+            self.pace.unanswered,
+            &mut round,
+            |pause| {
+                cancel.sleep(pause);
             },
-            |pause| cancel.sleep(pause),
-            |reason| worth_a_round(reason, gate.has_spoken()),
-            // Two clocks. The streak's says the service is still turning this
-            // machine away; the line's own bounds the whole wait, because a
-            // service that lets one line through every few minutes resets the
-            // streak each time — measured on the author's 431 scenes on
-            // 2026-10-07 — and without it a render could wait for hours.
-            //
-            // **And the line's clock yields to a service that is answering
-            // (D-209).** On 2026-10-12 a Windows render waited out a throttle
-            // for 61 minutes and gave up on scene 489 at 06:26:50 — while seven
-            // other lines had been spoken in the 22 seconds before it. One
-            // unlucky line failed the render and 181 scenes never started,
-            // just as the service came back.
-            || {
-                still_worth_waiting(
-                    cancel.is_requested(),
-                    gate.keep_waiting(self.pace),
-                    gate.answered_within(ANSWERING),
-                    started.elapsed(),
-                    self.pace,
-                )
-            },
+            || cancel.is_requested(),
         );
 
         // The script is the operator's words on our disk. It goes away whether
-        // the run worked or not, and before the error is even shaped.
+        // the run worked or not, and before the error is even shaped. So does
+        // the service's account of them.
         let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(&account);
 
         match outcome {
-            Ok(spoken) => Ok(spoken),
+            Ok(spoken) => Ok(Spoken {
+                attempts: asked.get().max(1),
+                ..spoken
+            }),
             Err((_, Failure::Permanent(error))) => Err(error),
             Err((attempts, Failure::Transient(reason))) => Err(TtsError::NoAudio {
                 provider: ID.to_owned(),
@@ -1899,6 +2168,7 @@ impl Provider for Edge {
             bytes: 0,
             how: String::new(),
             voice: voice.to_owned(),
+            attempts: 0,
         };
 
         for (index, piece) in pieces.iter().enumerate() {
@@ -1910,6 +2180,7 @@ impl Provider for Edge {
             match self.say_one(voice, piece, &knobs, destination, &part, cancel) {
                 Ok(said) => {
                     spoken.bytes += said.bytes;
+                    spoken.attempts = spoken.attempts.saturating_add(said.attempts);
                     // The command of the first piece, which is the one an
                     // operator would paste. The others differ only in which
                     // temporary file held the words.
@@ -3599,5 +3870,316 @@ aiohttp.client_exceptions.ClientConnectorDNSError: Cannot connect to host speech
         // one that does not exist.
         let none = wrong_script("ਸਤ ਸ੍ਰੀ ਅਕਾਲ", "en-US-AvaNeural").expect("a mismatch");
         assert!(none.contains("no pa voice at all"), "{none}");
+    }
+
+    // ------------------------------------------------------------- D-215
+
+    /// The first eight bytes of every take the service sent on 2026-11-29 —
+    /// 213 of 213 began `ff f3 64 c4`.
+    const SERVICE_HEAD: &[u8] = &[0xFF, 0xF3, 0x64, 0xC4, 0x00, 0x00, 0x00, 0x03];
+
+    /// The service's account of the author's scene 003, exactly as `edge-tts
+    /// 7.3.1 --write-subtitles` wrote it. The take that came with it was
+    /// 25 488 bytes: 4.248 s, against a last boundary ending at 4.250 s.
+    const ACCOUNT_003: &str = "1\n00:00:00,100 --> 00:00:01,725\nKai, you're awake?\n\n\
+                               2\n00:00:01,675 --> 00:00:04,250\n\
+                               You jerk, do you know how bad you scared me?\n\n";
+    const LINE_003: &str = "\"Kai, you're awake? You jerk, do you know how bad you scared me?\"";
+
+    #[test]
+    fn a_whole_take_is_as_long_as_the_service_says_the_line_is() {
+        assert_eq!(
+            cut_short(LINE_003, 25_488, SERVICE_HEAD, Some(ACCOUNT_003)),
+            None
+        );
+    }
+
+    /// The defect itself. `edge-tts` 7.3.1, run against a stand-in service
+    /// that closed the socket half-way, wrote 11 520 bytes of a 23 760-byte
+    /// line and exited 0 with nothing on stderr. Half of this line is the same
+    /// shape: every byte a valid MP3 frame, and 2.1 s of it missing.
+    #[test]
+    fn a_take_that_stops_before_its_own_timings_was_cut() {
+        let why = cut_short(LINE_003, 12_744, SERVICE_HEAD, Some(ACCOUNT_003))
+            .expect("2.12 s of a 4.25 s line is not the line");
+        assert!(why.contains("2.12s") && why.contains("4.25s"), "{why}");
+
+        // Right at the slack: 0.14 s short is a whole take, 0.17 s is not.
+        // Frames are 144 bytes and 24 ms, so these are 4.104 s and 4.080 s.
+        assert_eq!(
+            cut_short(LINE_003, 24_624, SERVICE_HEAD, Some(ACCOUNT_003)),
+            None
+        );
+        assert!(cut_short(LINE_003, 24_480, SERVICE_HEAD, Some(ACCOUNT_003)).is_some());
+    }
+
+    /// The four takes that would have been refused by a rule that looked
+    /// reasonable on 213 ordinary lines, all measured: a short line is padded
+    /// with silence, so its audio runs *past* its timings — "Wait." by 0.96 s.
+    /// Only a shortfall is evidence.
+    #[test]
+    fn a_short_line_padded_with_silence_is_not_a_cut() {
+        let one = |end: &str| format!("1\n00:00:00,100 --> {end}\nx\n\n");
+        for (text, bytes, end) in [
+            ("Wait.", 11_232, "00:00:00,912"),
+            ("Hi", 5_040, "00:00:00,875"),
+            ("128", 11_232, "00:00:01,737"),
+            (
+                "He trains at the 武道館 hall every day.",
+                11_808,
+                "00:00:02,012",
+            ),
+        ] {
+            assert_eq!(
+                cut_short(text, bytes, SERVICE_HEAD, Some(&one(end))),
+                None,
+                "{text:?}"
+            );
+        }
+    }
+
+    /// Nothing is judged without evidence. Every one of these used to be
+    /// accepted, and still is.
+    #[test]
+    fn a_take_nothing_can_be_said_about_is_not_called_cut() {
+        // The tool wrote no account at all.
+        assert_eq!(cut_short(LINE_003, 100, SERVICE_HEAD, None), None);
+        // Not the format whose length is its byte count: an ID3 tag, MPEG-1,
+        // a WAV, nothing.
+        for head in [
+            &b"ID3\x04\x00\x00\x00\x00"[..],
+            &[0xFF, 0xFB, 0x90, 0x64],
+            b"RIFF",
+            &[],
+        ] {
+            assert_eq!(
+                cut_short(LINE_003, 100, head, Some(ACCOUNT_003)),
+                None,
+                "{head:?}"
+            );
+        }
+        // An account nobody can read is not an account of a short line.
+        assert_eq!(
+            cut_short(
+                LINE_003,
+                12_744,
+                SERVICE_HEAD,
+                Some("WEBVTT\n\nnot a time --> nor this\n")
+            ),
+            None
+        );
+        // No timings and a second of audio: "Hi" is that, whole.
+        assert_eq!(cut_short("Hi", 4_320, SERVICE_HEAD, Some("")), None);
+    }
+
+    /// The stream died before its first boundary: a few frames of a real
+    /// sentence and no timings for any of it.
+    #[test]
+    fn a_real_line_with_half_a_second_of_audio_and_no_timings_was_cut() {
+        assert!(cut_short(LINE_003, 2_880, SERVICE_HEAD, Some("")).is_some());
+        // The same bytes are a whole take once the line is short enough to
+        // have been said in them.
+        assert_eq!(
+            cut_short("Hello there.", 2_880, SERVICE_HEAD, Some("")),
+            None
+        );
+    }
+
+    /// `edge-tts` wrote WebVTT before it wrote SubRip, and the only difference
+    /// that matters here is the decimal mark.
+    #[test]
+    fn an_account_is_read_in_either_format() {
+        assert_eq!(account_ends(ACCOUNT_003), vec![1.725, 4.25]);
+        assert_eq!(
+            account_ends("WEBVTT\n\n00:00:00.100 --> 00:00:03.500\nA line.\n"),
+            vec![3.5]
+        );
+        assert_eq!(
+            account_ends("01:02:03,500 --> 01:02:04,000\nx\n"),
+            vec![3724.0]
+        );
+        assert!(account_ends("no arrows here\n1 --> 2\n--> \n").is_empty());
+    }
+
+    /// The three lines `edge-tts` 7.4.1 really prints, captured from its own
+    /// command line run against a stand-in service on the day it was released.
+    const CUT_BY_7_4: &str = "edge_tts.exceptions.IncompleteAudio: The service closed the \
+        connection before it finished sending the audio, so the audio is truncated (close \
+        code 1006, received: turn.start). See \
+        https://github.com/rany2/edge-tts/blob/master/TROUBLESHOOTING.md";
+    const CLOSED_BY_7_4: &str = "edge_tts.exceptions.ConnectionClosedBeforeAudio: The service \
+        closed the connection before sending any audio (close code 1006, received: \
+        turn.start). This is usually a temporary problem with the voice on the service side, \
+        or rate limiting or blocking of your IP address; try again later, or use a different \
+        voice or network. See https://github.com/rany2/edge-tts/blob/master/TROUBLESHOOTING.md";
+    const EMPTY_BY_7_4: &str = "edge_tts.exceptions.NoAudioReceived: The service finished the \
+        request without sending any audio. The voice may not be able to speak this text (for \
+        example, characters it can't pronounce) or may be unavailable. See \
+        https://github.com/rany2/edge-tts/blob/master/TROUBLESHOOTING.md";
+
+    /// Upgrading the speech tool must not make a render more fragile. Before
+    /// this, neither new name was in either list, so `classify` fell through
+    /// to its default — permanent — and the release that *fixed* cut-off lines
+    /// would have failed a render on the first one, with no retry.
+    #[test]
+    fn what_edge_tts_7_4_says_about_a_dropped_connection_is_worth_asking_again() {
+        for said in [CUT_BY_7_4, CLOSED_BY_7_4] {
+            assert_eq!(classify(said), Fault::Transient, "{said}");
+            assert!(unanswered(said), "{said}");
+            // Not a refusal: the gate stays open for every other line.
+            assert!(!worth_a_round(said, true), "{said}");
+            assert!(!stale_tool(said), "{said}");
+        }
+        // A turn that *finished* with no audio keeps its old reading: for an
+        // ordinary sentence, ask again; for a line with nothing to say, don't.
+        assert_eq!(classify(EMPTY_BY_7_4), Fault::Permanent);
+        let exit = |stderr: &str| spoonstill_media::MediaError::Exit {
+            program: "edge-tts".to_owned(),
+            command: "edge-tts".into(),
+            code: Some(1),
+            stderr: stderr.to_owned(),
+        };
+        assert!(matches!(
+            interpret(exit(EMPTY_BY_7_4), "en-US-AvaNeural", "The harbour was empty."),
+            Failure::Transient(reason) if unanswered(&reason)
+        ));
+        assert!(matches!(
+            interpret(exit(EMPTY_BY_7_4), "en-US-AvaNeural", "..."),
+            Failure::Permanent(_)
+        ));
+    }
+
+    /// Each has a sentence of its own, and neither sends anybody to check
+    /// their Wi-Fi.
+    #[test]
+    fn an_unanswered_line_is_explained_as_the_service_s_moment() {
+        for said in [CUT_BY_7_4, &format!("{CUT_SHORT} — it sent 2.12s")] {
+            assert!(network_hint(said).contains("stopping part-way"), "{said}");
+        }
+        for said in [CLOSED_BY_7_4, NO_AUDIO_AGAIN] {
+            assert!(
+                network_hint(said).contains("answered with silence"),
+                "{said}"
+            );
+        }
+    }
+
+    fn quick() -> Retry {
+        Retry {
+            attempts: 3,
+            backoff: Duration::ZERO,
+        }
+    }
+
+    /// The run of eight measured on 2026-11-29, replayed: eight requests in a
+    /// row answered with nothing, and the ninth speaks. Three attempts lose
+    /// this line; three rounds of three, with a rest between, do not.
+    #[test]
+    fn a_line_answered_with_nothing_eight_times_is_spoken_on_the_ninth() {
+        let mut calls = 0;
+        let mut rests = Vec::new();
+        let (outcome, waited) = outlast(
+            UNANSWERED_ROUNDS,
+            Duration::from_secs(5),
+            || {
+                endure(
+                    quick(),
+                    |_| {
+                        calls += 1;
+                        if calls <= 8 {
+                            Err(Failure::Transient(NO_AUDIO_AGAIN.to_owned()))
+                        } else {
+                            Ok("spoken")
+                        }
+                    },
+                    |_| {},
+                    |reason| worth_a_round(reason, true),
+                    || true,
+                )
+            },
+            |pause| rests.push(pause),
+            || false,
+        );
+        assert!(matches!(outcome, Ok("spoken")), "{calls} calls");
+        assert_eq!(calls, 9);
+        assert!(waited);
+        assert_eq!(
+            rests,
+            vec![Duration::from_secs(5), Duration::from_secs(10)],
+            "this line rests, longer each time, and nobody else waits"
+        );
+    }
+
+    /// Nothing waits for ever, and the count an operator is given is every
+    /// request the line cost.
+    #[test]
+    fn a_line_that_is_never_answered_gives_up_and_says_how_often_it_asked() {
+        let mut calls = 0;
+        let mut rests = Vec::new();
+        let (outcome, _) = outlast(
+            UNANSWERED_ROUNDS,
+            Duration::from_secs(5),
+            || {
+                endure(
+                    quick(),
+                    |_| -> Result<(), Failure> {
+                        calls += 1;
+                        Err(Failure::Transient(CLOSED_BY_7_4.to_owned()))
+                    },
+                    |_| {},
+                    |reason| worth_a_round(reason, true),
+                    || true,
+                )
+            },
+            |pause| rests.push(pause.as_secs()),
+            || false,
+        );
+        assert!(matches!(outcome, Err((15, Failure::Transient(_)))));
+        assert_eq!(calls, 15);
+        assert_eq!(rests, vec![5, 10, 20, 40]);
+    }
+
+    /// Only this family is asked for again. A dropped socket keeps its three
+    /// attempts, a bad voice its one, and a stopped run stops.
+    #[test]
+    fn nothing_else_is_given_extra_rounds() {
+        let rounds_for = |failure: fn() -> Failure, stopped: bool| {
+            let mut rounds = 0;
+            let _ = outlast(
+                UNANSWERED_ROUNDS,
+                Duration::ZERO,
+                || -> (Result<(), (u32, Failure)>, bool) {
+                    rounds += 1;
+                    (Err((3, failure())), false)
+                },
+                |_| {},
+                || stopped,
+            );
+            rounds
+        };
+        assert_eq!(
+            rounds_for(|| Failure::Transient(NO_AUDIO_AGAIN.to_owned()), false),
+            5
+        );
+        assert_eq!(
+            rounds_for(
+                || Failure::Transient("ConnectionResetError".to_owned()),
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            rounds_for(
+                || Failure::Permanent(TtsError::Cancelled {
+                    provider: ID.to_owned()
+                }),
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            rounds_for(|| Failure::Transient(NO_AUDIO_AGAIN.to_owned()), true),
+            1
+        );
     }
 }

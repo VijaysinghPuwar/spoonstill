@@ -246,7 +246,22 @@ impl Captions {
     /// both be enabled on the frame they share, and since their bands differ in
     /// height the earlier one would show under the later one for exactly one
     /// frame. Half-open windows tile.
-    fn graph(&self, first_input: usize) -> String {
+    ///
+    /// **And the window is stated in frames, half a frame early (D-214).** A
+    /// cue is on from the first frame at or after its start to the last frame
+    /// before its end — [`first_frame_at`], whole numbers — and each edge is
+    /// written as the instant half a frame *before* the frame it means. It
+    /// used to be written as the cue's own time, which asks FFmpeg whether
+    /// frame 111's `111 x (1/30)` is at least `3.700`: in floating point it is
+    /// `3.6999999999999997`, and it is not. So a cue starting exactly on a
+    /// frame appeared on that frame or the next, by rounding — at 30 fps on
+    /// the next for frames 111, 207, 222 and 237 of the first ten seconds, and
+    /// on time for the rest. Measured on a 965-cue film: the one cue that
+    /// started at exactly 3.700 s was a frame late. Rare while a cue's time
+    /// was a share of the characters and met a frame by accident; a cue timed
+    /// on a pause starts on a hundredth of a second, and at 30 fps one in ten
+    /// of those is a frame's own time.
+    fn graph(&self, first_input: usize, fps: u32) -> String {
         let mut graph = String::new();
         for (index, band) in self.bands.iter().enumerate() {
             let from = if index == 0 {
@@ -263,15 +278,37 @@ impl Captions {
             // (D-011). They are what stops FFmpeg's own parser from reading the
             // commas inside `gte(t,...)` as filter separators.
             graph.push_str(&format!(
-                "{from}[{input}:v]overlay=x=0:y={y}:enable='gte(t,{start:.3})*lt(t,{end:.3})'{to};",
+                "{from}[{input}:v]overlay=x=0:y={y}:enable='gte(t,{start:.6})*lt(t,{end:.6})'{to};",
                 input = first_input + index,
                 y = band.y,
-                start = band.start,
-                end = band.end,
+                start = half_a_frame_before(first_frame_at(band.start, fps), fps),
+                end = half_a_frame_before(first_frame_at(band.end, fps), fps),
             ));
         }
         graph
     }
+}
+
+/// The first frame at or after `seconds`, counted from the scene's first.
+///
+/// From the time **as the cache key holds it** — to the millisecond (D-043) —
+/// and in whole numbers, so the frame a cue starts on is a fact about the cue
+/// and not about how a binary fraction rounds.
+fn first_frame_at(seconds: f64, fps: u32) -> u64 {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let milliseconds = (seconds * 1000.0).round() as u64;
+    (milliseconds * u64::from(fps)).div_ceil(1000)
+}
+
+/// The instant half a frame before `frame`, in seconds — which every frame
+/// from `frame` on is safely after, and every earlier one safely before.
+fn half_a_frame_before(frame: u64, fps: u32) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let frame = frame as f64;
+    (frame - 0.5) / f64::from(fps)
 }
 
 /// Render one scene, validate it, and move it into place.
@@ -469,7 +506,7 @@ fn run_ffmpeg(
         // 0 is the still and 1 is the narration, so the bands start at 2.
         format!(
             "[0:v]{filter}[vbase];{overlays}{audio_chain}",
-            overlays = captions.graph(2)
+            overlays = captions.graph(2, fps)
         )
     };
 
@@ -721,7 +758,7 @@ mod tests {
                 },
             ],
         };
-        let graph = captions.graph(2);
+        let graph = captions.graph(2, 30);
 
         for forbidden in ["rgba", "C:", "/home", "a b", "it's", "\\"] {
             assert!(
@@ -772,12 +809,18 @@ mod tests {
                 },
             ],
         };
-        let graph = captions.graph(2);
+        let graph = captions.graph(2, 30);
 
         assert!(graph.starts_with("[vbase][2:v]overlay="), "{graph}");
+        // Frames 45 to 89 at 30 fps, each edge half a frame early.
         assert!(
-            graph.contains("enable='gte(t,1.500)*lt(t,3.000)'"),
+            graph.contains("enable='gte(t,1.483333)*lt(t,2.983333)'"),
             "the middle cue's window is not half-open: {graph}"
+        );
+        // The first cue starts with the scene: on from before the first frame.
+        assert!(
+            graph.contains("enable='gte(t,-0.016667)*lt(t,1.483333)'"),
+            "{graph}"
         );
         assert!(
             graph.contains("[v];") && graph.ends_with("[v];"),
@@ -788,13 +831,53 @@ mod tests {
         assert_eq!(graph.matches("[vcap").count(), 4, "{graph}");
     }
 
+    /// D-214. The frame a cue starts on is counted, not compared: a cue at
+    /// exactly 3.700 s starts on frame 111 at 30 fps, and one a millisecond
+    /// later on frame 112 — at every frame rate this renders, and for every
+    /// frame of a long scene.
+    #[test]
+    fn a_cue_starts_on_the_first_frame_at_or_after_its_time() {
+        assert_eq!(first_frame_at(0.0, 30), 0);
+        assert_eq!(first_frame_at(1.300, 30), 39);
+        assert_eq!(first_frame_at(1.301, 30), 40);
+        assert_eq!(first_frame_at(1.299, 30), 39);
+        assert_eq!(first_frame_at(1.660, 30), 50);
+        // The four frames of the first ten seconds whose own time, as FFmpeg
+        // computes it, is a hair *below* the same time written in milliseconds.
+        for (frame, seconds) in [(111u64, 3.7), (207, 6.9), (222, 7.4), (237, 7.9)] {
+            #[allow(clippy::cast_precision_loss)]
+            let as_computed = frame as f64 * (1.0 / 30.0);
+            assert!(as_computed < seconds, "{frame}: {as_computed}");
+            assert_eq!(first_frame_at(seconds, 30), frame);
+        }
+        assert_eq!(first_frame_at(2.0, 24), 48);
+        assert_eq!(first_frame_at(2.001, 24), 49);
+        assert_eq!(first_frame_at(-1.0, 30), 0);
+        assert_eq!(first_frame_at(f64::NAN, 30), 0);
+
+        // The edge written for frame `f` separates `f - 1` from `f` whatever
+        // the last bit of either product is: half a frame is sixteen
+        // milliseconds, and rounding moves a timestamp by a femtosecond.
+        for fps in [24u32, 25, 30, 60] {
+            for frame in 1..=20_000u64 {
+                let edge = half_a_frame_before(frame, fps);
+                #[allow(clippy::cast_precision_loss)]
+                let (before, at) = (
+                    (frame - 1) as f64 * (1.0 / f64::from(fps)),
+                    frame as f64 * (1.0 / f64::from(fps)),
+                );
+                assert!(before < edge && edge < at, "{frame} at {fps} fps");
+            }
+        }
+    }
+
     /// No cues is no graph at all, which is what makes a subtitle-less scene
     /// byte-identical to one rendered before this feature existed.
     #[test]
     fn no_cues_is_no_overlay_chain() {
         let captions = Captions { bands: Vec::new() };
         assert!(captions.is_empty());
-        assert_eq!(captions.graph(2), "");
+        assert_eq!(captions.graph(2, 30), "");
     }
 
     /// D-036 defaults, pinned. Changing these invalidates every cached segment

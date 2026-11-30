@@ -278,6 +278,20 @@ struct RenderArgs {
     #[arg(long, value_name = "EDGE", conflicts_with = "no_subtitles")]
     subtitle_position: Option<String>,
 
+    /// Also save the subtitles as a `.srt` file beside the film (D-214).
+    ///
+    /// The file an upload form asks for: the same lines at the same times as
+    /// the ones `--subtitles` burns in, under the film's own name. It does not
+    /// need `--subtitles` — a film can carry its words in the picture, in the
+    /// file, in both or in neither. An existing `.srt` of that name is
+    /// replaced, as the film is.
+    #[arg(long)]
+    srt: bool,
+
+    /// Do not save a `.srt`, whatever `project.yaml` says.
+    #[arg(long, conflicts_with = "srt")]
+    no_srt: bool,
+
     /// Render this run in a different shape: `16:9`, `9:16`, `1:1` (D-143).
     ///
     /// `shorts`, `reel`, `tiktok` and `story` all mean `9:16` — an operator
@@ -1370,7 +1384,7 @@ fn short(path: &std::path::Path, root: &std::path::Path) -> String {
 /// which a terminal cannot; the words are the same words.
 fn list_subtitle_themes() -> Result<(), String> {
     let default = spoonstill_app::import::settings::DEFAULT_THEME;
-    println!("Subtitle themes (D-106). Burned into the picture, not a sidecar file.\n");
+    println!("Subtitle themes (D-106). Burned into the picture.\n");
 
     let width = SubtitleTheme::ALL
         .iter()
@@ -1392,7 +1406,10 @@ fn list_subtitle_themes() -> Result<(), String> {
          Or for the project, in project.yaml:\n\
          \n  subtitles:\n    enabled: true\n    theme: boxed\n    position: bottom\n\
          \nA scene is captioned when it has words: the script it speaks, or a\n\
-         `caption` column, or a .txt beside a recording."
+         `caption` column, or a .txt beside a recording.\n\
+         \nA line changes on the pauses in its own narration, recorded or spoken.\n\
+         \nFor a subtitle file as well — or instead — add `--srt`, or `srt: true`\n\
+         under `subtitles:`. It is saved beside the film, under the film's name."
     );
     Ok(())
 }
@@ -1514,6 +1531,13 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         subtitles,
         subtitle_theme,
         subtitle_placement,
+        // Three answers, like `--subtitles`: yes, no, or whatever the project
+        // says. clap has already refused both flags at once.
+        subtitle_file: match (args.srt, args.no_srt) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        },
         aspect: args.aspect,
         // Two spellings, one setting: clap has already refused both at once,
         // so there is no precedence to get wrong here (D-143).
@@ -1663,6 +1687,14 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         if film.reused_segments == 1 { "" } else { "s" },
         film.segments_dir.display()
     );
+    if let Some(file) = &film.subtitle_file {
+        println!(
+            "  subtitles saved beside it: {} ({} line{})",
+            file.path.display(),
+            file.lines,
+            if file.lines == 1 { "" } else { "s" }
+        );
+    }
     if film.freed_bytes > 0 {
         println!(
             "  swept {} of superseded segments and normalized audio \

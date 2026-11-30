@@ -179,6 +179,8 @@ struct ProjectView {
     subtitle_theme: String,
     /// Which edge they sit against.
     subtitle_placement: String,
+    /// Whether `project.yaml` asks for a `.srt` beside the film (D-214).
+    subtitle_file: bool,
     scenes: Vec<SceneView>,
     /// Scenes waiting for a picture, in film order (D-193).
     waiting: Vec<WaitingView>,
@@ -721,6 +723,10 @@ struct FilmView {
     frames: u64,
     reused_audio: usize,
     reused_segments: usize,
+    /// The subtitle file saved beside the film, and how many lines it holds —
+    /// `None` when none was asked for, or the film has no words (D-214).
+    subtitle_file: Option<String>,
+    subtitle_lines: usize,
 }
 
 /// Progress, in the shape the grid consumes.
@@ -1121,6 +1127,7 @@ async fn validate_project_inner(
             subtitles: project.settings.subtitles,
             subtitle_theme: project.settings.subtitle_theme.as_str().to_owned(),
             subtitle_placement: project.settings.subtitle_placement.as_str().to_owned(),
+            subtitle_file: project.settings.subtitle_file,
             has_errors: project.has_errors(),
             empty: project.scenes.is_empty()
                 && project.awaiting.is_empty()
@@ -2018,6 +2025,9 @@ struct RenderRequest {
     subtitle_theme: Option<String>,
     /// Which edge they sit against, for this run.
     subtitle_position: Option<String>,
+    /// Save the subtitles as a `.srt` beside the film, for this run (D-214).
+    /// `None` leaves the project's own answer alone.
+    subtitle_file: Option<bool>,
     /// Render this run in a different shape — `16:9`, `9:16`, `1:1` (D-143).
     /// `None` leaves the project's own answer alone.
     aspect: Option<String>,
@@ -2189,6 +2199,7 @@ async fn render_project_inner(
         subtitles,
         subtitle_theme,
         subtitle_position,
+        subtitle_file,
         aspect,
         resolution,
     } = request;
@@ -2262,6 +2273,7 @@ async fn render_project_inner(
                 subtitles,
                 subtitle_theme,
                 subtitle_placement,
+                subtitle_file,
                 aspect,
                 short_edge,
                 // The machine's answer (D-199): the graphics card when it works
@@ -2281,6 +2293,10 @@ async fn render_project_inner(
                 frames: film.frames,
                 reused_audio: film.reused_audio,
                 reused_segments: film.reused_segments,
+                subtitle_lines: film.subtitle_file.as_ref().map_or(0, |file| file.lines),
+                subtitle_file: film
+                    .subtitle_file
+                    .map(|file| file.path.display().to_string()),
             })
             .map_err(|e| e.to_string())
         }

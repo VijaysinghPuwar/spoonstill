@@ -1661,6 +1661,7 @@ function rememberChoices() {
         chosenVoice, outDir, outName, chosenSubtitles, chosenTheme,
         chosenAspect, chosenSize,
         subtitlePosition: el("subs-position").value,
+        subtitleFile: el("subs-file").value === "srt",
       }),
     );
   } catch { /* storage unavailable */ }
@@ -1682,6 +1683,11 @@ function restoreChoices() {
     if (saved.subtitlePosition === "top" || saved.subtitlePosition === "bottom") {
       el("subs-position").value = saved.subtitlePosition;
     }
+    // D-214. The project's own answer until this window has been told another
+    // — the same rule as every box above it.
+    el("subs-file").value =
+      (typeof saved.subtitleFile === "boolean" ? saved.subtitleFile : project.subtitle_file)
+        ? "srt" : "";
     if (typeof saved.outDir === "string" && saved.outDir) dir = saved.outDir;
     if (typeof saved.outName === "string" && saved.outName) name = saved.outName;
     if (typeof saved.chosenAspect === "string") chosenAspect = saved.chosenAspect;
@@ -1832,6 +1838,9 @@ async function render() {
         // (D-091): the operator moves the caption off their artwork's own
         // lettering, renders, and it comes back exactly where it was.
         subtitlePosition: el("subs-position").value,
+        // D-214. Sent as what the box says, for the reason the position is:
+        // a control that changed nothing is the defect D-091 names.
+        subtitleFile: el("subs-file").value === "srt",
         // D-143, and the same override rule again: null means "whatever
         // project.yaml says". The window sends what its boxes say, which is
         // D-106's own lesson about the position box — a control that only
@@ -1844,7 +1853,12 @@ async function render() {
     el("bar").style.width = "100%";
     el("progress-line").textContent =
       `Done — ${film.scenes} scenes, ${film.duration.toFixed(1)}s, ` +
-      `${film.reused_segments} reused, ${film.reused_audio} narrations from cache.`;
+      `${film.reused_segments} reused, ${film.reused_audio} narrations from cache.` +
+      // D-214. Said here because the file is the one thing this run made that
+      // the Play button does not lead to.
+      (film.subtitle_file
+        ? ` Subtitle file saved beside it (${film.subtitle_lines} lines).`
+        : "");
     el("r-out").textContent = film.path;
     el("play").hidden = false;
     el("reveal-2").hidden = false;
@@ -2748,6 +2762,7 @@ el("voice-default").addEventListener("click", () => chooseVoice(null));
 el("voice-search").addEventListener("input", onFrame(drawVoices));
 el("subs-default").addEventListener("click", resetSubtitles);
 el("subs-position").addEventListener("change", () => { drawPreview(); rememberChoices(); });
+el("subs-file").addEventListener("change", rememberChoices);
 el("subs-text").addEventListener("input", onFrame(drawPreview));
 el("locale").addEventListener("change", drawVoices);
 el("gender").addEventListener("change", drawVoices);
@@ -2859,6 +2874,7 @@ function chooseTheme(id) {
 function resetSubtitles() {
   chosenSubtitles = null;
   chosenTheme = null;
+  el("subs-file").value = project && project.subtitle_file ? "srt" : "";
   drawThemes();
   rememberChoices();
   updateRender();

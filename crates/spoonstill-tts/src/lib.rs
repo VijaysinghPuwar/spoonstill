@@ -100,6 +100,13 @@ pub struct Spoken {
     /// belongs to the provider, so the answer comes back from the provider
     /// rather than being worked out a second time by the caller.
     pub voice: String,
+    /// How many requests it took (D-215).
+    ///
+    /// One, on a good day. More means the service turned some away or cut
+    /// them short, and this is the only place that says so: a line that speaks
+    /// on its fourth request is indistinguishable, afterwards, from one that
+    /// spoke on its first.
+    pub attempts: u32,
 }
 
 /// Whether a provider can be used right now, and if not, what to do about it.

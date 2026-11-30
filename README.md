@@ -164,8 +164,8 @@ is additionally cross-compiled for `x86_64-pc-windows-msvc` before a tag is cut
 `ffmpeg-findings.md` §13 is the first set of numbers in this project that is not
 macOS.
 
-The **39 `make gates` checks now run on Windows too** ([D-176](decisions.md)):
-M2 is 23/23 there under Git Bash. One M1 gate is the exception and says so when
+The **40 `make gates` checks now run on Windows too** ([D-176](decisions.md)):
+M2 is 24/24 there under Git Bash. One M1 gate is the exception and says so when
 it skips — cancellation is a console event on Windows and the harness has no way
 to send one, so that assertion stays macOS's. If you are the first person to hit something,
 an [issue](https://github.com/VijaysinghPuwar/spoonstill/issues) with
@@ -308,6 +308,19 @@ the script is read off your own words and a voice that can speak it is chosen �
 obeyed, whatever the line says. If the voice you chose cannot read the script,
 you get a sentence saying so and the voice to use instead — not an empty file.
 
+A line goes to the voice for the script **most of its letters are in**. One
+Greek letter in an English sentence — *"the Ω symbol glowed"* — or a borrowed
+name in Chinese characters used to hand the whole line to a Greek or a Chinese
+voice, in a film every other scene of which was read in English
+([D-216](decisions.md)). Now it costs that one word, not the sentence.
+
+**The voice service has bad minutes, and a render outlasts them.** It answers
+some requests with no audio at all — measured at one in four on a bad evening,
+eight in a row at worst — and now and then stops part-way through a line. A
+line answered like that is asked for again, on its own clock, while the rest
+carry on; a take that stops before its own line does is never kept
+([D-215](decisions.md)).
+
 In the window, the **Voice** screen lists the provider's whole catalogue with a
 language filter, a gender filter and a search box, and **auditions any row on
 click** — through the same cache a real scene uses, so it costs nothing the
@@ -323,6 +336,7 @@ still subtitles                                     # ten looks, and what each i
 still render ~/holiday --out ~/film.mp4 --subtitles boxed
 still render ~/holiday --out ~/film.mp4 --subtitle-position top
 still render ~/holiday --out ~/film.mp4 --no-subtitles
+still render ~/holiday --out ~/film.mp4 --subtitles recap --srt   # and film.srt beside it
 ```
 
 | Theme | What it is for |
@@ -340,6 +354,22 @@ still render ~/holiday --out ~/film.mp4 --no-subtitles
 
 Every measurement in a theme is a **fraction of the frame**, so one theme is one
 design at 720p and at 4K.
+
+**A caption changes when the voice does.** A scene's words are shown a sentence
+at a time — a long sentence at its commas — and each change is put on the pause
+the narration makes there, found by listening to the narration itself. So it
+works for a recording you made exactly as it does for a line spoken for you:
+nobody is asked for word timings. Measured on a 280-scene film, the changes of
+the default theme that fall inside a pause in the speech went from 59% to 98%
+([D-214](decisions.md)). A scene with nothing in it to hear is timed by the
+length of its words, as before.
+
+**A subtitle file, as well or instead.** `--srt` saves the same lines at the
+same times as `film.srt` beside `film.mp4` — the file an upload form asks for.
+It does not depend on burning them in: `--no-subtitles --srt` is a clean picture
+and a file, and adding the file to a film already rendered re-encodes nothing.
+It replaces a `.srt` of that name, as the film replaces the film; without the
+flag, none is ever written.
 
 If your pictures already have words drawn into them — captions in the artwork, a
 logo along the bottom — put the subtitles at the **top**. A theme with a plate
@@ -549,6 +579,7 @@ bad row. It names the file, the scene and what to do:
 | *…characters no bundled font can draw…* | The caption would render as empty boxes. Bengali, Tamil, Arabic, Chinese and emoji are not drawn yet. |
 | *`edge-tts` is not on this machine…* | `still doctor --install`, or press **Install it for me** in the window. |
 | *Microsoft's voice service has stopped answering for now…* | A **warning** during a render, not a failure. The free voice service stops answering after a few hundred new lines; the render waits for it (up to an hour) and keeps encoding every scene already spoken. Nothing is lost if you stop — every spoken line is kept, and the next render asks only for the rest. |
+| *the voice service answered with silence for this line several times in a row…* · *…kept stopping part-way through this line…* | The service took the request and did not say the line. Each such line has already been asked for fifteen times, with a minute and a half of waiting between the requests. Render again: every line already spoken is kept, and only these are asked for. |
 | *2 of 3 stills are smaller than the 1920x1080 frame…* | A **warning**, not an error — the film renders. It names a `--short-edge` that shows every scene at its own detail. |
 
 **If a render fails, nothing is left behind and nothing is hidden.** The film
@@ -629,6 +660,7 @@ makes sense.
 | `--voice VOICE` · `--provider NAME` | Speak this run in a named voice or provider. |
 | `--subtitles [THEME]` · `--no-subtitles` | Burn captions in, or refuse to, for this run. |
 | `--subtitle-position top\|bottom` | Which edge they sit against. |
+| `--srt` · `--no-srt` | Also save the subtitles as a `.srt` beside the film, or refuse to. Needs no `--subtitles`. |
 | `--aspect RATIO` | `16:9`, `9:16`, `1:1` — or `shorts`, `reel`, `tiktok`, `story`, `landscape`, `portrait`, `square`. |
 | `--resolution SIZE` | `720p`, `1080p`, `1440p`/`2k`, `2160p`/`4k`. |
 | `--short-edge PIXELS` | The same, as a number. Conflicts with `--resolution` on purpose. |
@@ -716,6 +748,7 @@ subtitles:
   enabled: false        # burned into the picture when true
   theme: classic        # classic · boxed · band · card · punch · minimal
   position: bottom      # or top
+  srt: false            # also save the lines as film.srt beside the film
 ```
 
 ### `scenes.csv`
@@ -864,11 +897,11 @@ before it is called a test**.
 
 | | |
 |---|---|
-| Rust | **~51,700 lines** across 6 crates + a Tauri app · edition 2024, pinned to 1.94 |
+| Rust | **~57,100 lines** across 6 crates + a Tauri app · edition 2024, pinned to 1.94 |
 | UI | ~5,000 lines of hand-written HTML/CSS/JS — no framework, no build step |
-| Tests | **832 `#[test]` functions** — 47 unit-test modules, 18 integration suites |
+| Tests | **891 `#[test]` functions** — 48 unit-test modules, 19 integration suites |
 | Exit gates | **39** shell gates that render real media and assert real properties |
-| Decisions | **180 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
+| Decisions | **183 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
 | Direct dependencies | **12 third-party crates** at runtime (plus one build-time, one dev-only) — and `spoonstill-core` has **none** |
 | `unsafe` | forbidden at the workspace root |
 | CI jobs per push | 6 — advisories, macOS, Windows, both installers executed, and the gates |
@@ -903,6 +936,7 @@ build rather than a review:
 | `motion_matrix.rs` | The filter graph across durations × frame rates × aspects × source shapes × hostile paths. |
 | `segment_integrity.rs` | The SAR regression, hostile filenames (`$(pwd)`, backticks, trailing spaces), and clean cancellation. |
 | `subtitles.rs` | That drawn pixels reach the encoded segment **without disturbing the profile** — FFmpeg will accept an `overlay` that drops the SAR and exit 0 about it. |
+| `narration_pauses.rs` | That a pause put into a narration is the pause read back out of what FFmpeg's normalization really wrote — the subtitles are timed on it. |
 | `caption_hostile_text.rs` | A 256 KiB script cannot produce a 119,420-pixel caption band on a 1080p frame. |
 | `hardware_report.rs` | Every encoder reported usable really encodes here, **and** every one reported unusable really fails — checked in both directions. |
 | `ui_contract.rs` | Every `el("id")` exists in the markup and every `invoke("cmd")` is registered. Both fail *silently* in a webview. |
@@ -984,7 +1018,7 @@ obvious fix was wrong, and the test that fails without it.
 |---|---|---|
 | **M0** — toolchain, workspace, architecture boundary | ✅ complete | 8/8 gates |
 | **M1** — one scene, end to end | ✅ complete | 8/8 gates |
-| **M2** — whole projects: import, validation, speech, subtitles, parallel render | ✅ complete | 23/23 gates |
+| **M2** — whole projects: import, validation, speech, subtitles, parallel render | ✅ complete | 24/24 gates |
 | **M3** — state database and reporting index | goal met, deliverables owed — *resume already works, and not by a database* | — |
 | **M4** — the desktop window | shell exists, ahead of schedule | — |
 | **M5** — signing, notarization, bundled FFmpeg, auto-update | not started | — |
@@ -1033,7 +1067,7 @@ make brand      # regenerate every logo asset from its one description
 make clean      # remove build output and the generated fixtures
 ```
 
-`make gates` is the honest answer to *"does this work?"*. It runs 39 checks
+`make gates` is the honest answer to *"does this work?"*. It runs 40 checks
 across the three completed milestones and prints pass/fail for each. If all
 three are green, everything in this file is accurate.
 
@@ -1068,7 +1102,7 @@ Read in this order; later files never override earlier ones.
 
 | File | What it is |
 |---|---|
-| [`decisions.md`](decisions.md) | **Single source of truth.** 180 numbered decisions, each with the evidence that produced it. |
+| [`decisions.md`](decisions.md) | **Single source of truth.** 183 numbered decisions, each with the evidence that produced it. |
 | [`plan.md`](plan.md) | Milestones M0–M5, each with entry conditions, deliverables, and exit gates that are runnable commands. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks measured on real hardware, with reproduction commands. Evidence, not policy. |
 | [`PROCESS.md`](PROCESS.md) | How the work is actually done — reproduce, fix, prove the test fails without the fix. |

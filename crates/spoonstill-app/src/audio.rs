@@ -566,6 +566,9 @@ pub fn resolve(
                         // log was the last surface still saying it (D-151).
                         .with("voice", said.voice.clone())
                         .with("bytes", said.bytes.to_string())
+                        // How many requests the line took (D-215): the only
+                        // trace of a service that answered on the fourth try.
+                        .with("attempts", said.attempts.to_string())
                         // The command, not the words: the script is the
                         // operator's content and never enters a bundle (D-016).
                         .with("command", said.how),

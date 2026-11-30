@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use spoonstill_core::captions::{self, Placement, SubtitleSpec, SubtitleTheme};
+use spoonstill_core::captions::{self, Cue, Placement, SubtitleSpec, SubtitleTheme};
 use spoonstill_core::diagnostics::{Diagnostics, Event};
 use spoonstill_core::project::{MotionRequest, Problem, ProblemKind};
 use spoonstill_core::{Aspect, MotionSpec, OutputSpec, STATE_DIR, hash, timing};
@@ -117,6 +117,13 @@ pub struct RenderProjectOptions {
     /// collides with words already in the artwork is a fact about *these*
     /// photographs, and the answer can change between one batch and the next.
     pub subtitle_placement: Option<Placement>,
+    /// Save the film's subtitles as a `.srt` beside it, for this run (D-214).
+    ///
+    /// Independent of [`Self::subtitles`]: the file is what an upload form
+    /// asks for, and it is asked for by people who burn the words in as well
+    /// as by people who do not. `None` means "whatever the project decided",
+    /// which is *no* unless `project.yaml` says `subtitles.srt: true`.
+    pub subtitle_file: Option<bool>,
     /// Encode with hardware instead of `libx264` for this run (D-162).
     ///
     /// `None` is D-036's default on every platform, and is what an unflagged
@@ -182,6 +189,7 @@ impl RenderProjectOptions {
             subtitles: None,
             subtitle_theme: None,
             subtitle_placement: None,
+            subtitle_file: None,
             keep_cache: false,
             aspect: None,
             short_edge: None,
@@ -326,6 +334,18 @@ pub struct RenderedFilm {
     /// derived half of the audio cache (D-147). Zero when there was nothing to
     /// sweep, and when `keep_cache` asked us not to.
     pub freed_bytes: u64,
+    /// The subtitle file written beside the film, when one was asked for and
+    /// the film has words (D-214).
+    pub subtitle_file: Option<SubtitleFile>,
+}
+
+/// A film's subtitles, as the file they were saved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleFile {
+    /// Where it is: the film's own name, with `.srt`.
+    pub path: PathBuf,
+    /// How many lines it holds.
+    pub lines: usize,
 }
 
 /// Why a project did not render.
@@ -403,6 +423,21 @@ pub enum FilmError {
         path: PathBuf,
         /// The underlying error.
         source: std::io::Error,
+    },
+    /// The film is finished and its subtitle file could not be written
+    /// (D-214).
+    ///
+    /// Its own variant because the two halves of the answer pull in opposite
+    /// directions and both have to be said: the run did not do everything it
+    /// was asked, so it is a failure — and the film is there, so nothing needs
+    /// rendering again.
+    SubtitleFile {
+        /// The film, which is complete.
+        film: PathBuf,
+        /// The subtitle file that is not.
+        path: PathBuf,
+        /// What stopped it, already a sentence.
+        detail: String,
     },
 }
 
@@ -506,6 +541,14 @@ impl std::fmt::Display for FilmError {
             } => {
                 write!(f, "{doing} {}: {source}", path.display())
             }
+            FilmError::SubtitleFile { film, path, detail } => write!(
+                f,
+                "the film is finished, at {}, but its subtitle file could not be \
+                 written to {}: {detail}. Render again and only the file is made — \
+                 every scene is reused.",
+                film.display(),
+                path.display()
+            ),
         }
     }
 }
@@ -782,6 +825,37 @@ pub fn render_project(
         other => FilmError::from(other),
     })?;
 
+    // The subtitle file, when this run asked for one (D-214). After the film
+    // and never before it: a `.srt` beside a film that failed its own
+    // assertion would describe a file that is not there. Its lines come from
+    // the same cues the picture was drawn with — there is one cut and one
+    // timing, and this is a second rendering of them, not a second opinion.
+    let subtitle_file = if wants_subtitle_file(&project, options) {
+        let lines = subtitle_lines(&rendered, output.fps());
+        let written = write_subtitle_file(&film.path, &lines)?;
+        match &written {
+            Some(file) => sink.record(
+                &Event::info("render", "subtitle file written")
+                    .with("out", file.path.display().to_string())
+                    .with("lines", file.lines.to_string()),
+            ),
+            None => {
+                // Asked for and not made is said, on both surfaces, rather
+                // than left for the operator to notice in a file browser.
+                let detail = "no scene in this film has words, so there is no subtitle \
+                              file to write"
+                    .to_owned();
+                sink.record(
+                    &Event::warn("render", "no subtitle file").with("detail", detail.clone()),
+                );
+                on_event(FilmEvent::Warned { detail });
+            }
+        }
+        written
+    } else {
+        None
+    };
+
     // The film is made and asserted. Only now is a superseded segment safe to
     // sweep — a failed or cancelled render leaves the whole cache alone, so
     // the next attempt is as fast as this one would have been (D-109).
@@ -831,6 +905,7 @@ pub fn render_project(
         reused_segments,
         segments_dir,
         freed_bytes: freed,
+        subtitle_file,
     })
 }
 
@@ -1469,6 +1544,7 @@ fn resolve_and_render(
                 output,
                 encode,
                 &image_hashes,
+                log,
             )
             .and_then(|plan| render_one(tools, &plan, cancel, log));
             match &result {
@@ -1516,6 +1592,9 @@ struct Segment {
     frames: u32,
     duration: f64,
     reused: bool,
+    /// What this scene says in the subtitle file, timed from the scene's own
+    /// first frame (D-214). Empty unless a file was asked for.
+    captions: Vec<Cue>,
 }
 
 /// One read per photograph, however many scenes use it (D-173).
@@ -1623,6 +1702,7 @@ fn plan_scene(
     output: OutputSpec,
     encode: &EncodeSettings,
     image_hashes: &ImageHashes,
+    log: &dyn Diagnostics,
 ) -> Result<Plan, MediaError> {
     let narration = audio.duration;
     let frames = timing::frames_for_duration(narration, output.fps());
@@ -1640,7 +1720,13 @@ fn plan_scene(
         &content,
         project,
     );
-    let subtitles = subtitles_for(project, options, scene, narration);
+    let captions = captions_for(project, options, scene, audio, index32, log)?;
+    // Burned in or not is one decision and the file is another: a scene's
+    // words reach the picture only when subtitles are on, and the cache key
+    // only when they reach the picture. Asking for the file alone therefore
+    // re-renders nothing.
+    let burn = options.subtitles.unwrap_or(project.settings.subtitles);
+    let subtitles = captions.clone().filter(|_| burn);
     let key = segment_key(
         &content,
         audio.key,
@@ -1671,6 +1757,11 @@ fn plan_scene(
             subtitles,
         },
         frames,
+        captions: if wants_subtitle_file(project, options) {
+            captions.map(|spec| spec.cues).unwrap_or_default()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -1678,6 +1769,8 @@ fn plan_scene(
 struct Plan {
     request: SceneRequest,
     frames: u32,
+    /// The scene's lines for the subtitle file; see [`Segment::captions`].
+    captions: Vec<Cue>,
 }
 
 /// Render one segment, or reuse the one that is already there.
@@ -1714,6 +1807,7 @@ fn render_one(
                     frames: plan.frames,
                     duration,
                     reused: true,
+                    captions: plan.captions.clone(),
                 });
             }
         }
@@ -1729,6 +1823,7 @@ fn render_one(
         frames: rendered.frames,
         duration: rendered.duration,
         reused: false,
+        captions: plan.captions.clone(),
     })
 }
 
@@ -1941,43 +2036,179 @@ fn motion_for(
     }
 }
 
-/// What this scene puts on screen, if anything (D-106).
+/// Whether this run saves the film's subtitles beside it (D-214).
+fn wants_subtitle_file(project: &Project, options: &RenderProjectOptions) -> bool {
+    options
+        .subtitle_file
+        .unwrap_or(project.settings.subtitle_file)
+}
+
+/// What this scene says, cut and timed — for the picture, for the subtitle
+/// file, or for both (D-106, D-214).
 ///
-/// Three things have to be true for a scene to carry a subtitle: the project
-/// (or this run) asked for one, the scene has words, and the scene has time.
-/// Any of them missing yields `None`, and `None` renders exactly the segment a
+/// Three things have to be true for a scene to carry a caption: this run wants
+/// captions somewhere, the scene has words, and the scene has time. Any of
+/// them missing yields `None`, and `None` renders exactly the segment a
 /// project without subtitles renders — same filter graph, same cache key, same
 /// bytes.
 ///
 /// The cues are cut against the **narration** duration rather than the padded
 /// segment duration, so the caption leaves the screen when the speaking stops
 /// (D-022's padding stays silent in both senses).
-fn subtitles_for(
+///
+/// ## Where the timing comes from
+///
+/// A caption of one cue spans the narration and there is nothing to place. A
+/// caption of several is timed **on the narration's own pauses**: the
+/// normalized artifact is read, the quiet between the spoken parts is found,
+/// and each change is moved onto the pause the voice makes there
+/// ([`captions::timed`]). That works for a recording exactly as it does for
+/// synthesized speech, which is the whole point — D-072 waited on a provider's
+/// word boundaries, and a supplied recording never has any.
+///
+/// The artifact is read only when a caption has more than one cue, so a film
+/// whose lines each fit one cue pays nothing, and a silent scene is never read
+/// at all: there is nothing in it to hear.
+///
+/// # Errors
+///
+/// [`MediaError`] when the narration cannot be read back. It is the artifact
+/// this run just resolved and is about to hand FFmpeg, so a failure here is
+/// not tolerated into an untimed caption — it would be the same failure a
+/// moment later, with a worse message.
+fn captions_for(
     project: &Project,
     options: &RenderProjectOptions,
     scene: &ResolvedScene,
-    narration: f64,
-) -> Option<SubtitleSpec> {
-    let enabled = options.subtitles.unwrap_or(project.settings.subtitles);
-    if !enabled {
-        return None;
+    audio: &ResolvedAudio,
+    index: u32,
+    log: &dyn Diagnostics,
+) -> Result<Option<SubtitleSpec>, MediaError> {
+    let burn = options.subtitles.unwrap_or(project.settings.subtitles);
+    if !burn && !wants_subtitle_file(project, options) {
+        return Ok(None);
     }
     let theme = options
         .subtitle_theme
         .unwrap_or(project.settings.subtitle_theme);
-    let text = scene.spec.caption.as_deref()?;
+    let Some(text) = scene.spec.caption.as_deref() else {
+        return Ok(None);
+    };
 
-    let cues = captions::cues(text, narration, theme.style().max_chars);
-    if cues.is_empty() {
-        return None;
+    let budget = theme.style().max_chars;
+    let narration = audio.duration;
+    let mut timed = captions::timed(text, narration, budget, None);
+    if timed.cues.is_empty() {
+        return Ok(None);
     }
-    Some(SubtitleSpec {
+    if timed.cues.len() > 1 && audio.kind != SILENT_KIND {
+        let levels = spoonstill_media::audio::levels(&audio.path)?;
+        if let Some(speech) = spoonstill_core::speech::Speech::find(&levels) {
+            timed = captions::timed(text, narration, budget, Some(&speech));
+            // What happened, not what was asked for (D-151): a film whose
+            // captions feel late is either one whose narration never pauses or
+            // one this got wrong, and only these numbers tell them apart.
+            log.record(
+                &Event::info("render", "subtitles timed")
+                    .with("scene_index", index.to_string())
+                    .with("cues", timed.cues.len().to_string())
+                    .with("on_pauses", timed.on_pauses.to_string())
+                    .with("pauses", speech.pauses.len().to_string()),
+            );
+        }
+    }
+
+    Ok(Some(SubtitleSpec {
         theme,
         placement: options
             .subtitle_placement
             .unwrap_or(project.settings.subtitle_placement),
-        cues,
-    })
+        cues: timed.cues,
+    }))
+}
+
+/// What [`ResolvedAudio::kind`] says for a scene with no narration.
+const SILENT_KIND: &str = "silent";
+
+/// The film's subtitles, as lines on the film's own clock (D-214).
+///
+/// A scene's cues are timed from its own first frame, so each is moved by the
+/// frames of every scene before it. **Frames, not seconds**: a scene is a
+/// whole number of frames and the film is their sum, so the offset is exact at
+/// scene 500 where a running total of rounded durations would have drifted.
+///
+/// **And each cue's time is taken to the millisecond first** — the time the
+/// cache key holds (D-043) and the picture is drawn from
+/// (`scene::first_frame_at`). Adding the offset to the unrounded time and
+/// rounding the sum can come out a millisecond different, and now and then
+/// that millisecond is the one a frame falls in. Found by checking every
+/// frame of a 965-line film against its file: one line, a cue at 3.2335 s in
+/// a scene starting a third of a millisecond off the grid, was named a frame
+/// before the picture changed.
+fn subtitle_lines(segments: &[Segment], fps: u32) -> Vec<captions::Line> {
+    let to_the_millisecond = |seconds: f64| (seconds * 1000.0).round() / 1000.0;
+    let mut lines = Vec::new();
+    let mut frames_before = 0u64;
+    for segment in segments {
+        #[allow(clippy::cast_precision_loss)]
+        let offset = frames_before as f64 / f64::from(fps);
+        for cue in &segment.captions {
+            lines.push(captions::Line {
+                start: offset + to_the_millisecond(cue.start),
+                // A cue ends with the narration, which ends inside the scene;
+                // the bound is for a scene whose narration was measured a
+                // sample long, so no line outlives its own picture.
+                end: offset + to_the_millisecond(cue.end).min(segment.duration),
+                text: cue.text.clone(),
+            });
+        }
+        frames_before += u64::from(segment.frames);
+    }
+    lines
+}
+
+/// Where a film's subtitle file goes: beside it, under its own name.
+fn subtitle_path(film: &Path) -> PathBuf {
+    film.with_extension("srt")
+}
+
+/// Save the film's subtitles beside it (D-214).
+///
+/// Written to a temporary and moved into place, like the film (D-042): a
+/// player that picks the file up half-written shows half a film's subtitles,
+/// and a failed write must not leave a hidden temporary in the operator's own
+/// folder (D-178).
+///
+/// Returns `None`, and writes nothing, when no scene in the film has words.
+/// An empty `.srt` beside a film is a claim that it has subtitles.
+fn write_subtitle_file(
+    film: &Path,
+    lines: &[captions::Line],
+) -> Result<Option<SubtitleFile>, FilmError> {
+    let text = captions::srt(lines);
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let path = subtitle_path(film);
+    let failed = |detail: String| FilmError::SubtitleFile {
+        film: film.to_path_buf(),
+        path: path.clone(),
+        detail,
+    };
+
+    // A run killed between the write and the rename is the one case the guard
+    // below cannot cover, so what it left is swept here, as the film's is.
+    spoonstill_media::atomic::sweep_partials(&path);
+    let partial = spoonstill_media::atomic::Partial::beside(&path);
+    std::fs::write(partial.path(), text.as_bytes()).map_err(|e| failed(e.to_string()))?;
+    partial
+        .move_into_place(&path)
+        .map_err(|e| failed(e.to_string()))?;
+    Ok(Some(SubtitleFile {
+        path,
+        // One line per cue `srt` kept, which is one counter per block.
+        lines: text.matches(" --> ").count(),
+    }))
 }
 
 /// The segment cache key (D-043, D-107).
@@ -2262,6 +2493,439 @@ mod tests {
             problems: Vec::new(),
             awaiting: Vec::new(),
         }
+    }
+
+    // ------------------------------------------------------------- D-214
+
+    /// A normalized narration as this program writes one — 48 kHz stereo
+    /// 16-bit — made of a tone for each spoken stretch and silence for each
+    /// pause. `(seconds, speaking)`.
+    fn narration(path: &Path, parts: &[(f64, bool)]) -> ResolvedAudio {
+        let mut samples = Vec::new();
+        let mut n = 0u64;
+        let mut seconds = 0.0;
+        for (length, speaking) in parts {
+            seconds += length;
+            for _ in 0..(length * 48_000.0).round() as u64 {
+                let wave = (n as f64 * 220.0 * std::f64::consts::TAU / 48_000.0).sin();
+                let sample = if *speaking {
+                    (wave * 8_000.0) as i16
+                } else {
+                    0
+                };
+                samples.extend_from_slice(&sample.to_le_bytes());
+                samples.extend_from_slice(&sample.to_le_bytes());
+                n += 1;
+            }
+        }
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        for field in [1u16, 2] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        bytes.extend_from_slice(&192_000u32.to_le_bytes());
+        for field in [4u16, 16] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        bytes.extend(samples);
+        std::fs::write(path, bytes).expect("write a narration");
+        ResolvedAudio {
+            path: path.to_path_buf(),
+            key: 7,
+            duration: seconds,
+            reused: false,
+            kind: "file",
+        }
+    }
+
+    /// Everything a run records, kept so a test can read it back.
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<Event>>);
+
+    impl Diagnostics for Recorded {
+        fn record(&self, event: &Event) {
+            self.0.lock().expect("the log").push(event.clone());
+        }
+    }
+
+    const TWO_SENTENCES: &str = "Base City D Six. The infirmary of Number Five High School.";
+
+    fn with_subtitles(root: &Path) -> RenderProjectOptions {
+        RenderProjectOptions {
+            subtitles: Some(true),
+            ..RenderProjectOptions::for_project(root)
+        }
+    }
+
+    /// The feature, at the seam where it is wired: a caption changes on the
+    /// pause in its own narration — a *recording's*, which has no word timing
+    /// from anybody — and the log says that it did.
+    #[test]
+    fn a_caption_changes_on_the_pause_in_its_own_narration() {
+        let root = scratch("on-the-pause");
+        let audio = narration(
+            &root.join("n.wav"),
+            &[
+                (0.24, false),
+                (1.0, true),
+                (0.5, false),
+                (1.9, true),
+                (0.36, false),
+            ],
+        );
+        let project = project_of(&root, vec![spoken_scene("001", TWO_SENTENCES, "edge")]);
+        let log = Recorded::default();
+
+        let spec = captions_for(
+            &project,
+            &with_subtitles(&root),
+            &project.scenes[0],
+            &audio,
+            0,
+            &log,
+        )
+        .expect("the narration can be read")
+        .expect("the scene has words");
+
+        assert_eq!(spec.cues.len(), 2, "{:?}", spec.cues);
+        // The voice starts again at 1.74 s; the line is there 0.05 s before.
+        assert!((spec.cues[1].start - 1.69).abs() < 1e-6, "{:?}", spec.cues);
+        // By share of the characters it would have been at 1.12 s, while the
+        // first sentence was still being said.
+        let by_share = captions::cues(TWO_SENTENCES, audio.duration, 88);
+        assert!((by_share[1].start - 1.12).abs() < 0.01, "{by_share:?}");
+
+        let events = log.0.lock().expect("the log");
+        let timed = events
+            .iter()
+            .find(|event| event.message == "subtitles timed")
+            .expect("what happened is written down");
+        let field = |key: &str| {
+            timed
+                .fields
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(field("cues"), Some("2"));
+        assert_eq!(field("on_pauses"), Some("1"));
+        assert_eq!(field("pauses"), Some("1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Listening costs a read of the narration, so it is done only where
+    /// there is something to place. Each of these names a file that does not
+    /// exist, and none of them may try to open it.
+    #[test]
+    fn a_narration_is_read_only_when_a_caption_has_a_change_to_place() {
+        let root = scratch("not-read");
+        let missing = |kind: &'static str| ResolvedAudio {
+            path: root.join("there-is-no-such-file.wav"),
+            key: 7,
+            duration: 4.0,
+            reused: true,
+            kind,
+        };
+        let project = project_of(
+            &root,
+            vec![
+                spoken_scene("001", TWO_SENTENCES, "edge"),
+                spoken_scene("002", "One line.", "edge"),
+            ],
+        );
+        let log = Recorded::default();
+
+        // Nobody asked for captions: nothing at all.
+        let none = captions_for(
+            &project,
+            &RenderProjectOptions::for_project(&root),
+            &project.scenes[0],
+            &missing("file"),
+            0,
+            &log,
+        );
+        assert!(matches!(none, Ok(None)), "{none:?}");
+
+        // One cue: nothing to place.
+        let one = captions_for(
+            &project,
+            &with_subtitles(&root),
+            &project.scenes[1],
+            &missing("file"),
+            1,
+            &log,
+        )
+        .expect("not read")
+        .expect("it has words");
+        assert_eq!(one.cues.len(), 1);
+
+        // A silent scene: nothing to hear. Timed by share, as it always was.
+        let silent = captions_for(
+            &project,
+            &with_subtitles(&root),
+            &project.scenes[0],
+            &missing("silent"),
+            0,
+            &log,
+        )
+        .expect("not read")
+        .expect("it has words");
+        assert_eq!(silent.cues, captions::cues(TWO_SENTENCES, 4.0, 88));
+        assert!(log.0.lock().expect("the log").is_empty());
+
+        // And where it *is* needed, a narration that cannot be read is an
+        // error — never a caption quietly timed some other way.
+        let unread = captions_for(
+            &project,
+            &with_subtitles(&root),
+            &project.scenes[0],
+            &missing("file"),
+            0,
+            &log,
+        );
+        assert!(unread.is_err(), "{unread:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The file and the picture are two decisions. Asking for the file alone
+    /// plans the segment a project with no subtitles plans — the same name,
+    /// so the same bytes, so nothing renders again — and still carries the
+    /// scene's lines out for the file.
+    #[test]
+    fn asking_for_the_subtitle_file_alone_re_renders_nothing() {
+        let root = scratch("file-alone");
+        std::fs::write(
+            root.join("001.jpg"),
+            b"not a photograph, and hashed all the same",
+        )
+        .expect("a still");
+        let audio = narration(
+            &root.join("n.wav"),
+            &[
+                (0.2, false),
+                (1.0, true),
+                (0.5, false),
+                (1.9, true),
+                (0.4, false),
+            ],
+        );
+        let mut scene = spoken_scene("001", TWO_SENTENCES, "edge");
+        scene.image = root.join("001.jpg");
+        let project = project_of(&root, vec![scene]);
+
+        let plan = |options: &RenderProjectOptions| {
+            plan_scene(
+                &project,
+                options,
+                "file-alone",
+                0,
+                &project.scenes[0],
+                &audio,
+                0,
+                &root,
+                output(),
+                &EncodeSettings::default(),
+                &ImageHashes::default(),
+                &spoonstill_core::diagnostics::Noop,
+            )
+            .expect("a plan")
+        };
+        let bare = plan(&RenderProjectOptions::for_project(&root));
+        let file_only = plan(&RenderProjectOptions {
+            subtitle_file: Some(true),
+            ..RenderProjectOptions::for_project(&root)
+        });
+        let burned = plan(&with_subtitles(&root));
+        let both = plan(&RenderProjectOptions {
+            subtitle_file: Some(true),
+            ..with_subtitles(&root)
+        });
+
+        assert_eq!(bare.request.out, file_only.request.out);
+        assert!(file_only.request.subtitles.is_none());
+        assert_ne!(bare.request.out, burned.request.out);
+        assert_eq!(burned.request.out, both.request.out);
+
+        assert!(bare.captions.is_empty() && burned.captions.is_empty());
+        assert_eq!(file_only.captions.len(), 2);
+        // One cut and one timing: the file's lines are the picture's cues.
+        assert_eq!(
+            both.captions,
+            both.request.subtitles.expect("burned in").cues
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn segment(frames: u32, captions: Vec<Cue>) -> Segment {
+        Segment {
+            path: PathBuf::from("seg.mp4"),
+            frames,
+            duration: timing::duration_for_frames(frames, 30),
+            reused: false,
+            captions,
+        }
+    }
+
+    fn cue(text: &str, start: f64, end: f64) -> Cue {
+        Cue {
+            text: text.to_owned(),
+            start,
+            end,
+        }
+    }
+
+    /// A scene's lines are moved by the frames of every scene before it —
+    /// frames, so that scene 500 starts where the film puts it.
+    #[test]
+    fn a_scene_s_lines_start_where_the_scene_does_in_the_film() {
+        let lines = subtitle_lines(
+            &[
+                segment(90, vec![cue("One.", 0.0, 1.5), cue("Two.", 1.5, 2.98)]),
+                // A scene with no words takes its time and says nothing.
+                segment(61, Vec::new()),
+                segment(30, vec![cue("Three.", 0.0, 0.98)]),
+            ],
+            30,
+        );
+        let at: Vec<(f64, f64, &str)> = lines
+            .iter()
+            .map(|line| (line.start, line.end, line.text.as_str()))
+            .collect();
+        assert_eq!(at.len(), 3);
+        assert_eq!(at[0], (0.0, 1.5, "One."));
+        assert_eq!(at[1], (1.5, 2.98, "Two."));
+        // 151 frames at 30 fps, exactly.
+        assert!((at[2].0 - 151.0 / 30.0).abs() < 1e-12, "{at:?}");
+        assert!((at[2].1 - (151.0 / 30.0 + 0.98)).abs() < 1e-12, "{at:?}");
+
+        // Five hundred scenes of 101 frames: the last starts on its frame, to
+        // the bit, where a sum of rounded seconds has drifted off it.
+        let many: Vec<Segment> = (0..500)
+            .map(|_| segment(101, vec![cue("x", 0.0, 1.0)]))
+            .collect();
+        let last = subtitle_lines(&many, 30).pop().expect("a line");
+        assert_eq!(last.start.to_bits(), (499.0 * 101.0 / 30.0f64).to_bits());
+
+        // A cue never outlives its own picture.
+        let long = subtitle_lines(&[segment(30, vec![cue("x", 0.0, 1.2)])], 30);
+        assert!((long[0].end - 1.0).abs() < 1e-12, "{long:?}");
+
+        // The author's scene 273, as measured: it starts on frame 39 923 —
+        // 1330.766 666… s — and one of its cues at 3.2335 s. The picture puts
+        // that cue at 3.234 s, which is frame 98; the unrounded sum is
+        // 1334.000 17 s, which a file would print as `22:14,000` — frame 97.
+        let at_scene_273 = subtitle_lines(
+            &[
+                segment(39_923, Vec::new()),
+                segment(173, vec![cue("x", 3.2335, 4.4)]),
+            ],
+            30,
+        );
+        let written = captions::srt(&at_scene_273);
+        assert!(written.contains("00:22:14,001 --> "), "{written}");
+    }
+
+    /// The file lands beside the film under the film's name, whole, replacing
+    /// the one from the last render, with nothing hidden left next to it.
+    #[test]
+    fn the_subtitle_file_lands_beside_the_film_and_leaves_nothing_else() {
+        let root = scratch("srt-beside");
+        let film = root.join("My film.final.mp4");
+        std::fs::write(root.join("My film.final.srt"), "from the last render").expect("old");
+        // What a run killed between the write and the rename leaves behind —
+        // old enough that nothing can still be writing it, which is the only
+        // litter the sweep will touch (a fresh one is another render's).
+        let stale = root.join(".My film.final.srt.partial-1-0.srt");
+        std::fs::write(&stale, "half").expect("litter");
+        filetime_set(
+            &stale,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(600),
+        )
+        .expect("age the litter");
+
+        let lines = vec![
+            captions::Line {
+                start: 0.0,
+                end: 1.66,
+                text: "Base City D Six.".to_owned(),
+            },
+            captions::Line {
+                start: 1.66,
+                end: 3.96,
+                text: "The infirmary of Number Five High School.".to_owned(),
+            },
+        ];
+        let written = write_subtitle_file(&film, &lines)
+            .expect("it can be written")
+            .expect("it has lines");
+        assert_eq!(written.path, root.join("My film.final.srt"));
+        assert_eq!(written.lines, 2);
+        assert_eq!(
+            std::fs::read_to_string(&written.path).expect("the file"),
+            captions::srt(&lines)
+        );
+
+        let mut names: Vec<String> = std::fs::read_dir(&root)
+            .expect("the folder")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["My film.final.srt"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A film with no words gets no file — and the one already there is not
+    /// touched, because nothing was written over it.
+    #[test]
+    fn a_film_with_no_words_writes_no_subtitle_file() {
+        let root = scratch("srt-none");
+        let film = root.join("film.mp4");
+        std::fs::write(root.join("film.srt"), "somebody's own").expect("theirs");
+
+        assert_eq!(
+            write_subtitle_file(&film, &[]).expect("nothing to do"),
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("film.srt")).expect("still there"),
+            "somebody's own"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The film is finished and the file is not: that is a failure, and the
+    /// sentence has to say both halves — or an operator renders the whole
+    /// film again to get four kilobytes of text.
+    #[test]
+    fn a_subtitle_file_that_cannot_be_written_says_the_film_is_finished() {
+        let root = scratch("srt-refused");
+        let film = root.join("gone").join("film.mp4");
+        let lines = vec![captions::Line {
+            start: 0.0,
+            end: 1.0,
+            text: "One.".to_owned(),
+        }];
+        let error = write_subtitle_file(&film, &lines).expect_err("there is no such folder");
+        assert!(matches!(error, FilmError::SubtitleFile { .. }), "{error}");
+        let said = error.to_string();
+        assert!(said.contains("the film is finished"), "{said}");
+        assert!(
+            said.contains("film.srt") && said.contains("film.mp4"),
+            "{said}"
+        );
+        assert!(said.contains("every scene is reused"), "{said}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// D-173, and the mechanism the read count depends on — D-108's
@@ -3495,6 +4159,7 @@ mod tests {
                     subtitles: None,
                 },
                 frames,
+                captions: Vec::new(),
             }
         }
 

@@ -7,7 +7,8 @@
 //!   resolving to a [`ThemeStyle`] of plain numbers and colours. Every length
 //!   is a *fraction* of the output frame, never a pixel, so one theme means the
 //!   same thing at 720p and at 4K and in all three of D-070's aspects.
-//! - **[`cues`]** — one scene's caption text, cut into timed pieces.
+//! - **[`timed`]** and **[`cues`]** — one scene's caption text, cut into timed
+//!   pieces — and **[`srt`]**, the same pieces as a subtitle file.
 //! - **[`SubtitleSpec`]** — what the cache key hashes, so that changing a theme
 //!   re-renders and changing nothing does not (D-043).
 //!
@@ -18,16 +19,24 @@
 //! `max_chars` is a *character budget* used to cut cues without measuring
 //! anything, and the renderer re-wraps the result properly once it has metrics.
 //!
-//! # Why the timings are proportional
+//! # Where the timings come from
 //!
-//! A cue's share of the scene is its share of the characters. That is an
-//! approximation of speech rate, and it is the honest one available to us: the
-//! only source of true word timing is the provider's own word-boundary events,
-//! which D-072 files under V1.1 and which a *supplied recording* does not have
-//! at all. Proportional timing is stable, needs no network, and works
-//! identically for spoken, recorded and silent scenes.
+//! From the narration, where there is one to listen to (D-214). A voice stops
+//! at a full stop and breathes at a comma, so a scene's words are cut at
+//! those marks and each change between two cues is put on the pause the voice
+//! made there — found in the samples by [`crate::speech`], which needs nobody's
+//! word timings and so works for a supplied recording exactly as it does for
+//! synthesized speech. [`timed`] is that.
+//!
+//! By character count, where there is not: a silent scene, or a caption that
+//! is one cue and has no change to place. A cue's share of the scene is then
+//! its share of the characters, which is what every scene had before D-214 —
+//! stable, and still what [`cues`] returns.
 
 use core::fmt;
+
+use crate::chapter::{ends_clause, ends_sentence};
+use crate::speech::{Pause, Speech};
 
 /// Shortest a cue may stay on screen, in seconds.
 ///
@@ -626,115 +635,104 @@ impl Cue {
     }
 }
 
+/// One scene's caption, cut and timed, and how much of the timing was heard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Timed {
+    /// The cues, in order, tiling the narration.
+    pub cues: Vec<Cue>,
+    /// How many of the changes between cues sit on a pause in the narration.
+    ///
+    /// Counted for the log, so a film whose captions feel late can be told
+    /// apart from one whose narration simply never pauses (D-151's rule: the
+    /// log records what happened, not what was asked for).
+    pub on_pauses: usize,
+}
+
+/// Cut one scene's caption text into cues, timed by character count.
+///
+/// [`timed`] with no narration to listen to — what a silent scene gets, and
+/// what every scene got before D-214.
+#[must_use]
+pub fn cues(text: &str, seconds: f64, budget: usize) -> Vec<Cue> {
+    timed(text, seconds, budget, None).cues
+}
+
 /// Cut one scene's caption text into timed cues.
 ///
 /// `seconds` is the **narration** duration, not the padded segment duration
 /// (D-022): the last cue leaves the screen when the speaking stops, so the
 /// frames of silence at the end of a scene are silent in both senses.
 ///
+/// `speech` is where that narration pauses, when somebody has listened to it.
+/// With it, a change between two cues is put on the pause the voice makes
+/// there; without it — or where no pause is near — time is shared out by
+/// character count.
+///
 /// The cue count is bounded twice — by [`MIN_CUE_SECONDS`], so nothing flickers,
 /// and by [`MAX_CUES`], so nothing turns one scene into sixty FFmpeg inputs.
-/// When either bound binds, the text is re-cut into fewer, longer cues rather
-/// than truncated: every word an operator wrote reaches the screen.
+/// When either bound binds, pieces are joined rather than truncated: every
+/// word an operator wrote reaches the screen.
 ///
-/// Returns an empty vector for text that is blank, or for a duration that is
-/// not positive — a caption with nowhere to go is not an error, it is nothing.
+/// Returns nothing for text that is blank, or for a duration that is not
+/// positive — a caption with nowhere to go is not an error, it is nothing.
 #[must_use]
-pub fn cues(text: &str, seconds: f64, budget: usize) -> Vec<Cue> {
+pub fn timed(text: &str, seconds: f64, budget: usize, speech: Option<&Speech>) -> Timed {
     let words = normalize(text);
     if words.is_empty() || !seconds.is_finite() || seconds <= 0.0 {
-        return Vec::new();
-    }
-
-    // How many cues this scene can hold: enough time for each to be read, and
-    // never more than the renderer will spend inputs on.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let by_time = (seconds / MIN_CUE_SECONDS).floor().max(1.0) as usize;
-    let allowed = by_time.clamp(1, MAX_CUES);
-
-    // Grow the budget until the split fits. Each pass at least doubles the
-    // shortfall away, so this terminates in a handful of rounds even for the
-    // hour-long single scene of D-095; the guard is belt and braces.
-    let mut budget = budget.max(8);
-    let mut pieces = split(&words, budget);
-    for _ in 0..8 {
-        if pieces.len() <= allowed {
-            break;
-        }
-        let total: usize = words.chars().count();
-        budget = budget.max(total.div_ceil(allowed)) + 1;
-        pieces = split(&words, budget);
-    }
-    // A single word longer than any budget cannot be split further, so the
-    // count can still exceed `allowed` in theory. Joining the tail is better
-    // than dropping it.
-    //
-    // No `.max(1)` on the split point (D-116): with `allowed == 1` it left one
-    // piece *plus* the joined tail, so a 1.0s scene got two cues of 0.872s and
-    // 0.128s — the second on screen for four frames.
-    if pieces.len() > allowed {
-        let tail = pieces.split_off(allowed.saturating_sub(1));
-        pieces.push(tail.join(" "));
-    }
-
-    // Nothing on screen for less than [`MIN_CUE_SECONDS`] (D-116).
-    //
-    // Capping the *count* is not enough, and that is the part the original
-    // design missed: time is shared out below by character count, so a legal
-    // number of cues can still contain a sliver. Measured before this existed:
-    // three cues in a 3.0s scene — a legal count — ending in one of **0.042s**,
-    // a single frame at 30fps.
-    //
-    // Each pass merges the worst offender into the neighbour it reads with,
-    // which is the one that follows it except at the end. That strictly reduces
-    // the count, so this terminates.
-    while pieces.len() > 1 {
-        let lengths: Vec<usize> = pieces.iter().map(|p| p.chars().count().max(1)).collect();
-        let total: usize = lengths.iter().sum();
-        #[allow(clippy::cast_precision_loss)]
-        let share = |length: usize| seconds * (length as f64) / (total as f64);
-
-        let Some(worst) = (0..pieces.len())
-            .filter(|&i| share(lengths[i]) < MIN_CUE_SECONDS - 1e-9)
-            .min_by(|&a, &b| lengths[a].cmp(&lengths[b]))
-        else {
-            break;
+        return Timed {
+            cues: Vec::new(),
+            on_pauses: 0,
         };
-
-        // The last piece has no successor, so it joins what came before it.
-        let into = if worst + 1 < pieces.len() {
-            worst
-        } else {
-            worst - 1
-        };
-        let next = pieces.remove(into + 1);
-        pieces[into] = format!("{} {next}", pieces[into]);
     }
 
-    // Time is shared out by character count, which is the best proxy for speech
-    // rate available without word boundaries (D-072). Boundaries are computed
-    // from a running total rather than accumulated, so the last cue ends
-    // exactly on `seconds` instead of a rounding error short of it.
+    let pieces = cut(&words, seconds, budget);
     let lengths: Vec<usize> = pieces.iter().map(|p| p.chars().count().max(1)).collect();
-    let total: usize = lengths.iter().sum();
-    #[allow(clippy::cast_precision_loss)]
-    let total_f = total as f64;
 
-    let mut out = Vec::with_capacity(pieces.len());
-    let mut before = 0usize;
-    for (piece, length) in pieces.into_iter().zip(lengths) {
-        #[allow(clippy::cast_precision_loss)]
-        let start = seconds * (before as f64) / total_f;
-        before += length;
-        #[allow(clippy::cast_precision_loss)]
-        let end = seconds * (before as f64) / total_f;
-        out.push(Cue {
-            text: piece,
-            start,
-            end,
-        });
-    }
-    out
+    // One cue has no change to place, so there is nothing to listen for — and
+    // its window is computed exactly as it always was, so a scene whose
+    // caption is one cue keeps the segment it already has (D-043).
+    let (edges, on_pauses) = match speech {
+        Some(speech) if pieces.len() > 1 => {
+            // Where each word ends, as a share of what there is to say, so a
+            // mark and the end of a piece are measured on one ruler.
+            let total = words.chars().map(spoken_weight).sum::<usize>().max(1);
+            let mut so_far = 0usize;
+            let said_by: Vec<f64> = words
+                .split(' ')
+                .enumerate()
+                .map(|(index, word)| {
+                    so_far +=
+                        word.chars().map(spoken_weight).sum::<usize>() + usize::from(index > 0);
+                    #[allow(clippy::cast_precision_loss)]
+                    let share = so_far as f64 / total as f64;
+                    share
+                })
+                .collect();
+            let marks = marks_of(&words, &said_by);
+            let mut count = 0usize;
+            let ends: Vec<usize> = pieces
+                .iter()
+                .map(|piece| {
+                    count += piece.split(' ').count();
+                    count
+                })
+                .collect();
+            let shares: Vec<f64> = ends.iter().map(|end| said_by[end - 1]).collect();
+            edges_on_pauses(&ends, &shares, &marks, seconds, speech)
+        }
+        _ => (edges_by_share(&lengths, seconds), 0),
+    };
+
+    let cues = pieces
+        .into_iter()
+        .zip(edges.windows(2))
+        .map(|(text, window)| Cue {
+            text,
+            start: window[0],
+            end: window[1],
+        })
+        .collect();
+    Timed { cues, on_pauses }
 }
 
 /// Collapse every run of whitespace to one space and trim the ends.
@@ -747,45 +745,221 @@ fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Greedily pack words into pieces of at most `budget` characters, preferring
-/// to end a piece where a sentence ends.
+/// Cut the words into the pieces that will each be one cue (D-214).
 ///
-/// The sentence preference is what stops a caption reading
-/// "…and then he left. The next" — a break placed after `left.` costs a few
-/// characters of packing and buys a cue that is a complete thought.
-fn split(words: &str, budget: usize) -> Vec<String> {
-    let mut pieces = Vec::new();
-    let mut current = String::new();
+/// **A sentence at a time.** A voice stops at a full stop and breathes at a
+/// comma, so those are where a cue can change without anybody noticing — and
+/// they are the only places [`edges_on_pauses`] can hear. The cut this
+/// replaced packed words up to the budget and broke wherever the next word did
+/// not fit, which is a rule about the screen and says nothing about the voice.
+/// **Measured on the author's 280 narrations**, as the share of changes that
+/// fall inside a pause, at the budgets of `classic`, `punch` and `recap`: that
+/// cut, timed by share as it was, 59%, 40% and 25%; this one, timed on the
+/// pauses, 98%, 86% and 47% — the rest being changes in the middle of a
+/// phrase, where there is no pause to fall inside.
+///
+/// Three rules, in this order:
+///
+/// 1. Every sentence is its own cue.
+/// 2. A sentence longer than the budget becomes the fewest pieces that fit,
+///    cut at its commas where it has them and evenly where it does not
+///    ([`fit`]).
+/// 3. A piece too short to read is joined to its neighbour — the bounds
+///    documented on [`timed`].
+fn cut(words: &str, seconds: f64, budget: usize) -> Vec<String> {
+    let budget = budget.max(8);
+    let all: Vec<&str> = words.split(' ').collect();
 
-    for word in words.split(' ') {
-        let would_be = if current.is_empty() {
-            word.chars().count()
+    // `closes[i]`: whether piece `i` is the end of its sentence. Kept beside
+    // the pieces so the joining below knows which neighbour a fragment
+    // belongs to.
+    let mut pieces = Vec::new();
+    let mut closes: Vec<bool> = Vec::new();
+    let mut from = 0;
+    for index in 0..all.len() {
+        let last = index + 1 == all.len();
+        if last || closes_a_sentence(all[index], all[index + 1]) {
+            fit(&all[from..=index], budget, &mut pieces);
+            closes.resize(pieces.len(), false);
+            if let Some(end) = closes.last_mut() {
+                *end = true;
+            }
+            from = index + 1;
+        }
+    }
+
+    // How many cues this scene can hold: enough time for each to be read, and
+    // never more than the renderer will spend inputs on.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let by_time = (seconds / MIN_CUE_SECONDS).floor().max(1.0) as usize;
+    let allowed = by_time.clamp(1, MAX_CUES);
+
+    // Nothing on screen for less than [`MIN_CUE_SECONDS`] (D-116), and never
+    // more cues than `allowed`.
+    //
+    // Capping the *count* alone is not enough, and that is the part the
+    // original design missed: a legal number of cues can still contain a
+    // sliver. Measured before the floor existed: three cues in a 3.0s scene —
+    // a legal count — ending in one of **0.042s**, a single frame at 30fps.
+    //
+    // Each pass joins the shortest piece to a neighbour, which strictly
+    // reduces the count, so this terminates. A piece's time is judged by its
+    // share of the characters whether or not anybody listened to the
+    // narration: the cut is a property of the words, and must not move
+    // because a recording was re-levelled.
+    while pieces.len() > 1 {
+        let lengths: Vec<usize> = pieces.iter().map(|p| p.chars().count().max(1)).collect();
+        let total: usize = lengths.iter().sum();
+        let shortest = (0..pieces.len())
+            .min_by_key(|&i| lengths[i])
+            .expect("more than one piece");
+        #[allow(clippy::cast_precision_loss)]
+        let share = seconds * (lengths[shortest] as f64) / (total as f64);
+        if pieces.len() <= allowed && share >= MIN_CUE_SECONDS - 1e-9 {
+            break;
+        }
+
+        // **Its own sentence first.** A fragment joins the rest of the
+        // sentence it was cut from; only a whole sentence joins another one,
+        // and then the one that follows it, except at the end. Joining
+        // forwards regardless is what produced *"mortars. None of it even"* on
+        // the author's scene 016 — the last word of one sentence on screen
+        // with the first four of the next.
+        let opens = shortest == 0 || closes[shortest - 1];
+        let into = if !closes[shortest] {
+            shortest
+        } else if !opens || shortest + 1 == pieces.len() {
+            shortest - 1
         } else {
-            current.chars().count() + 1 + word.chars().count()
+            shortest
+        };
+        let next = pieces.remove(into + 1);
+        pieces[into] = format!("{} {next}", pieces[into]);
+        closes.remove(into);
+    }
+    pieces
+}
+
+/// Whether `word` is the last of a sentence, given the word after it.
+///
+/// [`ends_sentence`] is the chapter importer's rule, titles and initials
+/// included, so a caption and a chapter are cut at the same stops. One case is
+/// added that only shows with the next word in hand: a trailing-off —
+/// *"He left... and came back."* — is a pause inside a sentence, and the lower
+/// case that follows is what says so.
+fn closes_a_sentence(word: &str, next: &str) -> bool {
+    if !ends_sentence(word) {
+        return false;
+    }
+    let bare = word.trim_end_matches(['"', '\'', ')', ']', '»', '”', '’']);
+    let trails_off = bare.ends_with("..") || bare.ends_with('…');
+    let carries_on = next
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .is_some_and(char::is_lowercase);
+    !(trails_off && carries_on)
+}
+
+/// What one more cue costs. Far above anything else, so the fewest pieces
+/// that fit always wins and the other costs only choose between such cuts.
+const PIECE_COST: f64 = 1000.0;
+
+/// What a break costs where the sentence has no comma to break at.
+///
+/// Against [`fit`]'s evenness cost this is what decides how far off centre a
+/// comma may sit and still be taken: at 1.0, a two-piece cut follows a comma
+/// anywhere from about 15% to 85% of the way along, which is the range the
+/// author's other renderer allows.
+const PLAIN_BREAK_COST: f64 = 1.0;
+
+/// What a break costs, on top of that, when it leaves a function word hanging.
+const WEAK_BREAK_COST: f64 = 2.0;
+
+/// Cut one sentence into the fewest pieces of at most `budget` characters.
+///
+/// Among the cuts with that many pieces, the cheapest: a break at a comma,
+/// semicolon, colon or dash is free, because the voice pauses there; any other
+/// break costs [`PLAIN_BREAK_COST`], and more if it would end a cue on *"and"*
+/// or *"the"* ([`WEAK_ENDINGS`]); and every piece pays for how far it is from
+/// an even share, so a sentence with no punctuation is cut into equal parts
+/// rather than into a full line and a stub.
+///
+/// One pass over the words, looking back only as far as a piece can reach —
+/// so D-095's hour of narration in a single row costs what its length does,
+/// not its square.
+fn fit(words: &[&str], budget: usize, out: &mut Vec<String>) {
+    let lengths: Vec<usize> = words.iter().map(|w| w.chars().count()).collect();
+    let total = lengths.iter().sum::<usize>() + words.len().saturating_sub(1);
+    if total <= budget || words.len() < 2 {
+        out.push(words.join(" "));
+        return;
+    }
+
+    // The fewest pieces a greedy packing needs, which is the fewest there are.
+    let mut fewest = 1usize;
+    let mut line = 0usize;
+    for length in &lengths {
+        let wider = if line == 0 {
+            *length
+        } else {
+            line + 1 + length
+        };
+        if line > 0 && wider > budget {
+            fewest += 1;
+            line = *length;
+        } else {
+            line = wider;
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let even = total as f64 / fewest as f64;
+
+    // `best[i]` is the cheapest way to cut `words[..i]`, and `from[i]` where
+    // the last piece of that cut begins.
+    let count = words.len();
+    let mut best = vec![f64::INFINITY; count + 1];
+    let mut from = vec![0usize; count + 1];
+    best[0] = 0.0;
+    for end in 1..=count {
+        // The last word ends the sentence, and a clause ends at its own mark:
+        // neither is a break anybody has to pay for.
+        let break_cost = if end == count || ends_clause(words[end - 1]) {
+            0.0
+        } else if is_weak_ending(words[end - 1]) {
+            PLAIN_BREAK_COST + WEAK_BREAK_COST
+        } else {
+            PLAIN_BREAK_COST
         };
 
-        if !current.is_empty() && would_be > budget {
-            pieces.push(core::mem::take(&mut current));
+        let mut length = 0usize;
+        for start in (0..end).rev() {
+            length += lengths[start] + usize::from(start + 1 < end);
+            // A single word wider than the budget has nowhere to break, and
+            // must still survive; anything longer than that does not fit.
+            if length > budget && end - start > 1 {
+                break;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let unevenness = ((length as f64 - even) / even).powi(2);
+            let cost = best[start] + PIECE_COST + unevenness + break_cost;
+            if cost < best[end] {
+                best[end] = cost;
+                from[end] = start;
+            }
         }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(word);
+    }
 
-        // A sentence that has ended and already fills most of the budget is a
-        // better place to break than wherever the next word runs out of room.
-        if ends_sentence(word) && current.chars().count() * 2 >= budget {
-            pieces.push(core::mem::take(&mut current));
-        }
+    let mut ends = Vec::new();
+    let mut end = count;
+    while end > 0 {
+        ends.push(end);
+        end = from[end];
     }
-    if !current.is_empty() {
-        pieces.push(current);
+    let mut start = 0;
+    for end in ends.into_iter().rev() {
+        out.push(words[start..end].join(" "));
+        start = end;
     }
-    if pieces.is_empty() {
-        pieces.push(String::new());
-    }
-    carry_weak_endings(&mut pieces);
-    pieces
 }
 
 /// Words that must not be the last thing on screen before a cut.
@@ -806,44 +980,490 @@ const WEAK_ENDINGS: [&str; 34] = [
     "if", "when", "while", "because", "though", "although", "before",
 ];
 
-/// Move a trailing function word onto the next piece.
-///
-/// Only ever moves **one** word, and never the only word in a piece: a cue must
-/// not be emptied to spare the one before it, and moving a run of them just
-/// relocates the same problem.
-fn carry_weak_endings(pieces: &mut [String]) {
-    for index in 0..pieces.len().saturating_sub(1) {
-        let last = match pieces[index].rsplit(' ').next() {
-            Some(word) => word.to_owned(),
-            None => continue,
-        };
-        // A piece of one word has nothing to give away.
-        if !pieces[index].contains(' ') {
-            continue;
-        }
-        let bare = last.trim_matches(|c: char| !c.is_alphanumeric());
-        if !WEAK_ENDINGS.contains(&bare.to_ascii_lowercase().as_str()) {
-            continue;
-        }
-        // A word carrying punctuation is ending something, not dangling.
-        if last.ends_with([',', ';', ':', '.', '!', '?']) {
-            continue;
-        }
-        pieces[index].truncate(pieces[index].len() - last.len() - 1);
-        let next = std::mem::take(&mut pieces[index + 1]);
-        pieces[index + 1] = if next.is_empty() {
-            last
-        } else {
-            format!("{last} {next}")
-        };
+/// Whether a cue ending on this word would leave a phrase hanging.
+fn is_weak_ending(word: &str) -> bool {
+    // A word carrying punctuation is ending something, not dangling.
+    if word.ends_with([',', ';', ':', '.', '!', '?']) {
+        return false;
     }
+    let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+    WEAK_ENDINGS.contains(&bare.to_ascii_lowercase().as_str())
 }
 
-/// Whether a word ends a sentence — allowing for the closing quote or bracket
-/// that so often follows the stop.
-fn ends_sentence(word: &str) -> bool {
-    let trimmed = word.trim_end_matches(['"', '\'', ')', ']', '»', '”', '’']);
-    trimmed.ends_with(['.', '!', '?', '…'])
+/// Where each cue starts and the last one ends, with time shared out by
+/// character count.
+///
+/// The best proxy for speech rate available without listening (D-072), and
+/// what a silent scene still uses. Each edge is computed from a running total
+/// rather than accumulated, so rounding never compounds along a long scene.
+fn edges_by_share(lengths: &[usize], seconds: f64) -> Vec<f64> {
+    let total: usize = lengths.iter().sum();
+    #[allow(clippy::cast_precision_loss)]
+    let total_f = total as f64;
+
+    let mut edges = Vec::with_capacity(lengths.len() + 1);
+    let mut before = 0usize;
+    edges.push(0.0);
+    for length in lengths {
+        before += length;
+        #[allow(clippy::cast_precision_loss)]
+        edges.push(seconds * (before as f64) / total_f);
+    }
+    edges
+}
+
+/// A cue appears this long before its first word, in seconds.
+///
+/// The author's other renderer's figure. Fifty milliseconds is a frame and a
+/// half at 30 fps, so the line is up on the frame before its first word
+/// rather than the frame after.
+const LEAD_SECONDS: f64 = 0.05;
+
+/// How far a pause may sit from where the characters put a change and still
+/// be the pause that change belongs to, in seconds.
+const REACH_SECONDS: f64 = 0.35;
+
+/// What it costs to leave a change where the characters put it.
+const UNHEARD_COST: f64 = 1.0;
+
+/// How far a pause no mark claimed may be from a change in the middle of a
+/// phrase and still be taken for that change's own breath, in seconds.
+const STRAY_REACH_SECONDS: f64 = 0.12;
+
+/// Where each cue starts and the last one ends, with every change the
+/// narration has a place for moved to that place (D-214). Also how many
+/// landed on a pause.
+///
+/// Three steps, each working from what the one before it established:
+///
+/// 1. **The punctuation.** The full stops and commas are lined up against the
+///    pauses, in order ([`pauses_of_marks`]). A change that falls on a mark
+///    takes that mark's pause, and starts [`LEAD_SECONDS`] before the voice
+///    does.
+/// 2. **Between the marks that were heard.** A change in the middle of a
+///    phrase has no pause of its own, so it is placed by its share of the
+///    characters — of the stretch between the two nearest marks that were
+///    heard, where the clock and the text are known to agree.
+/// 3. **A breath of its own**, if there is a pause no mark claimed within
+///    [`STRAY_REACH_SECONDS`] of where step 2 put it ([`match_pauses`]).
+///
+/// **Measured against the voice service's own time for every word**, on 70
+/// takes of the author's narration at the `recap` budget, as the error nine
+/// changes in ten are inside: after a full stop or a comma, 0.47 s by share
+/// of the characters and 0.11 s here; in the middle of a phrase, 0.43 s and
+/// 0.25 s. By share, 22 of 64 changes after a mark came more than 0.3 s
+/// *before* their word; here, 2 of 87.
+fn edges_on_pauses(
+    ends: &[usize],
+    shares: &[f64],
+    marks: &[Mark],
+    seconds: f64,
+    speech: &Speech,
+) -> (Vec<f64>, usize) {
+    let cues = ends.len();
+    let pauses: Vec<Pause> = speech
+        .pauses
+        .iter()
+        .copied()
+        .filter(|pause| pause.start > 0.0 && pause.end < seconds && pause.end > pause.start)
+        .collect();
+
+    // The punctuation first. A change that falls on a full stop or a comma
+    // takes the pause that mark was read with, and which pause that is comes
+    // from the marks and the pauses *in order* — see [`pauses_of_marks`].
+    #[allow(clippy::cast_precision_loss)]
+    let reach = REACH_SECONDS.max(REACH_SECONDS * (speech.offset - speech.onset) / cues as f64);
+    let at_marks = pauses_of_marks(marks, &pauses, speech, reach);
+    let mut matched: Vec<Option<usize>> = ends[..cues - 1]
+        .iter()
+        .map(|said| {
+            marks
+                .iter()
+                .position(|mark| mark.words == *said)
+                .and_then(|mark| at_marks[mark])
+        })
+        .collect();
+
+    // Then everything else, **between the marks that were heard**. Each of
+    // those is a place where the clock and the text are known to agree — the
+    // voice stops at the pause's first edge having said this much, and starts
+    // again at its second. A change in the middle of a phrase is placed by its
+    // share of the characters *of that phrase*, between the two nearest such
+    // places, instead of by its share of the whole line: the same assumption
+    // about pace, held over five words rather than fifty.
+    let mut heard: Vec<(f64, f64, f64)> = vec![(0.0, speech.onset, speech.onset)];
+    for (mark, pause) in marks.iter().zip(&at_marks) {
+        if let Some(pause) = pause {
+            heard.push((mark.share, pauses[*pause].start, pauses[*pause].end));
+        }
+    }
+    heard.push((1.0, speech.offset, speech.offset));
+    let between = |share: f64| -> f64 {
+        let after = heard
+            .partition_point(|place| place.0 <= share)
+            .clamp(1, heard.len() - 1);
+        let (from, _, resumes) = heard[after - 1];
+        let (to, stops, _) = heard[after];
+        if to <= from {
+            return resumes;
+        }
+        (resumes + (share - from) / (to - from) * (stops - resumes)).clamp(0.0, seconds)
+    };
+    let expected: Vec<f64> = shares[..cues - 1]
+        .iter()
+        .map(|share| between(*share))
+        .collect();
+
+    // A change in the middle of a phrase may still have a breath of its own —
+    // a pause no mark claimed, close by. Close: it is only a stray pause, and
+    // nothing says it belongs to this word rather than the next.
+    let free: Vec<usize> = (0..pauses.len())
+        .filter(|pause| !at_marks.contains(&Some(*pause)))
+        .collect();
+    let plain: Vec<usize> = (0..cues - 1)
+        .filter(|change| !marks.iter().any(|mark| mark.words == ends[*change]))
+        .collect();
+    if !plain.is_empty() && !free.is_empty() {
+        let wanted: Vec<f64> = plain.iter().map(|change| expected[*change]).collect();
+        let among: Vec<Pause> = free.iter().map(|pause| pauses[*pause]).collect();
+        let nearby = match_pauses(&wanted, &among, STRAY_REACH_SECONDS);
+        for (change, pause) in plain.iter().zip(nearby) {
+            matched[*change] = pause.map(|index| free[index]);
+        }
+    }
+
+    // Every cue keeps its [`MIN_CUE_SECONDS`], pause or no pause. `cut` has
+    // already made sure there is room: it leaves no more cues than fit.
+    let mut edges = Vec::with_capacity(cues + 1);
+    let mut on_pauses = 0;
+    edges.push(0.0);
+    for (index, wanted) in expected.iter().enumerate() {
+        let wanted = match matched[index] {
+            Some(pause) => (pauses[pause].end - LEAD_SECONDS).max(pauses[pause].start),
+            None => *wanted,
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let still_to_come = (cues - 1 - index) as f64;
+        // The upper bound is applied last, because it is the one that leaves
+        // room for the cues still to come. `cut` leaves no more cues than fit,
+        // so `earliest` never truly exceeds `latest` — but the two are sums of
+        // the same numbers taken in a different order, and at the exact
+        // boundary rounding puts one a hair above the other. Measured: a
+        // 4.92 s scene of four cues, where an even share taken as the way out
+        // of that "impossible" case left a cue of 0.57 s.
+        let earliest = edges[index] + MIN_CUE_SECONDS;
+        let latest = seconds - still_to_come * MIN_CUE_SECONDS;
+        let edge = wanted.max(earliest).min(latest);
+        if let Some(pause) = matched[index]
+            && edge >= pauses[pause].start
+            && edge <= pauses[pause].end
+        {
+            on_pauses += 1;
+        }
+        edges.push(edge);
+    }
+    edges.push(seconds);
+    (edges, on_pauses)
+}
+
+/// How much one character is to say, in characters.
+///
+/// A letter is one. **A digit is five**, because a numeral is the one thing
+/// on the page that is far longer aloud than written: *"128"* is three
+/// characters and *"one hundred and twenty-eight"* is twenty-seven, *"3,600"*
+/// five and twenty-six, *"80"* two and six. Counted as written, every mark
+/// after a number is expected too early. Measured on the author's scene 279,
+/// *"…one more time. Strength, 128. Spirit, 128."*, against the voice
+/// service's own sentence boundaries: counted as written, both changes took
+/// the pause after their own, 0.87 s and 0.90 s late; counted this way, both
+/// take their own.
+///
+/// Only for placing things in a narration somebody listened to. Time shared
+/// out with no narration to hear is counted as it always was (D-043).
+fn spoken_weight(character: char) -> usize {
+    if character.is_ascii_digit() { 5 } else { 1 }
+}
+
+/// A full stop or a comma with words after it: somewhere a voice may pause.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Mark {
+    /// How many words have been said when it is reached.
+    words: usize,
+    /// How much of the text has been said, by characters.
+    share: f64,
+    /// A sentence ends here, rather than a clause.
+    sentence: bool,
+}
+
+/// Every place in the words where the punctuation says a voice may pause.
+/// `said_by[i]` is the share of the characters said once word `i` has been.
+fn marks_of(words: &str, said_by: &[f64]) -> Vec<Mark> {
+    let all: Vec<&str> = words.split(' ').collect();
+    let mut marks = Vec::new();
+    for index in 0..all.len().saturating_sub(1) {
+        let sentence = closes_a_sentence(all[index], all[index + 1]);
+        if sentence || ends_clause(all[index]) {
+            marks.push(Mark {
+                words: index + 1,
+                share: said_by[index],
+                sentence,
+            });
+        }
+    }
+    marks
+}
+
+/// What it costs to leave a full stop with no pause, and a comma with none.
+///
+/// A voice nearly always stops at the end of a sentence and often runs
+/// through a comma.
+const SILENT_STOP_COST: f64 = 1.5;
+const SILENT_COMMA_COST: f64 = 0.4;
+
+/// What it costs to leave a pause with no mark: a breath the punctuation did
+/// not ask for. More for a long one, which is rarely an accident.
+const STRAY_PAUSE_COST: f64 = 0.5;
+
+/// A pause this long is a sentence ending, and one this short is not.
+const LONG_PAUSE_SECONDS: f64 = 0.3;
+const SHORT_PAUSE_SECONDS: f64 = 0.2;
+
+/// The furthest a pause may be from where the characters put a mark and still
+/// be that mark's, in seconds. Generous, because the order does most of the
+/// work here and the distance only has to rule out the absurd.
+const FURTHEST_SECONDS: f64 = 1.5;
+
+/// For each mark, the pause the voice made at it — or none.
+///
+/// The marks and the pauses are two lists in the same order, and they mostly
+/// correspond: measured on the author's 280 narrations, 658 pauses against
+/// 597 marks. So this lines one list up against the other — the classic
+/// alignment, where a mark may go unpaused, a pause may go unmarked, and a
+/// pairing costs what the two disagree by: how far the pause is from where the
+/// characters put the mark, and whether a full stop has been given a breath
+/// too short for one.
+///
+/// It is what [`match_pauses`] alone could not do. That places each change by
+/// distance from a guess, and the guess is made of character counts — which
+/// say *"128"* is three characters and *"Moms, man."* is ten, when the first is
+/// six words aloud and the second is said slowly. **Measured against the voice
+/// service's own sentence boundaries for 213 takes**, on the 159 changes that
+/// begin a sentence: by distance alone, 147 within 0.15 s; lined up in order,
+/// 158. The one left follows a comma the voice ran straight through, beside a
+/// long pause this gives to the comma — 1.33 s late.
+fn pauses_of_marks(
+    marks: &[Mark],
+    pauses: &[Pause],
+    speech: &Speech,
+    reach: f64,
+) -> Vec<Option<usize>> {
+    let (m, p) = (marks.len(), pauses.len());
+    if m == 0 || p == 0 {
+        return vec![None; m];
+    }
+    let stray = |pause: &Pause| STRAY_PAUSE_COST * (1.0 + (pause.seconds() / 0.4).min(1.0));
+    let silent = |mark: &Mark| {
+        if mark.sentence {
+            SILENT_STOP_COST
+        } else {
+            SILENT_COMMA_COST
+        }
+    };
+
+    // `cost[i][j]`: the cheapest way to have dealt with the first `i` marks
+    // and the first `j` pauses.
+    let mut cost = vec![vec![f64::INFINITY; p + 1]; m + 1];
+    // 0: mark unpaused, 1: pause unmarked, 2: paired.
+    let mut how = vec![vec![0u8; p + 1]; m + 1];
+    cost[0][0] = 0.0;
+    for j in 1..=p {
+        cost[0][j] = cost[0][j - 1] + stray(&pauses[j - 1]);
+        how[0][j] = 1;
+    }
+    for i in 1..=m {
+        let mark = &marks[i - 1];
+        let wanted = speech.when_spoken(mark.share);
+        cost[i][0] = cost[i - 1][0] + silent(mark);
+        for j in 1..=p {
+            let pause = &pauses[j - 1];
+            let mut best = cost[i - 1][j] + silent(mark);
+            let mut by = 0u8;
+            let unmarked = cost[i][j - 1] + stray(pause);
+            if unmarked < best {
+                best = unmarked;
+                by = 1;
+            }
+            let off = (pause.middle() - wanted).abs();
+            if off <= FURTHEST_SECONDS {
+                let within = reach * (1.0 + (pause.seconds() / 0.4).min(1.0));
+                let mismatch = if mark.sentence && pause.seconds() < SHORT_PAUSE_SECONDS {
+                    0.6
+                } else if !mark.sentence && pause.seconds() >= LONG_PAUSE_SECONDS {
+                    0.3
+                } else {
+                    0.0
+                };
+                let paired = cost[i - 1][j - 1] + (off / within).powi(2).min(4.0) * 0.25 + mismatch;
+                if paired < best {
+                    best = paired;
+                    by = 2;
+                }
+            }
+            cost[i][j] = best;
+            how[i][j] = by;
+        }
+    }
+
+    let mut of = vec![None; m];
+    let (mut i, mut j) = (m, p);
+    while i > 0 || j > 0 {
+        match (i, j, how[i][j]) {
+            (0, _, _) => j -= 1,
+            (_, 0, _) => i -= 1,
+            (_, _, 2) => {
+                of[i - 1] = Some(j - 1);
+                i -= 1;
+                j -= 1;
+            }
+            (_, _, 1) => j -= 1,
+            _ => i -= 1,
+        }
+    }
+    of
+}
+
+/// For each change, the pause it moves to — or none.
+///
+/// Changes and pauses are both in time order and a pause is used once, so this
+/// is a shortest path through a grid: `cheapest[j]` is the best way to have
+/// placed the changes so far using only pauses before `j`. One pass per
+/// change, with a running minimum standing in for the inner search — a scene
+/// of sixty cues over an hour of pauses is sixty passes, not sixty squared.
+fn match_pauses(expected: &[f64], pauses: &[Pause], reach: f64) -> Vec<Option<usize>> {
+    let changes = expected.len();
+    let free = pauses.len() + 1;
+
+    let mut cheapest = vec![0.0f64; free];
+    // `took[k][j]`: how change `k` was placed on the way to `cheapest[j]` —
+    // the pause it took, and the column that was arrived from.
+    let mut took: Vec<Vec<(Option<usize>, usize)>> = Vec::with_capacity(changes);
+
+    for wanted in expected {
+        let mut next = vec![f64::INFINITY; free];
+        let mut how = vec![(None, 0usize); free];
+
+        // Left where the characters put it: the same pauses stay free.
+        for column in 0..free {
+            if cheapest[column].is_finite() {
+                next[column] = cheapest[column] + UNHEARD_COST;
+                how[column] = (None, column);
+            }
+        }
+
+        // Moved onto pause `p`, from the cheapest state that had it free.
+        let mut least = f64::INFINITY;
+        let mut least_at = 0usize;
+        for (p, pause) in pauses.iter().enumerate() {
+            if cheapest[p] < least {
+                least = cheapest[p];
+                least_at = p;
+            }
+            let long = (pause.seconds() / 0.4).min(1.0);
+            let within = reach * (1.0 + long);
+            let off = (pause.middle() - wanted).abs();
+            if off > within || !least.is_finite() {
+                continue;
+            }
+            // A long pause is worth reaching for: it is a sentence ending.
+            let cost = least + (off / within).powi(2) - 0.3 * (pause.seconds() / 0.3).min(1.0);
+            if cost < next[p + 1] {
+                next[p + 1] = cost;
+                how[p + 1] = (Some(p), least_at);
+            }
+        }
+
+        cheapest = next;
+        took.push(how);
+    }
+
+    let mut column = (0..free)
+        .min_by(|a, b| cheapest[*a].total_cmp(&cheapest[*b]))
+        .unwrap_or(0);
+    let mut matched = vec![None; changes];
+    for change in (0..changes).rev() {
+        let (pause, came_from) = took[change][column];
+        matched[change] = pause;
+        column = came_from;
+    }
+    matched
+}
+
+/// One line of a subtitle file: when it shows, in seconds from the start of
+/// the **film**, and what it says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    /// When it appears.
+    pub start: f64,
+    /// When it goes.
+    pub end: f64,
+    /// The words.
+    pub text: String,
+}
+
+/// A film's captions as a SubRip (`.srt`) file (D-214).
+///
+/// The format every player and every upload form reads: a counter, a window
+/// to the millisecond, the words, a blank line. Written with CRLF because that
+/// is what SubRip itself writes and no reader objects to it; UTF-8, without a
+/// byte-order mark.
+///
+/// A line that would be on screen for no time at all once rounded to a
+/// millisecond is left out rather than written as `00:00:01,000 -->
+/// 00:00:01,000`, which some players show for ever — and so is one whose time
+/// is not a number, because a window invented for it would be a lie about
+/// when it is said. The counter stays consecutive.
+#[must_use]
+pub fn srt(lines: &[Line]) -> String {
+    let mut out = String::new();
+    let mut number = 0usize;
+    for line in lines {
+        if !line.start.is_finite() || !line.end.is_finite() {
+            continue;
+        }
+        let (start, end) = (milliseconds(line.start), milliseconds(line.end));
+        let text = line.text.trim();
+        if end <= start || text.is_empty() {
+            continue;
+        }
+        number += 1;
+        out.push_str(&format!(
+            "{number}\r\n{} --> {}\r\n{text}\r\n\r\n",
+            clock(start),
+            clock(end)
+        ));
+    }
+    out
+}
+
+/// Seconds as whole milliseconds, never negative.
+fn milliseconds(seconds: f64) -> u64 {
+    if seconds <= 0.0 {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rounded = (seconds * 1000.0).round() as u64;
+    rounded
+}
+
+/// `HH:MM:SS,mmm` — SubRip's clock, with its comma.
+fn clock(milliseconds: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02},{:03}",
+        milliseconds / 3_600_000,
+        milliseconds / 60_000 % 60,
+        milliseconds / 1_000 % 60,
+        milliseconds % 1_000
+    )
 }
 
 /// Everything about a scene's subtitles that changes the pixels (D-043).
@@ -1217,6 +1837,588 @@ mod tests {
         );
         assert_eq!(c.len(), 1);
         assert!(c[0].text.starts_with("Llanfair"));
+    }
+
+    // ------------------------------------------------------------- D-214
+
+    /// The author's scene 001, as measured: 3.96 s, speech from 0.24 to 3.60,
+    /// a half-second breath after the first sentence and a short one inside
+    /// the second.
+    fn scene_001() -> Speech {
+        Speech {
+            onset: 0.24,
+            offset: 3.60,
+            pauses: vec![
+                Pause {
+                    start: 1.21,
+                    end: 1.71,
+                },
+                Pause {
+                    start: 2.74,
+                    end: 2.82,
+                },
+            ],
+        }
+    }
+
+    const LINE_001: &str = "Base City D Six. The infirmary of Number Five High School.";
+
+    /// The whole feature in one scene. By share of the characters the second
+    /// sentence appeared at 1.11 s — while "Six" was still being said, a tenth
+    /// of a second before the voice stopped. On the pause it appears at 1.66,
+    /// a twentieth of a second before the voice starts again.
+    #[test]
+    fn a_change_lands_on_the_pause_the_voice_makes_there() {
+        let by_share = cues(LINE_001, 3.96, 88);
+        assert_eq!(by_share.len(), 2, "{by_share:?}");
+        assert!((by_share[1].start - 1.109).abs() < 0.005, "{by_share:?}");
+
+        let heard = timed(LINE_001, 3.96, 88, Some(&scene_001()));
+        assert_eq!(heard.cues.len(), 2);
+        assert_eq!(heard.cues[0].text, "Base City D Six.");
+        assert_eq!(
+            heard.cues[1].text,
+            "The infirmary of Number Five High School."
+        );
+        assert!(
+            (heard.cues[1].start - (1.71 - LEAD_SECONDS)).abs() < 1e-9,
+            "{:?}",
+            heard.cues
+        );
+        assert_eq!(heard.on_pauses, 1);
+        // Still a tiling of the narration, start to end.
+        assert!(heard.cues[0].start.abs() < 1e-9);
+        assert!((heard.cues[0].end - heard.cues[1].start).abs() < 1e-9);
+        assert!((heard.cues[1].end - 3.96).abs() < 1e-9);
+    }
+
+    /// Listening changes when, never what: the words are cut the same way
+    /// whether or not anybody heard the narration, so a recording re-levelled
+    /// does not re-word its own caption.
+    #[test]
+    fn listening_moves_the_changes_and_never_the_words() {
+        for budget in [22, 28, 62, 88] {
+            let quiet: Vec<String> = cues(LINE_001, 3.96, budget)
+                .into_iter()
+                .map(|c| c.text)
+                .collect();
+            let heard: Vec<String> = timed(LINE_001, 3.96, budget, Some(&scene_001()))
+                .cues
+                .into_iter()
+                .map(|c| c.text)
+                .collect();
+            assert_eq!(quiet, heard, "budget {budget}");
+        }
+    }
+
+    /// A caption of one cue has no change to place, so it is the cue it always
+    /// was — to the last bit, because it reaches a segment's cache key and a
+    /// film already rendered must not render again for nothing (D-043).
+    #[test]
+    fn one_cue_is_timed_exactly_as_it_was_before_anybody_listened() {
+        let line = "A quiet morning on the water.";
+        for seconds in [0.4, 2.5, 4.3685, 6.0, 12.000_020_833] {
+            let before = cues(line, seconds, 80);
+            let after = timed(line, seconds, 80, Some(&scene_001())).cues;
+            assert_eq!(before.len(), 1);
+            assert_eq!(before, after, "{seconds}");
+            assert_eq!(before[0].start.to_bits(), 0f64.to_bits());
+        }
+    }
+
+    /// A narration with nothing in it to hear — a voice that never stops — is
+    /// timed by share, as every scene was: nothing is found, so nothing moves.
+    ///
+    /// To within a twentieth of a second, not to the bit. The two paths count
+    /// the space between two cues differently — by share it belongs to
+    /// nobody, heard it is one more character said — and on a line of sixty
+    /// characters that is a frame.
+    #[test]
+    fn a_narration_with_no_pause_in_it_is_timed_by_share() {
+        let never_stops = Speech {
+            onset: 0.0,
+            offset: 3.96,
+            pauses: Vec::new(),
+        };
+        let heard = timed(LINE_001, 3.96, 28, Some(&never_stops));
+        let by_share = cues(LINE_001, 3.96, 28);
+        assert_eq!(heard.on_pauses, 0);
+        assert_eq!(heard.cues.len(), by_share.len());
+        for (a, b) in heard.cues.iter().zip(&by_share) {
+            assert!((a.start - b.start).abs() < 0.05, "{a:?} against {b:?}");
+            assert_eq!(a.text, b.text);
+        }
+    }
+
+    /// Measured on the author's scene 016, and the reason the clamp is written
+    /// the way it is: four cues in 4.92 s, the third change pushed late by the
+    /// floor — and the "impossible" branch that handled it left a cue of
+    /// 0.57 s on screen.
+    #[test]
+    fn a_change_pushed_by_the_floor_still_leaves_every_cue_its_time() {
+        let speech = Speech {
+            onset: 0.23,
+            offset: 4.57,
+            pauses: vec![
+                Pause {
+                    start: 0.87,
+                    end: 1.39,
+                },
+                Pause {
+                    start: 1.75,
+                    end: 1.92,
+                },
+                Pause {
+                    start: 2.94,
+                    end: 3.44,
+                },
+            ],
+        };
+        let text = "People fought back. Tanks, fighter jets, mortars. None of it even \
+                    scratched them.";
+        let heard = timed(text, 4.92, 28, Some(&speech));
+        assert_eq!(heard.cues.len(), 4, "{:?}", heard.cues);
+        for cue in &heard.cues {
+            assert!(
+                cue.duration() >= MIN_CUE_SECONDS - 1e-9,
+                "{:.3}s: {cue:?}",
+                cue.duration()
+            );
+        }
+    }
+
+    /// The same sweep as D-116's, with somebody listening: no cue is ever
+    /// shorter than the floor, the cues tile the narration, and no word is
+    /// lost — whatever the pauses are and wherever they fall.
+    #[test]
+    fn no_cue_is_a_flicker_wherever_the_pauses_fall() {
+        let texts = [
+            "one two three four five six seven. eight",
+            "a. b. c. d. e. f. g. h.",
+            "Chu Kingdom. Haonan Province. The Floating Cloud Sect.",
+            "People fought back. Tanks, fighter jets, mortars. None of it even scratched them.",
+            "A boy opens his eyes, and a big chubby face fills his whole view.",
+            "supercalifragilisticexpialidocious and then a few more words after it. x",
+        ];
+        // A small generator, seeded, so a failure names the case that made it.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            #[allow(clippy::cast_precision_loss)]
+            let unit = (state >> 11) as f64 / (1u64 << 53) as f64;
+            unit
+        };
+        for text in texts {
+            for step in 1..=60 {
+                let seconds = f64::from(step) * 0.25;
+                for budget in [8usize, 24, 42, 88] {
+                    // Up to five pauses of 0.08–0.6 s, anywhere, in order.
+                    let mut at = seconds * 0.05;
+                    let mut pauses = Vec::new();
+                    for _ in 0..5 {
+                        let start = at + next() * seconds * 0.3;
+                        let end = start + 0.08 + next() * 0.52;
+                        if end >= seconds * 0.97 {
+                            break;
+                        }
+                        pauses.push(Pause { start, end });
+                        at = end + 0.05;
+                    }
+                    let speech = Speech {
+                        onset: seconds * 0.04,
+                        offset: seconds * 0.98,
+                        pauses,
+                    };
+                    let heard = timed(text, seconds, budget, Some(&speech)).cues;
+                    let case = format!("{seconds}s / {budget} / {text:?} / {speech:?}");
+                    assert!(!heard.is_empty(), "{case}");
+                    assert!(heard[0].start.abs() < 1e-9, "{case}");
+                    assert!(
+                        (heard.last().expect("a cue").end - seconds).abs() < 1e-9,
+                        "{case}"
+                    );
+                    for pair in heard.windows(2) {
+                        assert!((pair[0].end - pair[1].start).abs() < 1e-9, "{case}");
+                    }
+                    if seconds >= MIN_CUE_SECONDS {
+                        for cue in &heard {
+                            assert!(
+                                cue.duration() >= MIN_CUE_SECONDS - 1e-9,
+                                "{:.3}s cue: {cue:?} in {case}",
+                                cue.duration()
+                            );
+                        }
+                    } else {
+                        assert_eq!(heard.len(), 1, "{case}");
+                    }
+                    let joined = heard
+                        .iter()
+                        .map(|c| c.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    assert_eq!(joined, normalize(text), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Changes and pauses are matched in order and a pause is used once: two
+    /// changes cannot both take the one pause that lies between them.
+    #[test]
+    fn a_pause_is_given_to_one_change_and_the_other_stays_where_it_was() {
+        let only = [Pause {
+            start: 2.0,
+            end: 2.3,
+        }];
+        let matched = match_pauses(&[1.9, 2.4], &only, 0.35);
+        assert_eq!(matched.iter().flatten().count(), 1, "{matched:?}");
+        // Nearer to the first, so the first has it.
+        assert_eq!(matched, vec![Some(0), None]);
+    }
+
+    /// A long pause is the end of a sentence and is worth reaching for; a
+    /// short one the same distance away may be anything, and is left alone.
+    #[test]
+    fn a_long_pause_is_reached_for_from_further_than_a_short_one() {
+        let long = [Pause {
+            start: 2.5,
+            end: 3.0,
+        }];
+        let short = [Pause {
+            start: 2.7,
+            end: 2.8,
+        }];
+        // Both middles are 0.55 s from where the characters put the change.
+        assert_eq!(match_pauses(&[2.2], &long, 0.35), vec![Some(0)]);
+        assert_eq!(match_pauses(&[2.2], &short, 0.35), vec![None]);
+        // And nothing at all is not a reason to move.
+        assert_eq!(match_pauses(&[2.2], &[], 0.35), vec![None]);
+    }
+
+    /// The author's scene 212, as measured, and the failure it showed: six
+    /// pauses in eight seconds, and *"Moms, man."* said slowly. By distance
+    /// from where the characters put it, the change to that sentence took the
+    /// pause **after** it — 4.75 s, when the voice service's own boundary for
+    /// the sentence is 3.31 s. The full stop before it is the second full
+    /// stop, and the second long pause is the one it was read with.
+    #[test]
+    fn a_change_takes_the_pause_its_own_full_stop_was_read_with() {
+        let speech = Speech {
+            onset: 0.25,
+            offset: 7.68,
+            pauses: [
+                (1.02, 1.59),
+                (2.91, 3.46),
+                (3.85, 4.00),
+                (4.31, 4.80),
+                (5.49, 5.70),
+                (6.34, 6.64),
+            ]
+            .into_iter()
+            .map(|(start, end)| Pause { start, end })
+            .collect(),
+        };
+        let text = "Such a small note. But it hits Kai right in the chest. Moms, man. \
+                    He smiles, sits down, and enjoys every bite.";
+        let heard = timed(text, 8.09, 88, Some(&speech));
+        let at: Vec<(f64, &str)> = heard
+            .cues
+            .iter()
+            .map(|cue| (cue.start, cue.text.as_str()))
+            .collect();
+        assert_eq!(at.len(), 3, "{at:?}");
+        assert!((at[1].0 - 1.54).abs() < 1e-9, "{at:?}");
+        assert!(at[2].1.starts_with("Moms, man."), "{at:?}");
+        assert!(
+            (at[2].0 - 3.41).abs() < 1e-9,
+            "the third cue starts at {:.2}: {at:?}",
+            at[2].0
+        );
+        assert_eq!(heard.on_pauses, 2);
+    }
+
+    /// The author's scene 279, as measured. A numeral is far longer aloud
+    /// than on the page, and counted as written both of these changes took
+    /// the pause *after* their own: 3.11 s and 5.49 s, against the voice
+    /// service's 2.24 s and 4.59 s.
+    #[test]
+    fn a_number_is_counted_as_long_as_it_takes_to_say() {
+        let speech = Speech {
+            onset: 0.26,
+            offset: 6.51,
+            pauses: [
+                (0.80, 0.89),
+                (1.82, 2.39),
+                (2.74, 3.16),
+                (4.13, 4.74),
+                (5.16, 5.54),
+            ]
+            .into_iter()
+            .map(|(start, end)| Pause { start, end })
+            .collect(),
+        };
+        let text = "He opens his panel one more time. Strength, 128. Spirit, 128.";
+        let heard = timed(text, 6.99, 88, Some(&speech));
+        let at: Vec<(f64, &str)> = heard
+            .cues
+            .iter()
+            .map(|cue| (cue.start, cue.text.as_str()))
+            .collect();
+        assert_eq!(at.len(), 3, "{at:?}");
+        assert!((at[1].0 - 2.34).abs() < 1e-9, "{at:?}");
+        assert!((at[2].0 - 4.69).abs() < 1e-9, "{at:?}");
+    }
+
+    /// A mark may go unpaused and a pause unmarked, and neither shifts the
+    /// rest: a voice that runs through a comma still has its full stops where
+    /// they are.
+    #[test]
+    fn marks_and_pauses_are_lined_up_in_order() {
+        let said_by = |words: &str| -> Vec<f64> {
+            let total = words.chars().count();
+            let mut so_far = 0;
+            words
+                .split(' ')
+                .enumerate()
+                .map(|(index, word)| {
+                    so_far += word.chars().count() + usize::from(index > 0);
+                    so_far as f64 / total as f64
+                })
+                .collect()
+        };
+        let words = "One two, three four. Five six seven, eight nine. Ten eleven twelve.";
+        let marks = marks_of(words, &said_by(words));
+        let kinds: Vec<bool> = marks.iter().map(|mark| mark.sentence).collect();
+        assert_eq!(kinds, vec![false, true, false, true]);
+
+        let pause = |start: f64, end: f64| Pause { start, end };
+        // Ten seconds of speech at an even pace, with a breath after each
+        // full stop and none at either comma.
+        let speech = |pauses: Vec<Pause>| Speech {
+            onset: 0.0,
+            offset: 10.0,
+            pauses,
+        };
+        let stops_only = speech(vec![pause(2.9, 3.4), pause(7.0, 7.5)]);
+        assert_eq!(
+            pauses_of_marks(&marks, &stops_only.pauses, &stops_only, 0.35),
+            vec![None, Some(0), None, Some(1)]
+        );
+        // A stray breath in the first sentence, before any mark is due, is
+        // nobody's — and the two full stops still have their own.
+        let with_a_breath = speech(vec![pause(0.5, 0.6), pause(2.9, 3.4), pause(7.0, 7.5)]);
+        let of = pauses_of_marks(&marks, &with_a_breath.pauses, &with_a_breath, 0.35);
+        assert_eq!(of[1], Some(1), "{of:?}");
+        assert_eq!(of[3], Some(2), "{of:?}");
+        // Nothing to line up against is no answer, for every mark.
+        assert_eq!(
+            pauses_of_marks(&marks, &[], &speech(Vec::new()), 0.35),
+            vec![None; 4]
+        );
+    }
+
+    /// A change in the middle of a phrase is placed between the two marks
+    /// either side of it that were heard — not by its share of the whole
+    /// line. Here the first sentence is said slowly and the second quickly,
+    /// so the whole line's pace is wrong for both: by its share of the line
+    /// the second sentence would be cut at 3.23 s, and half-way through its
+    /// own two and a half seconds is 3.67 s.
+    #[test]
+    fn a_change_in_mid_phrase_is_placed_between_the_marks_either_side_of_it() {
+        // Two seconds for seventeen characters, a breath, then two and a half
+        // seconds for forty-eight.
+        let speech = Speech {
+            onset: 0.0,
+            offset: 5.0,
+            pauses: vec![Pause {
+                start: 2.0,
+                end: 2.5,
+            }],
+        };
+        let text = "The boat came in. Nobody on the quay had seen it since the winter.";
+        let heard = timed(text, 5.0, 28, Some(&speech));
+        let at: Vec<(f64, &str)> = heard
+            .cues
+            .iter()
+            .map(|cue| (cue.start, cue.text.as_str()))
+            .collect();
+        assert_eq!(
+            at.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
+            vec![
+                "The boat came in.",
+                "Nobody on the quay had",
+                "seen it since the winter."
+            ]
+        );
+        // The second sentence starts on its pause…
+        assert!((at[1].0 - 2.45).abs() < 1e-9, "{at:?}");
+        // …and is cut where its own pace puts the word, not the line's.
+        assert!(
+            (at[2].0 - 3.67).abs() < 0.02,
+            "the mid-phrase change is at {:.2}: {at:?}",
+            at[2].0
+        );
+        let by_the_line = speech.when_spoken(40.0 / 66.0);
+        assert!((by_the_line - 3.23).abs() < 0.01, "{by_the_line}");
+    }
+
+    /// A sentence at a time, and a long one at its comma. The cut this
+    /// replaced gave *"A boy opens his eyes, and"* — one word past the comma
+    /// the speaker had just paused on.
+    #[test]
+    fn a_sentence_too_long_for_a_cue_is_cut_at_its_comma() {
+        let texts = |text: &str, budget: usize| -> Vec<String> {
+            cues(text, 60.0, budget)
+                .into_iter()
+                .map(|c| c.text)
+                .collect()
+        };
+        assert_eq!(
+            texts(
+                "A boy opens his eyes, and a big chubby face fills his whole view.",
+                28
+            ),
+            vec![
+                "A boy opens his eyes,",
+                "and a big chubby face",
+                "fills his whole view."
+            ]
+        );
+
+        // **The case that tells a comma from a coincidence.** In the line
+        // above the comma happens to sit where an even cut would fall anyway,
+        // so it passes with the preference switched off — found by doing
+        // exactly that. Here the even cut is before "and", a fifth of the way
+        // past the comma, and only the preference picks the comma.
+        let uneven = "When he wakes, the room is quiet and the light is already fading.";
+        assert_eq!(uneven.chars().count(), 65);
+        assert_eq!(
+            texts(uneven, 52),
+            vec![
+                "When he wakes,",
+                "the room is quiet and the light is already fading."
+            ]
+        );
+
+        // And a comma is not worth a stub: two letters and a comma are not a
+        // cue, so this one is cut evenly instead.
+        let stub = "No, the room is quiet and the light is already fading out there.";
+        assert_eq!(stub.chars().count(), 64);
+        let cut = texts(stub, 62);
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        assert_ne!(cut[0], "No,", "{cut:?}");
+        assert!(cut[0].chars().count() >= 20, "{cut:?}");
+    }
+
+    /// The fewest pieces that fit, evenly — not halved and halved again. A
+    /// sixty-character sentence against a budget of twenty-eight is three
+    /// cues of twenty, where halving makes four of fifteen.
+    #[test]
+    fn a_sentence_with_no_comma_is_cut_into_the_fewest_even_pieces() {
+        let sentence = "one two three four five six seven eight nine ten eleven twelve";
+        assert_eq!(sentence.chars().count(), 62);
+        let c = cues(sentence, 60.0, 28);
+        assert_eq!(c.len(), 3, "{c:?}");
+        for cue in &c {
+            let length = cue.text.chars().count();
+            assert!((17..=24).contains(&length), "{length}: {c:?}");
+        }
+    }
+
+    /// Measured on the author's scene 016: joining a short piece *forwards*
+    /// put the last word of one sentence on screen with the first four of the
+    /// next — *"mortars. None of it even"*.
+    #[test]
+    fn a_fragment_joins_its_own_sentence_not_the_next_one() {
+        let c = cues(
+            "People fought back. Tanks, fighter jets, mortars. None of it even scratched them.",
+            4.92,
+            28,
+        );
+        let texts: Vec<&str> = c.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "People fought back.",
+                "Tanks, fighter jets, mortars.",
+                "None of it even",
+                "scratched them."
+            ]
+        );
+    }
+
+    /// A title, an initial and a trailing-off are not the end of a sentence,
+    /// so none of them is where a cue changes.
+    #[test]
+    fn a_title_an_initial_and_a_trailing_off_end_nothing() {
+        let c = cues(
+            "Mr. Kai met Dr. Lee at 3.5 km. Then J. K. left... and came back.",
+            12.0,
+            88,
+        );
+        let texts: Vec<&str> = c.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Mr. Kai met Dr. Lee at 3.5 km.",
+                "Then J. K. left... and came back."
+            ]
+        );
+        // A trailing-off that *is* followed by a new sentence does end one.
+        let c = cues("He waited... Nothing came of it at all.", 12.0, 88);
+        assert_eq!(c.len(), 2, "{c:?}");
+    }
+
+    /// A subtitle file, to the byte: a counter, a window with SubRip's comma,
+    /// the words, a blank line, and CRLF throughout.
+    #[test]
+    fn a_subtitle_file_is_subrip_to_the_byte() {
+        let lines = [
+            Line {
+                start: 0.0,
+                end: 1.66,
+                text: "Base City D Six.".to_owned(),
+            },
+            Line {
+                start: 1.66,
+                end: 3_723.5,
+                text: "The infirmary of Number Five High School.".to_owned(),
+            },
+        ];
+        assert_eq!(
+            srt(&lines),
+            "1\r\n00:00:00,000 --> 00:00:01,660\r\nBase City D Six.\r\n\r\n\
+             2\r\n00:00:01,660 --> 01:02:03,500\r\n\
+             The infirmary of Number Five High School.\r\n\r\n"
+        );
+        assert_eq!(srt(&[]), "");
+    }
+
+    /// A line that would show for no time is left out, and the counter does
+    /// not skip: `2` follows `1` whatever was dropped between them.
+    #[test]
+    fn a_line_with_no_time_or_no_words_is_left_out_of_the_file() {
+        let line = |start: f64, end: f64, text: &str| Line {
+            start,
+            end,
+            text: text.to_owned(),
+        };
+        let file = srt(&[
+            line(0.0, 1.0, "One."),
+            line(1.0, 1.000_4, "Gone in under a millisecond."),
+            line(1.0, 2.0, "   "),
+            line(2.0, 1.5, "Backwards."),
+            line(f64::NAN, 3.0, "Starts nowhere."),
+            line(2.0, f64::INFINITY, "Never ends."),
+            line(2.0, 3.0, "Two."),
+        ]);
+        assert_eq!(
+            file,
+            "1\r\n00:00:00,000 --> 00:00:01,000\r\nOne.\r\n\r\n\
+             2\r\n00:00:02,000 --> 00:00:03,000\r\nTwo.\r\n\r\n"
+        );
     }
 
     /// The cache key must move when the look moves and stand still otherwise

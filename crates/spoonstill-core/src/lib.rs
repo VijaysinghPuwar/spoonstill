@@ -27,6 +27,7 @@ pub mod motion;
 pub mod path_safety;
 pub mod project;
 pub mod remedy;
+pub mod speech;
 pub mod timing;
 
 pub use captions::{Cue, Placement, Rgba, SubtitleSpec, SubtitleTheme, ThemeStyle, Weight};

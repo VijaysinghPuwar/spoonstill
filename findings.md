@@ -261,6 +261,46 @@ the numbers.
 
 ---
 
+### F-24 · A joined film holds two audio packets a scene more than its timeline has room for
+
+Found 2026-11-29 while checking a 280-scene film's narration scene by scene:
+the film's own audio, decoded and cut at the scene boundaries, had scene 205's
+words in scene 206's slot.
+
+**Measured, on that film** (280 scenes, 43 076 frames, 1435.867 s of picture):
+
+| | |
+|---|---|
+| audio track, as the container states it | 1435.888 s — the picture plus one AAC frame, as §10c of `ffmpeg-findings.md` records |
+| AAC packets in the track | 67 720 — which is **1444.691 s** of sound at 1024 samples each |
+| a decode that plays every packet end to end (`ffmpeg -i film.mp4 -vn out.wav`) | **1444.691 s** — 8.8 s more than the picture, about 31 ms a scene |
+| a decode that puts each packet where its timestamp says (`-af aresample=async=1`) | 1435.905 s |
+| Apple's playback engine (`AVAssetReaderAudioMixOutput`) | **1435.888 s** |
+
+The cause is at every join. A segment's audio is its own AAC stream: it opens
+with a priming packet and closes on a partial one. Stream-copied into the film
+they are still there, squeezed into the timeline — the first join of a film
+made by v0.1.28 reads `3.968000 +0.000021`, `3.968021 +0.019979`, then the next
+scene's first real packet — but each still decodes to 1024 samples.
+
+**What this means, as far as it is known.** A player that follows the
+timestamps is in sync for the whole film, and both of the ones measured do. A
+player that plays every decoded sample one after another would hear the
+narration slip later by about 31 ms a scene — 8.8 s by the end of this film.
+**Which players do that is not measured**: not Windows' own, not a browser,
+not what an upload site does on its way in. v0.1.28 and v0.1.29 produce the
+same packets; nothing in v0.1.29 changes the join.
+
+**The fix it implies** is for the film's audio to be one stream rather than
+280 joined ones — encoded once at the join, from segments that carry it
+losslessly — which changes what a segment *is* (D-040) and what is in the
+segment cache (D-043). That is a decision, not a patch, so it is recorded here
+and not made.
+
+**§10c is not wrong, and it is not the whole of it.** It asked whether the
+*container's* extra frame accumulates past six segments, and it does not. What
+accumulates is not in the container's duration at all.
+
 ## 6. Windows — what is unknown, and exactly what to capture
 
 **Nothing in §0–§5 was measured on Windows.** Every number above is macOS
@@ -394,4 +434,5 @@ the row's finding from §1–§5 once its D-number exists.
 | F-21 | **done** | **D-153** | the motion seed is versioned; a reorder re-encodes nothing |
 | F-23 | **measured** | **D-154** | M3's goal is met by the cache; the database is an index |
 | F-11, F-18 | open | — | recorded as *no action* and *information*; nothing to do |
+| F-24 | **open** | — | two audio packets a scene beyond the timeline; in sync where timestamps are followed, unmeasured elsewhere |
 | F-W1 … F-W6 | **blocked — awaiting Windows data** | — | see §6 |

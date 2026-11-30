@@ -594,6 +594,175 @@ fn whole_wav(path: &Path) -> Result<(), String> {
     Err("has no sample data".into())
 }
 
+/// One loudness figure per [`spoonstill_core::speech::WINDOW_SECONDS`] of a
+/// normalized artifact, in dBFS — what `spoonstill_core::speech` reads the
+/// pauses out of (D-214).
+///
+/// Read straight out of the WAV rather than through an FFmpeg filter. The
+/// artifact is ours: [`normalize`] and [`silence`] wrote it, in one format,
+/// and a process per scene to learn what forty lines can read would put a
+/// spawn back on every scene of a warm re-render — the cost D-149 and D-184
+/// were about. Measured on the author's 280 narrations, 22.8 minutes of
+/// audio: 0.28 s to read all of them, one after another.
+///
+/// The channels are averaged before the level is taken. A narration is
+/// levelled as it was supplied, so a recording made on one channel of a
+/// stereo track reads 6 dB low here in every window alike — and the pauses
+/// are found *relative to the speech*, so nothing moves.
+///
+/// # Errors
+///
+/// [`MediaError::UnusableInput`] when the file is not the 16-bit PCM this
+/// module writes, and [`MediaError::Io`] when it cannot be read. Neither is
+/// tolerated into a silent answer: an artifact that cannot be read here is one
+/// FFmpeg is about to be handed.
+pub fn levels(path: &Path) -> Result<Vec<f32>, MediaError> {
+    use std::io::Read;
+
+    let unusable = |detail: String| MediaError::UnusableInput {
+        path: path.to_path_buf(),
+        detail,
+    };
+    let io = |source: std::io::Error| MediaError::Io {
+        doing: "reading a narration to find its pauses",
+        path: path.to_path_buf(),
+        source,
+    };
+
+    let (mut file, samples) = open_samples(path).map_err(unusable)?;
+    if samples.bits != 16 || samples.channels == 0 || samples.rate == 0 {
+        return Err(unusable(format!(
+            "is {}-bit audio on {} channels at {} Hz, and a normalized narration \
+             is 16-bit PCM",
+            samples.bits, samples.channels, samples.rate
+        )));
+    }
+
+    let channels = usize::from(samples.channels);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let window = ((f64::from(samples.rate) * spoonstill_core::speech::WINDOW_SECONDS).round()
+        as usize)
+        .max(1);
+    let frame = channels * 2;
+    #[allow(clippy::cast_possible_truncation)]
+    let frames = (samples.bytes / frame as u64) as usize;
+
+    let mut levels = Vec::with_capacity(frames / window + 1);
+    // A whole number of frames per read, so a frame never straddles two.
+    let mut buffer = vec![0u8; frame * 8192];
+    let mut left = frames;
+    let (mut energy, mut held) = (0.0f64, 0usize);
+    while left > 0 {
+        let want = left.min(8192) * frame;
+        file.read_exact(&mut buffer[..want]).map_err(io)?;
+        for one in buffer[..want].chunks_exact(frame) {
+            let mut sum = 0.0f64;
+            for sample in one.chunks_exact(2) {
+                sum += f64::from(i16::from_le_bytes([sample[0], sample[1]]));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let mono = sum / channels as f64;
+            energy += mono * mono;
+            held += 1;
+            if held == window {
+                levels.push(decibels(energy, held));
+                energy = 0.0;
+                held = 0;
+            }
+        }
+        left -= want / frame;
+    }
+    // The last window is rarely a whole one, and it is still part of the tail.
+    if held > 0 {
+        levels.push(decibels(energy, held));
+    }
+    Ok(levels)
+}
+
+/// The level of `count` samples whose squares sum to `energy`, in dBFS.
+///
+/// Floored far below anything audible rather than at negative infinity, so
+/// digital silence is a number that sorts and compares like any other.
+fn decibels(energy: f64, count: usize) -> f32 {
+    #[allow(clippy::cast_precision_loss)]
+    let rms = (energy / count as f64).sqrt();
+    #[allow(clippy::cast_possible_truncation)]
+    let level = (20.0 * (rms.max(1e-3) / 32768.0).log10()) as f32;
+    level
+}
+
+/// What a WAV's own header says about the samples it holds.
+struct Samples {
+    channels: u16,
+    rate: u32,
+    bits: u16,
+    /// Bytes of sample data, already bounded by the file's real length.
+    bytes: u64,
+}
+
+/// Open a WAV and leave the reader at its first sample.
+///
+/// The same walk [`whole_wav`] makes, for the same reason: FFmpeg writes a
+/// `LIST` chunk between `fmt ` and `data`, and nothing promises which chunks
+/// another build writes.
+fn open_samples(path: &Path) -> Result<(std::fs::File, Samples), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let unreadable = |e: std::io::Error| format!("cannot be read: {e}");
+    let mut file = std::fs::File::open(path).map_err(unreadable)?;
+    let length = file.metadata().map_err(unreadable)?.len();
+
+    let mut head = [0u8; 12];
+    if file.read_exact(&mut head).is_err() || &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return Err("is not a WAV file".into());
+    }
+
+    let mut format: Option<(u16, u16, u32, u16)> = None;
+    let mut at = 12u64;
+    let mut chunk = [0u8; 8];
+    while at + 8 <= length {
+        file.seek(SeekFrom::Start(at)).map_err(unreadable)?;
+        file.read_exact(&mut chunk).map_err(unreadable)?;
+        let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+        match &chunk[0..4] {
+            b"fmt " if size >= 16 => {
+                let mut body = [0u8; 16];
+                file.read_exact(&mut body).map_err(unreadable)?;
+                format = Some((
+                    u16::from_le_bytes([body[0], body[1]]),
+                    u16::from_le_bytes([body[2], body[3]]),
+                    u32::from_le_bytes([body[4], body[5], body[6], body[7]]),
+                    u16::from_le_bytes([body[14], body[15]]),
+                ));
+            }
+            b"data" => {
+                let Some((tag, channels, rate, bits)) = format else {
+                    return Err("has sample data before any format".into());
+                };
+                // 1 is integer PCM; 0xFFFE is the extensible form of the same.
+                if tag != 1 && tag != 0xFFFE {
+                    return Err(format!("holds audio in format {tag}, not PCM"));
+                }
+                return Ok((
+                    file,
+                    Samples {
+                        channels,
+                        rate,
+                        bits,
+                        // A file cut short keeps its header and loses its
+                        // tail (D-190): read what is there, not what it says.
+                        bytes: size.min(length - (at + 8)),
+                    },
+                ));
+            }
+            _ => {}
+        }
+        // Chunks are padded to an even length.
+        at += 8 + size + (size & 1);
+    }
+    Err("has no sample data".into())
+}
+
 /// Run one short FFmpeg invocation, cleaning up its temporary on failure.
 fn run(command: &FfmpegCommand, log: &dyn Diagnostics, temporary: &Path) -> Result<(), MediaError> {
     let child = command.spawn()?;
@@ -861,6 +1030,180 @@ mod tests {
         let answer = whole_wav(&path);
         let _ = std::fs::remove_dir_all(&dir);
         answer
+    }
+
+    // ------------------------------------------------------------- D-214
+
+    /// A `fmt ` chunk body for integer PCM.
+    fn format(tag: u16, channels: u16, rate: u32, bits: u16) -> Vec<u8> {
+        let block = channels * (bits / 8);
+        let mut body = Vec::with_capacity(16);
+        body.extend_from_slice(&tag.to_le_bytes());
+        body.extend_from_slice(&channels.to_le_bytes());
+        body.extend_from_slice(&rate.to_le_bytes());
+        body.extend_from_slice(&(rate * u32::from(block)).to_le_bytes());
+        body.extend_from_slice(&block.to_le_bytes());
+        body.extend_from_slice(&bits.to_le_bytes());
+        body
+    }
+
+    /// 16-bit stereo at 48 kHz: a 220 Hz tone of each `(seconds, left, right)`
+    /// amplitude in turn. Zero is silence.
+    fn voice(parts: &[(f64, f64, f64)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut n = 0u64;
+        for (seconds, left, right) in parts {
+            let frames = (seconds * 48_000.0).round() as u64;
+            for _ in 0..frames {
+                let wave = (n as f64 * 220.0 * std::f64::consts::TAU / 48_000.0).sin();
+                for amplitude in [left, right] {
+                    bytes.extend_from_slice(&((wave * amplitude) as i16).to_le_bytes());
+                }
+                n += 1;
+            }
+        }
+        bytes
+    }
+
+    /// The shape FFmpeg writes: `fmt `, an odd-length `LIST`, then `data`.
+    fn narration(samples: Vec<u8>) -> Vec<u8> {
+        let size = samples.len() as u32;
+        wav(&[
+            (b"fmt ", format(1, 2, 48_000, 16), 16),
+            (b"LIST", vec![0; 27], 27),
+            (b"data", samples, size),
+        ])
+    }
+
+    fn levels_of(bytes: &[u8]) -> Result<Vec<f32>, MediaError> {
+        let dir = std::env::temp_dir().join(format!(
+            "spoonstill-levels-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("a.wav");
+        std::fs::write(&path, bytes).expect("write");
+        let answer = levels(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        answer
+    }
+
+    /// One figure per hundredth of a second, loud where the voice is and at
+    /// the floor where it is not — and the pause is where it was put.
+    #[test]
+    fn a_narration_is_read_as_one_level_per_window() {
+        let levels = levels_of(&narration(voice(&[
+            (0.24, 0.0, 0.0),
+            (1.00, 8_000.0, 8_000.0),
+            (0.50, 0.0, 0.0),
+            (1.00, 8_000.0, 8_000.0),
+        ])))
+        .expect("a readable narration");
+        assert_eq!(levels.len(), 274);
+
+        // A sine of amplitude 8 000 is 8 000 / √2 RMS: −15.26 dBFS.
+        for window in [30usize, 100, 180, 250] {
+            assert!(
+                (levels[window] + 15.26).abs() < 0.3,
+                "window {window}: {} dBFS",
+                levels[window]
+            );
+        }
+        for window in [0usize, 23, 124, 173] {
+            assert!(
+                levels[window] < -140.0,
+                "window {window}: {}",
+                levels[window]
+            );
+        }
+
+        let speech = spoonstill_core::speech::Speech::find(&levels).expect("speech");
+        assert!((speech.onset - 0.24).abs() < 1e-9, "{speech:?}");
+        assert_eq!(speech.pauses.len(), 1, "{speech:?}");
+        assert!((speech.pauses[0].start - 1.24).abs() < 1e-9, "{speech:?}");
+        assert!((speech.pauses[0].end - 1.74).abs() < 1e-9, "{speech:?}");
+    }
+
+    /// The tail of a narration is rarely a whole window, and it is still tail.
+    #[test]
+    fn the_last_window_is_counted_even_when_it_is_not_a_whole_one() {
+        let levels = levels_of(&narration(voice(&[(0.105, 8_000.0, 8_000.0)]))).expect("levels");
+        assert_eq!(levels.len(), 11);
+        assert!((levels[10] + 15.26).abs() < 1.0, "{}", levels[10]);
+    }
+
+    /// A recording made on one channel of a stereo track reads half as loud in
+    /// every window alike — 6 dB — and since quiet is judged against the
+    /// speech, its pauses are exactly where the two-channel one's are.
+    #[test]
+    fn a_recording_on_one_channel_reads_quieter_and_pauses_in_the_same_places() {
+        let parts = |right: f64| {
+            [
+                (0.5, 8_000.0, right),
+                (0.3, 0.0, 0.0),
+                (0.5, 8_000.0, right),
+            ]
+        };
+        let both = levels_of(&narration(voice(&parts(8_000.0)))).expect("levels");
+        let one = levels_of(&narration(voice(&parts(0.0)))).expect("levels");
+        assert!(
+            (both[20] - one[20] - 6.02).abs() < 0.05,
+            "{} / {}",
+            both[20],
+            one[20]
+        );
+
+        let find = |levels: &[f32]| spoonstill_core::speech::Speech::find(levels).expect("speech");
+        assert_eq!(find(&both).pauses, find(&one).pauses);
+    }
+
+    /// What this module did not write is refused in a sentence, not misread:
+    /// 24-bit samples taken two bytes at a time would be noise with pauses in
+    /// it, and a film would be captioned on them.
+    #[test]
+    fn audio_that_is_not_sixteen_bit_pcm_is_refused_not_misread() {
+        let samples = || voice(&[(0.1, 8_000.0, 8_000.0)]);
+        let with_format = |body: Vec<u8>| {
+            let data = samples();
+            let size = data.len() as u32;
+            wav(&[(b"fmt ", body, 16), (b"data", data, size)])
+        };
+        for (what, bytes) in [
+            ("24-bit", with_format(format(1, 2, 48_000, 24))),
+            ("float", with_format(format(3, 2, 48_000, 32))),
+            ("no channels", with_format(format(1, 0, 48_000, 16))),
+            (
+                "not a wav",
+                b"ID3\x04 not a wav at all, however long it is".to_vec(),
+            ),
+            (
+                "no samples",
+                wav(&[(b"fmt ", format(1, 2, 48_000, 16), 16)]),
+            ),
+            ("samples before a format", {
+                let data = samples();
+                let size = data.len() as u32;
+                wav(&[(b"data", data, size)])
+            }),
+        ] {
+            let error = levels_of(&bytes).expect_err(what);
+            assert!(
+                matches!(error, MediaError::UnusableInput { .. }),
+                "{what}: {error}"
+            );
+        }
+    }
+
+    /// A file cut short keeps its header and loses its tail (D-190). What is
+    /// there is read; nothing past the end of the file is asked for.
+    #[test]
+    fn a_narration_cut_short_is_read_as_far_as_it_goes() {
+        let mut bytes = narration(voice(&[(1.0, 8_000.0, 8_000.0)]));
+        // Half a second of 16-bit stereo at 48 kHz.
+        bytes.truncate(bytes.len() - 96_000);
+        let levels = levels_of(&bytes).expect("what is there");
+        assert_eq!(levels.len(), 50);
     }
 
     /// FFmpeg's own shape — `fmt `, an odd-length `LIST`, then `data` — is

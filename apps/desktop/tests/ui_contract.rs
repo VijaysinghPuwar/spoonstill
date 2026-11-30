@@ -348,6 +348,65 @@ fn the_shape_and_size_boxes_reach_the_render() {
     );
 }
 
+/// D-214. The subtitle-file box *sends* what it says, and the terminal can ask
+/// for the same thing.
+///
+/// Two rules of this project in one place. A box that changes what is on the
+/// screen and not what is rendered is D-106's defect — and here it would be
+/// invisible twice over, because the thing it controls is a file somewhere
+/// else. And *if the CLI cannot do it, it does not exist*: a window that can
+/// save a `.srt` over a command line that cannot is a second product.
+#[test]
+fn the_subtitle_file_box_reaches_the_render_and_the_terminal_can_ask_too() {
+    let js = code_only(&read("app.js"));
+
+    let at = js
+        .find("\"render_project\"")
+        .expect("the page does not render at all");
+    let request = &js[at..js.len().min(at + 1600)];
+    assert!(
+        request.contains("subtitleFile:"),
+        "the render request carries no subtitleFile — choosing a subtitle file \
+         on the Subtitles screen would save nothing"
+    );
+    assert!(
+        js.contains("el(\"subs-file\").addEventListener"),
+        "subs-file has no listener, so the choice is forgotten when the project \
+         is opened again"
+    );
+    // Remembered with the other choices, and restored from them: written in
+    // two places — the saved choices and the request — and read back in one.
+    assert_eq!(
+        js.matches("subtitleFile: el(\"subs-file\").value === \"srt\"")
+            .count(),
+        2,
+        "the choice has to be both saved and sent, as what the box says"
+    );
+    assert!(
+        js.contains("saved.subtitleFile"),
+        "the choice is saved and never restored, so it is lost on every open"
+    );
+
+    let shell = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+        .expect("reading the shell");
+    assert!(
+        shell.contains("subtitle_file: Option<bool>") && shell.contains("subtitle_file,"),
+        "the shell does not take the choice, or takes it and drops it"
+    );
+
+    let cli = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/spoonstill-cli/src/main.rs"),
+    )
+    .expect("reading the CLI");
+    for needed in ["srt: bool", "no_srt: bool", "subtitle_file: match"] {
+        assert!(
+            cli.contains(needed),
+            "`still render` has no {needed} — the window can save a subtitle \
+             file the command line cannot"
+        );
+    }
+}
+
 /// The voice on the screen is the voice in the render request (D-166).
 ///
 /// These were two expressions of one rule, in two files. The Render summary
