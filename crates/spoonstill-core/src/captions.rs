@@ -239,13 +239,31 @@ pub enum SubtitleTheme {
     /// Heavy near-black on a white rounded tag that hugs a few words. The
     /// phone-editor look: reads over anything, covers little (D-208).
     Pill,
+    /// Heavy white capitals with a thick black edge, three words at a time,
+    /// and the word being said drawn yellow and a sixth bigger (D-220). The
+    /// short-form recap look; the one theme timed by the word rather than by
+    /// the cue. See [`SubtitleTheme::highlight`].
+    Karaoke,
+    /// One to three big words at a time, the group popping in from a little
+    /// too large, the word being said in yellow. Recap Forge's "Clean · Word
+    /// pop" (D-222).
+    Pop,
+    /// One line that builds word by word as it is said, each word popping in
+    /// and the newest in yellow. Recap Forge's "Clean · Word reveal" (D-222).
+    Reveal,
+    /// White capitals with no edge, the word being said on a bright purple
+    /// rounded box. Recap Forge's "Highlight Box", the CapCut look (D-222).
+    WordBox,
+    /// One line of white capitals with a dark-blue edge and a soft blue glow.
+    /// Recap Forge's "Story Glow", after the story-recap channels (D-222).
+    StoryGlow,
 }
 
 impl SubtitleTheme {
     /// Every theme, in the order a chooser should offer them.
     ///
     /// [`SubtitleTheme::Classic`] is first because it is the default.
-    pub const ALL: [SubtitleTheme; 10] = [
+    pub const ALL: [SubtitleTheme; 15] = [
         SubtitleTheme::Classic,
         SubtitleTheme::Boxed,
         SubtitleTheme::Band,
@@ -256,6 +274,11 @@ impl SubtitleTheme {
         SubtitleTheme::Bold,
         SubtitleTheme::Glow,
         SubtitleTheme::Pill,
+        SubtitleTheme::Karaoke,
+        SubtitleTheme::Pop,
+        SubtitleTheme::Reveal,
+        SubtitleTheme::WordBox,
+        SubtitleTheme::StoryGlow,
     ];
 
     /// The name in `project.yaml`, on the command line, and in the cache key.
@@ -272,6 +295,11 @@ impl SubtitleTheme {
             SubtitleTheme::Bold => "bold",
             SubtitleTheme::Glow => "glow",
             SubtitleTheme::Pill => "pill",
+            SubtitleTheme::Karaoke => "karaoke",
+            SubtitleTheme::Pop => "pop",
+            SubtitleTheme::Reveal => "reveal",
+            SubtitleTheme::WordBox => "wordbox",
+            SubtitleTheme::StoryGlow => "storyglow",
         }
     }
 
@@ -305,6 +333,21 @@ impl SubtitleTheme {
             }
             SubtitleTheme::Pill => {
                 "Heavy dark text on a white rounded tag, a few words at a time. Phone-editor look."
+            }
+            SubtitleTheme::Karaoke => {
+                "White capitals, three words at a time; the word being said turns yellow and grows."
+            }
+            SubtitleTheme::Pop => {
+                "One to three big words at a time, popping in; the word being said is yellow."
+            }
+            SubtitleTheme::Reveal => {
+                "One line that builds word by word as it is said; the newest word is yellow."
+            }
+            SubtitleTheme::WordBox => {
+                "White capitals; the word being said sits on a bright purple box. CapCut look."
+            }
+            SubtitleTheme::StoryGlow => {
+                "White capitals with a dark-blue edge and a soft blue glow, one line. Story recaps."
             }
         }
     }
@@ -555,8 +598,274 @@ impl SubtitleTheme {
                 max_lines: 1,
                 max_chars: 24,
             },
+            // Recap Forge's `karaoke` style, number for number (D-220): type at
+            // 0.068 of the frame, a black edge 0.14 of the type, a dark shadow,
+            // and a line whose middle sits 0.865 of the way down — which, for
+            // this type, is a margin of 0.085 below the box.
+            SubtitleTheme::Karaoke => ThemeStyle {
+                weight: Weight::Heavy,
+                size: 0.068,
+                line_spacing: 1.12,
+                fill: Rgba::new(255, 255, 255, 255),
+                outline: Rgba::new(0, 0, 0, 255),
+                outline_width: 0.14,
+                shadow: Rgba::new(0, 0, 0, 190),
+                shadow_offset: 0.06,
+                shadow_blur: 0.06,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.085,
+                max_width: 0.88,
+                max_lines: 1,
+                max_chars: 24,
+            },
+            // Recap Forge's clean trio and its two kept neighbours, number for
+            // number (D-222). Its `clean_word` draws an edge of 4% of the type
+            // (6% under a glow), a shadow of 150 alpha 6% down blurred 9%, and
+            // a glow blurred 18%; its lines sit with their baseline 0.905 of
+            // the way down, 0.895 for the big pop.
+            SubtitleTheme::Pop => ThemeStyle {
+                weight: Weight::Heavy,
+                size: 0.086,
+                line_spacing: 1.1,
+                fill: Rgba::new(255, 255, 255, 255),
+                outline: Rgba::new(0, 0, 0, 255),
+                outline_width: 0.04,
+                shadow: Rgba::new(0, 0, 0, 150),
+                shadow_offset: 0.06,
+                shadow_blur: 0.09,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.085,
+                max_width: 0.92,
+                max_lines: 1,
+                // Never used to cut it: a word-timed theme is cut by its
+                // highlight's budget, 14 here, Recap Forge's own.
+                max_chars: 20,
+            },
+            SubtitleTheme::Reveal => ThemeStyle {
+                weight: Weight::Heavy,
+                size: 0.060,
+                line_spacing: 1.1,
+                fill: Rgba::new(255, 255, 255, 255),
+                outline: Rgba::new(0, 0, 0, 255),
+                outline_width: 0.04,
+                shadow: Rgba::new(0, 0, 0, 150),
+                shadow_offset: 0.06,
+                shadow_blur: 0.09,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.080,
+                max_width: 0.92,
+                max_lines: 1,
+                max_chars: 40,
+            },
+            // Recap Forge's `box`: no edge at all, a dark shadow, and the box
+            // carrying the word being said.
+            SubtitleTheme::WordBox => ThemeStyle {
+                weight: Weight::Heavy,
+                size: 0.062,
+                line_spacing: 1.12,
+                fill: Rgba::new(255, 255, 255, 255),
+                outline: Rgba::NONE,
+                outline_width: 0.0,
+                shadow: Rgba::new(0, 0, 0, 200),
+                shadow_offset: 0.06,
+                shadow_blur: 0.06,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                padding_x: 0.18,
+                padding_y: 0.08,
+                radius: 0.22,
+                margin: 0.085,
+                max_width: 0.88,
+                max_lines: 1,
+                max_chars: 24,
+            },
+            SubtitleTheme::StoryGlow => ThemeStyle {
+                weight: Weight::Heavy,
+                size: 0.052,
+                line_spacing: 1.12,
+                fill: Rgba::new(255, 255, 255, 255),
+                outline: Rgba::new(10, 28, 92, 255),
+                outline_width: 0.06,
+                shadow: Rgba::new(40, 120, 255, 200),
+                shadow_offset: 0.0,
+                shadow_blur: 0.18,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.080,
+                max_width: 0.92,
+                max_lines: 1,
+                max_chars: 32,
+            },
         }
     }
+
+    /// How a theme timed by the word lights the word being said, or `None`
+    /// for a theme that shows a cue whole (D-220).
+    #[must_use]
+    pub const fn highlight(self) -> Option<Highlight> {
+        match self {
+            SubtitleTheme::Karaoke => Some(Highlight {
+                fill: Rgba::new(255, 214, 0, 255),
+                grow: 1.16,
+                words: 3,
+                chars: 24,
+                capitals: true,
+                pop_seconds: 0.12,
+                pop_from: 0.78,
+                bounce: true,
+                reveal: false,
+                boxed: None,
+            }),
+            // Recap Forge's `clean_pop_scale`: 115% down to 100% in 0.12 s,
+            // eased out, no bounce — a word that lands rather than springs.
+            SubtitleTheme::Pop => Some(Highlight {
+                fill: Rgba::new(255, 214, 10, 255),
+                grow: 1.0,
+                words: 3,
+                chars: 14,
+                capitals: false,
+                pop_seconds: 0.12,
+                pop_from: 1.15,
+                bounce: false,
+                reveal: false,
+                boxed: None,
+            }),
+            SubtitleTheme::Reveal => Some(Highlight {
+                fill: Rgba::new(255, 214, 10, 255),
+                grow: 1.0,
+                words: 12,
+                chars: 40,
+                capitals: false,
+                pop_seconds: 0.12,
+                pop_from: 1.15,
+                bounce: false,
+                reveal: true,
+                boxed: None,
+            }),
+            SubtitleTheme::WordBox => Some(Highlight {
+                fill: Rgba::new(255, 255, 255, 255),
+                grow: 1.0,
+                words: 4,
+                chars: 24,
+                capitals: true,
+                pop_seconds: 0.12,
+                pop_from: 0.78,
+                bounce: true,
+                reveal: false,
+                boxed: Some(Rgba::new(124, 58, 237, 255)),
+            }),
+            // Timed by the word for where its lines break and when they show,
+            // and lighting none: the line is one colour, as Recap Forge's
+            // "normal" clean mode draws it, and it does not pop.
+            SubtitleTheme::StoryGlow => Some(Highlight {
+                fill: Rgba::new(255, 255, 255, 255),
+                grow: 1.0,
+                words: 6,
+                chars: 32,
+                capitals: true,
+                pop_seconds: 0.0,
+                pop_from: 1.0,
+                bounce: false,
+                reveal: false,
+                boxed: None,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// How a word-timed theme draws the word being said (D-220).
+///
+/// The numbers are Recap Forge's, which the author tuned by eye on their own
+/// films: a cue of at most three words or twenty-four characters, the spoken
+/// word in a warm yellow at 116 percent, and each cue popping in from 78
+/// percent of its size over 0.12 s with a slight overshoot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Highlight {
+    /// The colour of the word being said.
+    pub fill: Rgba,
+    /// How much bigger the word being said is drawn than its neighbours.
+    pub grow: f64,
+    /// Most words in one cue.
+    pub words: usize,
+    /// Most characters in one cue, spaces included; a sentence's last word may
+    /// run four over rather than be left alone on the next.
+    pub chars: usize,
+    /// Whether the words are drawn in capitals.
+    pub capitals: bool,
+    /// How long a cue takes to reach its full size.
+    pub pop_seconds: f64,
+    /// The size it starts at, as a share of the full size.
+    pub pop_from: f64,
+    /// Whether the pop overshoots and settles (karaoke) or eases straight
+    /// down to size (Recap Forge's clean styles) (D-222).
+    pub bounce: bool,
+    /// Whether the words not yet said are hidden, so the line builds as it is
+    /// spoken — and the pop is each new word's, not the cue's (D-222).
+    pub reveal: bool,
+    /// A rounded box of this colour behind the word being said (D-222).
+    pub boxed: Option<Rgba>,
+}
+
+impl Highlight {
+    /// Whether the word being said looks any different from the rest — a
+    /// theme timed by the word may light none, and then one picture serves a
+    /// whole cue (D-222).
+    #[must_use]
+    pub fn lights(&self, base: Rgba) -> bool {
+        self.fill != base || self.grow > 1.0 || self.reveal || self.boxed.is_some()
+    }
+
+    /// The size of a cue `age` seconds after it appeared: from
+    /// [`Highlight::pop_from`] to 1 along an ease-out with a little overshoot,
+    /// and 1 from [`Highlight::pop_seconds`] on.
+    #[must_use]
+    pub fn pop(&self, age: f64) -> f64 {
+        // `NaN` compares as nothing, so it falls through to full size here.
+        let popping = age.is_finite() && age < self.pop_seconds && self.pop_seconds > 0.0;
+        if !popping {
+            return 1.0;
+        }
+        if !self.bounce {
+            // Recap Forge's `clean_pop_scale`: an ease-out cubic, no bounce.
+            let q = 1.0 - (1.0 - age.max(0.0) / self.pop_seconds).powi(3);
+            return self.pop_from + (1.0 - self.pop_from) * q;
+        }
+        // The standard "back" ease-out: overshoots to about 1.10 at 60% of
+        // the way and settles. Recap Forge's `ease("out_back", ...)`.
+        const C1: f64 = 1.701_58;
+        const C3: f64 = C1 + 1.0;
+        let x = (age / self.pop_seconds).max(0.0) - 1.0;
+        let eased = 1.0 + C3 * x * x * x + C1 * x * x;
+        self.pop_from + (1.0 - self.pop_from) * eased
+    }
+}
+
+/// One word of a caption and when it is said, in seconds from the start of
+/// the scene (D-220).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpokenWord {
+    /// The word as the operator wrote it, punctuation and all.
+    pub text: String,
+    /// When the voice starts it.
+    pub start: f64,
+    /// When the voice finishes it.
+    pub end: f64,
 }
 
 impl fmt::Display for SubtitleTheme {
@@ -625,6 +934,10 @@ pub struct Cue {
     pub start: f64,
     /// When it goes.
     pub end: f64,
+    /// Each word and when it is said, for a theme timed by the word
+    /// ([`SubtitleTheme::highlight`]); empty for every other theme, whose cues
+    /// are shown whole (D-220).
+    pub words: Vec<SpokenWord>,
 }
 
 impl Cue {
@@ -640,7 +953,8 @@ impl Cue {
 pub struct Timed {
     /// The cues, in order, tiling the narration.
     pub cues: Vec<Cue>,
-    /// How many of the changes between cues sit on a pause in the narration.
+    /// How many of the changes between cues sit on a pause in the narration —
+    /// or, from [`word_timed`], how many words were timed by hearing them.
     ///
     /// Counted for the log, so a film whose captions feel late can be told
     /// apart from one whose narration simply never pauses (D-151's rule: the
@@ -730,9 +1044,249 @@ pub fn timed(text: &str, seconds: f64, budget: usize, speech: Option<&Speech>) -
             text,
             start: window[0],
             end: window[1],
+            words: Vec::new(),
         })
         .collect();
     Timed { cues, on_pauses }
+}
+
+/// How long the last cue of a word-timed scene stays after its last word,
+/// in seconds — Recap Forge's, so a line is not snatched away mid-syllable.
+pub const LAST_WORD_HOLD: f64 = 0.15;
+
+/// Cut one scene's caption into cues timed by the word, for a theme that
+/// lights the word being said (D-220).
+///
+/// `heard` is when each word is said, from listening to the narration: one
+/// [`SpokenWord`] per whitespace-separated word, in order. Without it — the
+/// voice kit is not installed, or the caption is not in Latin letters — each
+/// word is placed by [`estimate_words`], which is good to about a tenth of a
+/// second where hearing is good to about four hundredths (D-220).
+///
+/// A cue is at most [`Highlight::words`] words, cut at punctuation the way
+/// Recap Forge cuts them ([`word_groups`]). It is on from its first word until
+/// the next cue's first word, so cues tile the speaking; the last one goes
+/// [`LAST_WORD_HOLD`] after its last word, or when the narration ends.
+#[must_use]
+pub fn word_timed(
+    text: &str,
+    seconds: f64,
+    highlight: &Highlight,
+    heard: Option<&[SpokenWord]>,
+    speech: Option<&Speech>,
+) -> Timed {
+    let words = normalize(text);
+    if words.is_empty() || !seconds.is_finite() || seconds <= 0.0 {
+        return Timed {
+            cues: Vec::new(),
+            on_pauses: 0,
+        };
+    }
+    let tokens: Vec<&str> = words.split(' ').collect();
+    let (mut times, counted) = match heard {
+        Some(heard) if heard.len() == tokens.len() => (
+            heard.iter().map(|word| (word.start, word.end)).collect(),
+            heard.len(),
+        ),
+        _ => estimate_words(&words, seconds, speech),
+    };
+    // Inside the narration, and never backwards: a recognizer can put two
+    // words on one instant, and a cue must not start before the one it follows.
+    let mut floor = 0.0_f64;
+    for time in &mut times {
+        let start = if time.0.is_finite() {
+            time.0.clamp(floor, seconds)
+        } else {
+            floor
+        };
+        let end = if time.1.is_finite() {
+            time.1.clamp(start, seconds)
+        } else {
+            start
+        };
+        *time = (start, end);
+        floor = start;
+    }
+
+    let groups = word_groups(&tokens, highlight.words, highlight.chars);
+    let mut cues = Vec::with_capacity(groups.len());
+    for (index, group) in groups.iter().enumerate() {
+        let start = times[group.start].0;
+        let end = match groups.get(index + 1) {
+            Some(next) => times[next.start].0,
+            None => (times[group.end - 1].1 + LAST_WORD_HOLD).min(seconds),
+        };
+        cues.push(Cue {
+            text: tokens[group.clone()].join(" "),
+            start,
+            end: end.max(start),
+            words: group
+                .clone()
+                .map(|at| SpokenWord {
+                    text: tokens[at].to_owned(),
+                    start: times[at].0,
+                    end: times[at].1,
+                })
+                .collect(),
+        });
+    }
+    Timed {
+        cues,
+        on_pauses: counted,
+    }
+}
+
+/// When each word is said, from nothing but the words and the pauses: each
+/// word's start and end as its share of the characters, placed between the
+/// pauses the punctuation was read with ([`edges_on_pauses`]'s first two
+/// steps, a word at a time). Also how many marks landed on a pause.
+///
+/// Measured on the author's narrations against what a speech recognizer heard
+/// (D-220): a word's start is off by 102 ms at the median and 260 ms at the
+/// ninetieth percentile. Good enough to follow; not good enough to sing along
+/// to, which is why [`word_timed`] prefers to be told.
+#[must_use]
+pub fn estimate_words(
+    words: &str,
+    seconds: f64,
+    speech: Option<&Speech>,
+) -> (Vec<(f64, f64)>, usize) {
+    let total = words.chars().map(spoken_weight).sum::<usize>().max(1);
+    let mut so_far = 0usize;
+    #[allow(clippy::cast_precision_loss)]
+    let said_by: Vec<f64> = words
+        .split(' ')
+        .enumerate()
+        .map(|(index, word)| {
+            so_far += word.chars().map(spoken_weight).sum::<usize>() + usize::from(index > 0);
+            so_far as f64 / total as f64
+        })
+        .collect();
+    let begun = |index: usize| if index == 0 { 0.0 } else { said_by[index - 1] };
+
+    let Some(speech) = speech else {
+        let times = (0..said_by.len())
+            .map(|index| (begun(index) * seconds, said_by[index] * seconds))
+            .collect();
+        return (times, 0);
+    };
+    let marks = marks_of(words, &said_by);
+    let pauses = usable_pauses(speech, seconds);
+    #[allow(clippy::cast_precision_loss)]
+    let reach = REACH_SECONDS
+        .max(REACH_SECONDS * (speech.offset - speech.onset) / (marks.len() + 1) as f64);
+    let at_marks = pauses_of_marks(&marks, &pauses, speech, reach);
+    let heard = heard_places(&marks, &at_marks, &pauses, speech);
+    let times = (0..said_by.len())
+        .map(|index| {
+            (
+                between(&heard, begun(index), seconds),
+                until(&heard, said_by[index], seconds),
+            )
+        })
+        .collect();
+    (times, at_marks.iter().flatten().count())
+}
+
+/// Words a cue should not end on: the next word belongs with them.
+const WEAK_ENDS: [&str; 28] = [
+    "a", "an", "the", "of", "to", "in", "at", "on", "and", "or", "but", "with", "for", "his",
+    "her", "their", "my", "your", "its", "from", "into", "as", "by", "that", "than", "was", "is",
+    "be",
+];
+
+/// Cut words into word-timed cues: Recap Forge's `group_tokens`, rule for
+/// rule (D-220).
+///
+/// At most `most` words or `chars` characters a cue — except that a word
+/// ending a sentence may join a full cue as one more word, four characters
+/// over, rather than stand alone. A comma or a full stop ends a cue of two
+/// words or more; a full stop ends even a cue of one. A cue that would end on
+/// "the" or "of" leaves that word to the next. A last cue of one word joins
+/// the one before it when it fits and that one does not end a sentence.
+#[must_use]
+pub fn word_groups(tokens: &[&str], most: usize, chars: usize) -> Vec<std::ops::Range<usize>> {
+    let most = most.max(1);
+    let width = |range: std::ops::Range<usize>| -> usize {
+        tokens[range.clone()]
+            .iter()
+            .map(|word| word.chars().count())
+            .sum::<usize>()
+            + range.len().saturating_sub(1)
+    };
+    let bare = |word: &str| -> String {
+        word.chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '\'' || *c == '-')
+            .collect::<String>()
+            .to_lowercase()
+    };
+    // Recap Forge's own tests, not [`ends_sentence`]'s: theirs ends a
+    // sentence on "A." where ours, built for "J. R. Tolkien", does not — and
+    // on the author's 280 captions that one rule was the only difference.
+    let last_mark = |word: &str| -> Option<char> {
+        let bare = word.strip_suffix(['"', '\'']).unwrap_or(word);
+        bare.chars().last()
+    };
+    let stops = |word: &str| matches!(last_mark(word), Some('.' | '!' | '?' | '…' | '।' | '॥'));
+    let pauses = |word: &str| stops(word) || matches!(last_mark(word), Some(',' | ';' | ':'));
+    let mut groups = Vec::new();
+    let mut from = 0usize;
+    for (index, word) in tokens.iter().enumerate() {
+        let held = index - from;
+        if held > 0 {
+            let with = width(from..index + 1);
+            let one_more = stops(word) && held < most + 1 && with <= chars + 4;
+            if (held >= most || with > chars) && !one_more {
+                let carry = held > 2 && WEAK_ENDS.contains(&bare(tokens[index - 1]).as_str());
+                let cut = if carry { index - 1 } else { index };
+                groups.push(from..cut);
+                from = cut;
+            }
+        }
+        if pauses(word) && (index + 1 - from >= 2 || stops(word)) {
+            groups.push(from..index + 1);
+            from = index + 1;
+        }
+    }
+    if from < tokens.len() {
+        groups.push(from..tokens.len());
+    }
+    if let [.., before, last] = groups.as_slice()
+        && last.len() == 1
+        && width(before.start..last.end) <= chars + 4
+        && !stops(tokens[before.end - 1])
+    {
+        let joined = before.start..last.end;
+        groups.truncate(groups.len() - 2);
+        groups.push(joined);
+    }
+    groups
+}
+
+/// The words of a word-timed cue as they are drawn: in capitals when the
+/// theme says so, without quotation marks around them, and without the
+/// comma or full stop after the last — marks a viewer does not need to read
+/// along. A word that is nothing but such marks is drawn as written, so the
+/// words drawn are always the words timed, one for one.
+#[must_use]
+pub fn drawn_words(words: &[&str], highlight: &Highlight) -> Vec<String> {
+    let last = words.len().saturating_sub(1);
+    words
+        .iter()
+        .enumerate()
+        .map(|(index, word)| {
+            let mut shown = word.trim_matches(['"', '\u{201c}', '\u{201d}']);
+            if index == last {
+                shown = shown.trim_end_matches(['.', ',', ';', ':']);
+            }
+            let shown = if shown.is_empty() { *word } else { shown };
+            if highlight.capitals {
+                shown.to_uppercase()
+            } else {
+                shown.to_owned()
+            }
+        })
+        .collect()
 }
 
 /// Collapse every run of whitespace to one space and trim the ends.
@@ -1061,12 +1615,7 @@ fn edges_on_pauses(
     speech: &Speech,
 ) -> (Vec<f64>, usize) {
     let cues = ends.len();
-    let pauses: Vec<Pause> = speech
-        .pauses
-        .iter()
-        .copied()
-        .filter(|pause| pause.start > 0.0 && pause.end < seconds && pause.end > pause.start)
-        .collect();
+    let pauses = usable_pauses(speech, seconds);
 
     // The punctuation first. A change that falls on a full stop or a comma
     // takes the pause that mark was read with, and which pause that is comes
@@ -1091,27 +1640,10 @@ fn edges_on_pauses(
     // share of the characters *of that phrase*, between the two nearest such
     // places, instead of by its share of the whole line: the same assumption
     // about pace, held over five words rather than fifty.
-    let mut heard: Vec<(f64, f64, f64)> = vec![(0.0, speech.onset, speech.onset)];
-    for (mark, pause) in marks.iter().zip(&at_marks) {
-        if let Some(pause) = pause {
-            heard.push((mark.share, pauses[*pause].start, pauses[*pause].end));
-        }
-    }
-    heard.push((1.0, speech.offset, speech.offset));
-    let between = |share: f64| -> f64 {
-        let after = heard
-            .partition_point(|place| place.0 <= share)
-            .clamp(1, heard.len() - 1);
-        let (from, _, resumes) = heard[after - 1];
-        let (to, stops, _) = heard[after];
-        if to <= from {
-            return resumes;
-        }
-        (resumes + (share - from) / (to - from) * (stops - resumes)).clamp(0.0, seconds)
-    };
+    let heard = heard_places(marks, &at_marks, &pauses, speech);
     let expected: Vec<f64> = shares[..cues - 1]
         .iter()
-        .map(|share| between(*share))
+        .map(|share| between(&heard, *share, seconds))
         .collect();
 
     // A change in the middle of a phrase may still have a breath of its own —
@@ -1164,6 +1696,64 @@ fn edges_on_pauses(
     }
     edges.push(seconds);
     (edges, on_pauses)
+}
+
+/// The pauses a change may be put on: inside the narration, and of some length.
+fn usable_pauses(speech: &Speech, seconds: f64) -> Vec<Pause> {
+    speech
+        .pauses
+        .iter()
+        .copied()
+        .filter(|pause| pause.start > 0.0 && pause.end < seconds && pause.end > pause.start)
+        .collect()
+}
+
+/// Every place the clock and the text are known to agree, as `(share said,
+/// voice stops, voice resumes)`: the start and the end of the speaking, and
+/// each mark that was heard on a pause.
+fn heard_places(
+    marks: &[Mark],
+    at_marks: &[Option<usize>],
+    pauses: &[Pause],
+    speech: &Speech,
+) -> Vec<(f64, f64, f64)> {
+    let mut heard: Vec<(f64, f64, f64)> = vec![(0.0, speech.onset, speech.onset)];
+    for (mark, pause) in marks.iter().zip(at_marks) {
+        if let Some(pause) = pause {
+            heard.push((mark.share, pauses[*pause].start, pauses[*pause].end));
+        }
+    }
+    heard.push((1.0, speech.offset, speech.offset));
+    heard
+}
+
+/// When `share` of the text has been said **and the voice has gone on**:
+/// placed by its share of the characters between the two nearest places in
+/// `heard`, and on a heard mark, the instant the voice resumes after it.
+fn between(heard: &[(f64, f64, f64)], share: f64, seconds: f64) -> f64 {
+    let after = heard
+        .partition_point(|place| place.0 <= share)
+        .clamp(1, heard.len() - 1);
+    let (from, _, resumes) = heard[after - 1];
+    let (to, stops, _) = heard[after];
+    if to <= from {
+        return resumes;
+    }
+    (resumes + (share - from) / (to - from) * (stops - resumes)).clamp(0.0, seconds)
+}
+
+/// As [`between`], except that on a heard mark it is the instant the voice
+/// **stops** there: when a word that ends on a full stop is finished.
+fn until(heard: &[(f64, f64, f64)], share: f64, seconds: f64) -> f64 {
+    let after = heard
+        .partition_point(|place| place.0 < share)
+        .clamp(1, heard.len() - 1);
+    let (from, _, resumes) = heard[after - 1];
+    let (to, stops, _) = heard[after];
+    if to <= from {
+        return stops;
+    }
+    (resumes + (share - from) / (to - from) * (stops - resumes)).clamp(0.0, seconds)
 }
 
 /// How much one character is to say, in characters.
@@ -1505,12 +2095,16 @@ impl SubtitleSpec {
         fields.push(format!("theme={}", self.theme.as_str()));
         fields.push(format!("place={}", self.placement.as_str()));
         for cue in &self.cues {
-            fields.push(format!(
-                "{:.3}>{:.3}:{}",
-                cue.start,
-                cue.end,
-                cue.text.as_str()
-            ));
+            let mut field = format!("{:.3}>{:.3}:{}", cue.start, cue.end, cue.text.as_str());
+            // When each word lights up is in the picture, so it is in the key —
+            // and only for a cue that has words, so no other key changes (D-220).
+            if !cue.words.is_empty() {
+                field.push_str("|w");
+                for word in &cue.words {
+                    field.push_str(&format!(",{:.3}", word.start));
+                }
+            }
+            fields.push(field);
         }
         fields
     }
@@ -2484,5 +3078,190 @@ mod tests {
     fn a_colour_prints_as_the_hex_a_key_can_hash() {
         assert_eq!(Rgba::new(255, 214, 10, 255).to_string(), "#ffd60aff");
         assert!(!Rgba::NONE.is_visible());
+    }
+
+    // --- word-timed captions (D-220) ------------------------------------------
+
+    fn karaoke() -> Highlight {
+        SubtitleTheme::Karaoke
+            .highlight()
+            .expect("karaoke lights its words")
+    }
+
+    fn group_sizes(text: &str) -> Vec<usize> {
+        let tokens: Vec<&str> = text.split(' ').collect();
+        word_groups(&tokens, 3, 24)
+            .iter()
+            .map(ExactSizeIterator::len)
+            .collect()
+    }
+
+    /// Recap Forge's `group_tokens` on the author's captions, sizes taken from
+    /// running it (all 280 of the Samir captions agree; these are the cases
+    /// that exercise each rule).
+    #[test]
+    fn words_are_grouped_exactly_as_recap_forge_groups_them() {
+        // A full stop ends a cue even of one word; a comma ends one of two.
+        // A sentence's last word joins a full cue rather than stand alone.
+        assert_eq!(
+            group_sizes("He dozed off for a second. And now he's here?"),
+            [3, 3, 4]
+        );
+        assert_eq!(group_sizes("A sharp pain hits his head."), [3, 3]);
+        // A cue does not end on "and": it goes on with the next.
+        assert_eq!(
+            group_sizes(
+                "Awakened people are split into six classes, F, E, D, C, B and A. Each class has ten layers, so sixty layers total."
+            ),
+            [3, 3, 2, 2, 4, 3, 2, 4]
+        );
+        // A lone last word joins the cue before it.
+        assert_eq!(group_sizes("Then everything went dark"), [4]);
+        assert!(word_groups(&[], 3, 24).is_empty());
+    }
+
+    /// The cues tile the speaking: each from its first word to the next one's
+    /// first, and the last a moment past its last word.
+    #[test]
+    fn heard_words_make_cues_that_tile_the_speaking() {
+        let text = "He dozed off for a second. And now he's here?";
+        // What base.en heard in Atlas reading it (D-220).
+        let starts = [0.0, 0.08, 0.48, 0.64, 0.88, 0.96, 1.76, 1.84, 2.10, 2.44];
+        let heard: Vec<SpokenWord> = text
+            .split(' ')
+            .zip(starts.iter().zip(starts.iter().skip(1).chain([&2.90])))
+            .map(|(word, (start, end))| SpokenWord {
+                text: word.to_owned(),
+                start: *start,
+                end: *end,
+            })
+            .collect();
+        let timed = word_timed(text, 3.5, &karaoke(), Some(&heard), None);
+        let windows: Vec<(f64, f64, &str)> = timed
+            .cues
+            .iter()
+            .map(|c| (c.start, c.end, c.text.as_str()))
+            .collect();
+        assert_eq!(
+            windows,
+            [
+                (0.0, 0.64, "He dozed off"),
+                (0.64, 1.76, "for a second."),
+                (1.76, 2.90 + LAST_WORD_HOLD, "And now he's here?"),
+            ]
+        );
+        assert_eq!(timed.on_pauses, 10, "every word was heard");
+        assert_eq!(timed.cues[1].words[2].start, 0.96);
+        // Never past the narration.
+        let short = word_timed(text, 2.5, &karaoke(), Some(&heard), None);
+        assert_eq!(short.cues.last().unwrap().end, 2.5);
+    }
+
+    /// Times a recognizer got backwards, or that run past the narration, are
+    /// put in order rather than trusted; a count that does not match the words
+    /// is not used at all.
+    #[test]
+    fn bad_word_times_are_mended_or_ignored() {
+        let text = "one two three four";
+        let word = |text: &str, start: f64| SpokenWord {
+            text: text.to_owned(),
+            start,
+            end: start + 0.2,
+        };
+        let crossed = [
+            word("one", 0.5),
+            word("two", 0.3),
+            word("three", f64::NAN),
+            word("four", 9.0),
+        ];
+        let timed = word_timed(text, 2.0, &karaoke(), Some(&crossed), None);
+        let starts: Vec<f64> = timed
+            .cues
+            .iter()
+            .flat_map(|c| c.words.iter().map(|w| w.start))
+            .collect();
+        assert_eq!(starts, [0.5, 0.5, 0.5, 2.0]);
+        let short = [word("one", 0.5)];
+        let estimated = word_timed(text, 2.0, &karaoke(), Some(&short), None);
+        assert_eq!(estimated.on_pauses, 0, "nothing was heard");
+        assert_eq!(
+            estimated.cues[0].words[0].start, 0.0,
+            "by share, from the start"
+        );
+    }
+
+    /// Without a recognizer the words are placed between the pauses: the first
+    /// word of a second sentence starts when the voice resumes after the
+    /// breath, and the word before it ends when the voice stopped.
+    #[test]
+    fn estimated_words_meet_the_pause_the_voice_made() {
+        let (times, on_pauses) = estimate_words(LINE_001, 3.96, Some(&scene_001()));
+        assert_eq!(on_pauses, 1);
+        assert_eq!(times[0].0, 0.24, "the first word starts with the voice");
+        assert!(
+            (times[3].1 - 1.21).abs() < 1e-9,
+            "\"Six.\" ends as the voice stops: {:?}",
+            times[3]
+        );
+        assert!(
+            (times[4].0 - 1.71).abs() < 1e-9,
+            "\"The\" starts as it resumes: {:?}",
+            times[4]
+        );
+        assert!((times.last().unwrap().1 - 3.60).abs() < 1e-9);
+        assert!(times.windows(2).all(|w| w[0].0 <= w[1].0), "{times:?}");
+    }
+
+    #[test]
+    fn a_cue_pops_in_from_smaller_with_a_slight_overshoot() {
+        let pop = karaoke();
+        assert!((pop.pop(0.0) - 0.78).abs() < 1e-9);
+        let frames: Vec<f64> = (0..5)
+            .map(|frame| pop.pop(f64::from(frame) / 30.0))
+            .collect();
+        // Recap Forge's own `0.78 + 0.22 * ease("out_back", age / 0.12)` at
+        // 30 fps, run in its own environment: 0.78, 0.9714, 1.0218, 1.0076, 1.
+        for (got, want) in frames.iter().zip([0.78, 0.9714, 1.0218, 1.0076, 1.0]) {
+            assert!((got - want).abs() < 0.001, "{frames:?}");
+        }
+        assert_eq!(pop.pop(0.5), 1.0);
+        assert_eq!(pop.pop(f64::NAN), 1.0);
+    }
+
+    #[test]
+    fn drawn_words_are_capitals_without_closing_marks_and_one_for_one() {
+        let drawn = drawn_words(&["\u{201c}Run,", "he", "said.\u{201d}"], &karaoke());
+        assert_eq!(drawn, ["RUN,", "HE", "SAID"]);
+        assert_eq!(drawn_words(&["\"", "..."], &karaoke()), ["\"", "..."]);
+    }
+
+    /// Word times reach the key only through a cue that has them, so every
+    /// other theme's key — and every segment already rendered — is unchanged.
+    #[test]
+    fn word_times_are_in_the_key_of_a_word_timed_cue_only() {
+        let plain = SubtitleSpec {
+            theme: SubtitleTheme::Classic,
+            placement: Placement::Bottom,
+            cues: cues("The tide came in.", 3.0, 80),
+        };
+        assert_eq!(plain.key_fields()[2], "0.000>3.000:The tide came in.");
+        let timed = word_timed("The tide came in.", 3.0, &karaoke(), None, None);
+        let spec = SubtitleSpec {
+            theme: SubtitleTheme::Karaoke,
+            placement: Placement::Bottom,
+            cues: timed.cues.clone(),
+        };
+        assert!(
+            spec.key_fields()[2].contains("|w,0.000,"),
+            "{:?}",
+            spec.key_fields()
+        );
+        let mut later = timed.cues;
+        later[0].words[1].start += 0.01;
+        let moved = SubtitleSpec {
+            cues: later,
+            ..spec.clone()
+        };
+        assert_ne!(spec.key_fields(), moved.key_fields());
     }
 }

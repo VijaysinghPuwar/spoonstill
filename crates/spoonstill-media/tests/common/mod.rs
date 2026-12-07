@@ -231,6 +231,50 @@ pub fn still(width: u32, height: u32) -> PathBuf {
     path
 }
 
+/// A black still with one white rectangle in its exact centre (D-220).
+///
+/// What the recap camera's punch is measured with: the rectangle's width on
+/// screen is the zoom, read off one row of pixels, so "the shot opens 10% too
+/// close" is a number a test can check rather than a look somebody judged.
+pub fn boxed_still(width: u32, height: u32, box_width: u32, box_height: u32) -> PathBuf {
+    let path = media_dir().join(format!(
+        "boxed-{width}x{height}-{box_width}x{box_height}.png"
+    ));
+    build_cached(&path, |temporary| {
+        let mut c = FfmpegCommand::new(tools().ffmpeg());
+        c.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .arg("-i")
+            .arg(format!(
+                "color=black:s={width}x{height},drawbox=x={}:y={}:w={box_width}:h={box_height}:color=white:t=fill",
+                (width - box_width) / 2,
+                (height - box_height) / 2,
+            ))
+            .args(["-frames:v", "1"])
+            .arg(temporary);
+        run(c);
+    });
+    path
+}
+
+/// The luma of one row of every frame of `video`, frame by frame.
+///
+/// Decoded to grey and written to a file beside the video rather than read
+/// from a pipe, because the one process boundary (D-011) hands back stderr.
+pub fn row_luma(video: &Path, width: u32, row: u32) -> Vec<Vec<u8>> {
+    let raw = video.with_extension("row.gray");
+    let mut c = FfmpegCommand::new(tools().ffmpeg());
+    c.args(["-hide_banner", "-loglevel", "error", "-y"])
+        .input(video)
+        .arg("-vf")
+        .arg(format!("format=gray,crop={width}:1:0:{row}"))
+        .args(["-f", "rawvideo"])
+        .arg(&raw);
+    run(c);
+    let bytes = std::fs::read(&raw).expect("the decoded row is readable");
+    let _ = std::fs::remove_file(&raw);
+    bytes.chunks(width as usize).map(<[u8]>::to_vec).collect()
+}
+
 /// The genuinely odd-dimension still that makes the D-033 test non-vacuous.
 ///
 /// `ffmpeg-findings.md` §8b: FFmpeg rounds to even at three independent points,

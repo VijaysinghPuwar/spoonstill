@@ -18,9 +18,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use spoonstill_core::captions::SubtitleSpec;
+use spoonstill_core::captions::{Highlight, SubtitleSpec, drawn_words};
 use spoonstill_core::diagnostics::{Diagnostics, Event};
-use spoonstill_core::{MotionSpec, OutputSpec, SAMPLE_RATE, build_filter, timing};
+use spoonstill_core::motion::final_frame_filter;
+use spoonstill_core::transition::{Transition, held_frame};
+use spoonstill_core::{MotionSpec, OutputSpec, SAMPLE_RATE, SourceGeometry, build_filter, timing};
 
 use crate::atomic::{ensure_parent, move_into_place, partial_path};
 use crate::caption;
@@ -99,6 +101,35 @@ pub struct SceneRequest {
     /// operator turn subtitles on, look, and turn them off again without
     /// re-rendering anything (D-043).
     pub subtitles: Option<SubtitleSpec>,
+    /// The cut into this scene, drawn over its first frames (D-221). `None`
+    /// is a plain cut, and leaves the graph exactly what it was before
+    /// transitions existed — which is what keeps every cached segment of a
+    /// film that never asked for one.
+    pub transition: Option<TransitionIn>,
+}
+
+/// How a scene is cut into (D-221).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransitionIn {
+    /// Which effect.
+    pub kind: Transition,
+    /// How many of the scene's first frames it takes.
+    pub frames: u32,
+    /// The outgoing scene, when the effect is drawn from its last frame.
+    pub previous: Option<PreviousShot>,
+}
+
+/// What the outgoing scene's last frame is made from: its still, how that
+/// measured, and its move — the frame is drawn again here rather than taken
+/// from the previous segment, so the two still render side by side.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviousShot {
+    /// The outgoing scene's still.
+    pub image: PathBuf,
+    /// How it measured, for the same square-pixel and cover-fit steps.
+    pub geometry: SourceGeometry,
+    /// Its move, whose end is the frame held.
+    pub motion: MotionSpec,
 }
 
 impl SceneRequest {
@@ -115,6 +146,7 @@ impl SceneRequest {
             scene_index: 0,
             encode: EncodeSettings::default(),
             subtitles: None,
+            transition: None,
         }
     }
 }
@@ -157,6 +189,234 @@ pub use crate::command::Cancel;
 /// reason it does (D-042): one directory, one filesystem, one thing to clean.
 struct Captions {
     bands: Vec<Band>,
+    /// A word-timed theme's whole scene, as one stream (D-220). When there
+    /// is one there are no bands.
+    track: Option<Track>,
+}
+
+/// Every moment of a scene's word-timed captions — each change of lit word,
+/// each frame of a cue popping in, each gap — as the frames of one `rawvideo`
+/// stream, and the frame of the scene each is shown from (D-220).
+///
+/// **One input and one `overlay` however many words**, where a band per
+/// moment would be a hundred inputs for a long scene. Every picture is the
+/// same size — the smallest box holding all of them — because a raw stream's
+/// frames are; `setpts` moves each to the frame it belongs on, and `overlay`
+/// holds it until the next arrives.
+struct Track {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    /// The scene frame each picture is shown from, strictly increasing, the
+    /// first always 0.
+    from: Vec<u64>,
+}
+
+/// What one moment of a word-timed scene draws: the cue, its lit word, and
+/// its size while popping in (as bits, so a moment can be compared and
+/// hashed). `None` is nothing at all.
+type Moment = Option<(usize, Option<usize>, u64)>;
+
+impl Track {
+    /// Work out every moment, draw each different one once, and write the
+    /// stream beside `temporary`. `None` when nothing in the scene is shown.
+    fn write(
+        spec: &SubtitleSpec,
+        highlight: &Highlight,
+        output: OutputSpec,
+        temporary: &Path,
+    ) -> Result<Option<Track>, MediaError> {
+        let fps = output.fps();
+        let moments = moments(spec, highlight, fps);
+        if moments.iter().all(|(_, moment)| moment.is_none()) {
+            return Ok(None);
+        }
+
+        let mut drawn: std::collections::HashMap<(usize, Option<usize>, u64), caption::WordsImage> =
+            std::collections::HashMap::new();
+        for (_, moment) in &moments {
+            let Some((cue, lit, scale)) = *moment else {
+                continue;
+            };
+            drawn.entry((cue, lit, scale)).or_insert_with(|| {
+                let cue = &spec.cues[cue];
+                let written: Vec<&str> = if cue.words.is_empty() {
+                    cue.text.split_whitespace().collect()
+                } else {
+                    cue.words.iter().map(|word| word.text.as_str()).collect()
+                };
+                caption::render_words(
+                    &drawn_words(&written, highlight),
+                    lit,
+                    f64::from_bits(scale),
+                    spec.theme,
+                    spec.placement,
+                    output,
+                )
+            });
+        }
+
+        // The smallest box on the frame that holds every picture.
+        let (frame_w, frame_h) = (i64::from(output.width()), i64::from(output.height()));
+        let left = drawn
+            .values()
+            .map(|image| image.x)
+            .min()
+            .unwrap_or(0)
+            .clamp(0, frame_w);
+        let top = drawn
+            .values()
+            .map(|image| image.y)
+            .min()
+            .unwrap_or(0)
+            .clamp(0, frame_h);
+        let right = drawn
+            .values()
+            .map(|image| image.x + i64::from(image.canvas.width()))
+            .max()
+            .unwrap_or(0)
+            .clamp(left, frame_w);
+        let bottom = drawn
+            .values()
+            .map(|image| image.y + i64::from(image.canvas.height()))
+            .max()
+            .unwrap_or(0)
+            .clamp(top, frame_h);
+        if right <= left || bottom <= top {
+            return Ok(None);
+        }
+        let (width, height) = ((right - left) as usize, (bottom - top) as usize);
+
+        let path = temporary.with_extension("words.rgba");
+        let failed = |source| MediaError::Io {
+            doing: "writing the word-timed subtitles",
+            path: path.clone(),
+            source,
+        };
+        let file = std::fs::File::create(&path).map_err(failed)?;
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+        let mut picture = vec![0u8; width * height * 4];
+        for (_, moment) in &moments {
+            picture.fill(0);
+            if let Some(key) = moment {
+                let image = &drawn[key];
+                let (w, h) = (image.canvas.width() as i64, image.canvas.height() as i64);
+                let bytes = image.canvas.bytes();
+                for row in 0..h {
+                    let y = image.y + row - top;
+                    if !(0..height as i64).contains(&y) {
+                        continue;
+                    }
+                    let from_x = (left - image.x).clamp(0, w);
+                    let to_x = (right - image.x).clamp(0, w);
+                    if to_x <= from_x {
+                        continue;
+                    }
+                    let source = ((row * w + from_x) * 4) as usize..((row * w + to_x) * 4) as usize;
+                    let at = ((y as usize * width) + (image.x + from_x - left) as usize) * 4;
+                    picture[at..at + source.len()].copy_from_slice(&bytes[source]);
+                }
+            }
+            std::io::Write::write_all(&mut out, &picture).map_err(failed)?;
+        }
+        std::io::Write::flush(&mut out).map_err(failed)?;
+
+        Ok(Some(Track {
+            path,
+            width: width as u32,
+            height: height as u32,
+            x: left as u32,
+            y: top as u32,
+            from: moments.iter().map(|(frame, _)| *frame).collect(),
+        }))
+    }
+
+    /// The `setpts` expression that puts picture `N` on its frame: a sum of
+    /// steps, `F0 + (N>=1)*(F1-F0) + ...`, in the stream's own time base of
+    /// one frame.
+    fn timestamps(&self) -> String {
+        let mut expression = self.from.first().copied().unwrap_or(0).to_string();
+        for (index, pair) in self.from.windows(2).enumerate() {
+            expression.push_str(&format!("+gte(N,{})*{}", index + 1, pair[1] - pair[0]));
+        }
+        expression
+    }
+}
+
+/// Every moment of a word-timed scene, in frames: from which frame on each
+/// thing is drawn (D-220).
+///
+/// A cue is drawn from its first frame to the frame before its end. Inside it
+/// the picture changes on each frame of its pop and on the first frame of each
+/// word, and the lit word is the last one whose first frame has come. Frames
+/// are counted by [`first_frame_at`], the rule every other cue's window uses,
+/// so a word lights on the same frame a cue of its own would appear on.
+fn moments(spec: &SubtitleSpec, highlight: &Highlight, fps: u32) -> Vec<(u64, Moment)> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pop_frames = (highlight.pop_seconds * f64::from(fps)).ceil().max(0.0) as u64;
+    let mut moments: Vec<(u64, Moment)> = vec![(0, None)];
+    let lights = highlight.lights(spec.theme.style().fill);
+    for (index, cue) in spec.cues.iter().enumerate() {
+        let first = first_frame_at(cue.start, fps);
+        let end = first_frame_at(cue.end, fps);
+        if end <= first {
+            continue;
+        }
+        // A theme that lights no word draws one picture a cue (D-222).
+        let lit_from: Vec<u64> = if lights {
+            cue.words
+                .iter()
+                .map(|word| first_frame_at(word.start, fps).max(first))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut changes: Vec<u64> = (first..first + pop_frames).collect();
+        changes.push(first);
+        changes.extend(lit_from.iter().copied());
+        // A revealing line pops each word as it arrives, not the cue.
+        if highlight.reveal {
+            for from in &lit_from {
+                changes.extend(*from..*from + pop_frames);
+            }
+        }
+        changes.retain(|frame| (first..end).contains(frame));
+        changes.sort_unstable();
+        changes.dedup();
+        for frame in changes {
+            let lit = (!lit_from.is_empty()).then(|| {
+                lit_from
+                    .iter()
+                    .rposition(|from| *from <= frame)
+                    .unwrap_or(0)
+            });
+            let since = match (highlight.reveal, lit) {
+                (true, Some(newest)) => lit_from[newest],
+                _ => first,
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let age = (frame - since) as f64 / f64::from(fps);
+            moments.push((frame, Some((index, lit, highlight.pop(age).to_bits()))));
+        }
+        moments.push((end, None));
+    }
+    // A later moment on the same frame replaces an earlier one — a cue's end
+    // is the next one's start — and a moment that draws what is already
+    // there is no change.
+    let mut kept: Vec<(u64, Moment)> = Vec::with_capacity(moments.len());
+    for (frame, moment) in moments {
+        if let Some(last) = kept.last_mut()
+            && last.0 == frame
+        {
+            last.1 = moment;
+        } else {
+            kept.push((frame, moment));
+        }
+    }
+    kept.dedup_by(|later, earlier| later.1 == earlier.1);
+    kept
 }
 
 /// One cue: where its pixels are, how big they are, and when it is on screen.
@@ -174,6 +434,9 @@ impl Drop for Captions {
         for band in &self.bands {
             let _ = std::fs::remove_file(&band.path);
         }
+        if let Some(track) = &self.track {
+            let _ = std::fs::remove_file(&track.path);
+        }
     }
 }
 
@@ -187,10 +450,23 @@ impl Captions {
         output: OutputSpec,
         temporary: &Path,
     ) -> Result<Captions, MediaError> {
-        let mut captions = Captions { bands: Vec::new() };
+        let mut captions = Captions {
+            bands: Vec::new(),
+            track: None,
+        };
         let Some(spec) = spec else {
             return Ok(captions);
         };
+        if let Some(highlight) = spec.theme.highlight() {
+            // The file is created before anything can fail inside `write`, so
+            // a failure leaves a partial track for `Drop` to find: hold the
+            // path first.
+            captions.track =
+                Track::write(spec, &highlight, output, temporary).inspect_err(|_| {
+                    let _ = std::fs::remove_file(temporary.with_extension("words.rgba"));
+                })?;
+            return Ok(captions);
+        }
 
         // **A file per cue, and the write is not where the time goes.** Read by
         // an outside audit as "a high volume of small file writes" wanting a
@@ -233,7 +509,7 @@ impl Captions {
     }
 
     fn is_empty(&self) -> bool {
-        self.bands.is_empty()
+        self.bands.is_empty() && self.track.is_none()
     }
 
     /// The overlay half of the filter graph, chained onto `input`.
@@ -262,6 +538,15 @@ impl Captions {
     /// on a pause starts on a hundredth of a second, and at 30 fps one in ten
     /// of those is a frame's own time.
     fn graph(&self, first_input: usize, fps: u32) -> String {
+        if let Some(track) = &self.track {
+            // The quotes are FFmpeg's, for the commas inside `gte(N,...)`.
+            return format!(
+                "[{first_input}:v]setpts='{steps}'[words];[vbase][words]overlay=x={x}:y={y}:eof_action=repeat[v];",
+                steps = track.timestamps(),
+                x = track.x,
+                y = track.y,
+            );
+        }
         let mut graph = String::new();
         for (index, band) in self.bands.iter().enumerate() {
             let from = if index == 0 {
@@ -388,8 +673,16 @@ fn render_scene_inner(
     // The resolved scene, written down before anything expensive happens. When
     // a render is wrong rather than failed, this is the record that says
     // whether the wrongness entered at measurement or at encoding.
+    let mut resolved = Event::info("render", "scene resolved");
+    // D-221: which cut opens the scene, and over how many frames.
+    if let Some(cut) = &request.transition {
+        resolved = resolved.with(
+            "transition",
+            format!("{}/{}", cut.kind.as_str(), cut.frames),
+        );
+    }
     log.record(
-        &Event::info("render", "scene resolved")
+        &resolved
             .with("scene_index", request.scene_index.to_string())
             .with("image", request.image.display().to_string())
             .with("source", format!("{}x{}", source.width(), source.height()))
@@ -422,11 +715,23 @@ fn render_scene_inner(
     // binding drops, on every path out of this function.
     let captions = Captions::write(request.subtitles.as_ref(), request.output, &temporary)?;
     if !captions.is_empty() {
-        log.record(
-            &Event::info("render", "subtitles drawn")
-                .with("scene_index", request.scene_index.to_string())
-                .with("cues", captions.bands.len().to_string()),
-        );
+        // Every cue the scene shows. A word-timed theme draws none of them as
+        // a band, so counting bands logged `cues=0` for a scene that had its
+        // captions (D-220); its pictures are counted on their own.
+        let mut event = Event::info("render", "subtitles drawn")
+            .with("scene_index", request.scene_index.to_string())
+            .with(
+                "cues",
+                request
+                    .subtitles
+                    .as_ref()
+                    .map_or(0, |spec| spec.cues.len())
+                    .to_string(),
+            );
+        if let Some(track) = &captions.track {
+            event = event.with("word_pictures", track.from.len().to_string());
+        }
+        log.record(&event);
     }
 
     let result = run_ffmpeg(
@@ -467,6 +772,44 @@ fn render_scene_inner(
     })
 }
 
+/// A transition's part of the graph, and the still it reads.
+struct Cut<'a> {
+    graph: String,
+    previous: Option<&'a Path>,
+}
+
+/// The filter text for the cut into this scene, from the camera's `[cam]` into
+/// `out`, or `None` when the scene simply starts (D-221).
+fn transition_graph<'a>(request: &'a SceneRequest, out: &str) -> Option<Cut<'a>> {
+    let transition = request.transition.as_ref()?;
+    let output = request.output;
+    let previous = transition
+        .previous
+        .as_ref()
+        .filter(|_| transition.kind.needs_previous());
+    let held = previous.map(|shot| {
+        held_frame(
+            2,
+            &final_frame_filter(shot.geometry, output, shot.motion),
+            transition.frames,
+            output.fps(),
+            "old",
+        )
+    });
+    let drawn = transition.kind.graph(
+        transition.frames,
+        output.fps(),
+        output.height(),
+        "cam",
+        previous.map(|_| "old"),
+        out,
+    )?;
+    Some(Cut {
+        graph: format!("{}{drawn}", held.unwrap_or_default()),
+        previous: previous.map(|shot| shot.image.as_path()),
+    })
+}
+
 /// Build and run the FFmpeg invocation. Argument vectors only.
 #[allow(clippy::too_many_arguments)]
 fn run_ffmpeg(
@@ -500,13 +843,28 @@ fn run_ffmpeg(
     //
     // With no cues this is byte-identical to the graph a project without
     // subtitles produces, which is what makes the cache key honest.
-    let graph = if captions.is_empty() {
-        format!("[0:v]{filter}[v];{audio_chain}")
+    //
+    // D-221: a transition goes between the two — after the camera, under the
+    // words — and the outgoing still, when it needs one, is input 2.
+    let video_out = if captions.is_empty() { "v" } else { "vbase" };
+    let cut = transition_graph(request, video_out);
+    let first_caption = if cut.as_ref().is_some_and(|c| c.previous.is_some()) {
+        3
     } else {
-        // 0 is the still and 1 is the narration, so the bands start at 2.
+        2
+    };
+    let camera = match &cut {
+        Some(cut) => format!("[0:v]{filter}[cam];{}", cut.graph),
+        None => format!("[0:v]{filter}[{video_out}];"),
+    };
+    let graph = if captions.is_empty() {
+        format!("{camera}{audio_chain}")
+    } else {
+        // 0 is the still and 1 is the narration, so the bands start at 2 —
+        // or at 3, after a transition's outgoing still.
         format!(
-            "[0:v]{filter}[vbase];{overlays}{audio_chain}",
-            overlays = captions.graph(2, fps)
+            "{camera}{overlays}{audio_chain}",
+            overlays = captions.graph(first_caption, fps)
         )
     };
 
@@ -518,6 +876,11 @@ fn run_ffmpeg(
         // nothing in this function can add that flag.
         .input(&request.image)
         .input(&request.audio);
+    // The outgoing still: one picture, decoded once and held by the `loop`
+    // filter — no `-loop` here either (D-030).
+    if let Some(previous) = cut.as_ref().and_then(|c| c.previous.as_ref()) {
+        command.input(previous);
+    }
 
     // One `rawvideo` input per cue. Raw rather than an encoded image because
     // it needs no decoder to be present and no alpha-capable codec to be
@@ -531,6 +894,17 @@ fn run_ffmpeg(
             .arg("-framerate")
             .arg(fps.to_string())
             .input(&band.path);
+    }
+    // The word-timed track: at the scene's own rate, so its time base is one
+    // frame and `setpts` speaks in frames (D-220).
+    if let Some(track) = &captions.track {
+        command
+            .args(["-f", "rawvideo", "-pixel_format", "rgba"])
+            .arg("-video_size")
+            .arg(format!("{}x{}", track.width, track.height))
+            .arg("-framerate")
+            .arg(fps.to_string())
+            .input(&track.path);
     }
 
     command
@@ -757,6 +1131,7 @@ mod tests {
                     end: 3.0,
                 },
             ],
+            track: None,
         };
         let graph = captions.graph(2, 30);
 
@@ -808,6 +1183,7 @@ mod tests {
                     end: 4.25,
                 },
             ],
+            track: None,
         };
         let graph = captions.graph(2, 30);
 
@@ -875,7 +1251,10 @@ mod tests {
     /// byte-identical to one rendered before this feature existed.
     #[test]
     fn no_cues_is_no_overlay_chain() {
-        let captions = Captions { bands: Vec::new() };
+        let captions = Captions {
+            bands: Vec::new(),
+            track: None,
+        };
         assert!(captions.is_empty());
         assert_eq!(captions.graph(2, 30), "");
     }

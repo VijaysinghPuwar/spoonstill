@@ -43,9 +43,11 @@ use std::sync::{Arc, Mutex};
 use spoonstill_core::captions::{self, Cue, Placement, SubtitleSpec, SubtitleTheme};
 use spoonstill_core::diagnostics::{Diagnostics, Event};
 use spoonstill_core::project::{MotionRequest, Problem, ProblemKind};
-use spoonstill_core::{Aspect, MotionSpec, OutputSpec, STATE_DIR, hash, timing};
+use spoonstill_core::shot::{self, Shot, ShotInput};
+use spoonstill_core::transition::{self, Transition};
+use spoonstill_core::{Aspect, Camera, MotionSpec, OutputSpec, STATE_DIR, hash, timing};
 use spoonstill_media::hardware::VideoEncoder;
-use spoonstill_media::scene::{Cancel, EncodeSettings, SceneRequest};
+use spoonstill_media::scene::{Cancel, EncodeSettings, PreviousShot, SceneRequest, TransitionIn};
 use spoonstill_media::{MediaError, Tools, concat, profile};
 
 use crate::audio::{AudioCache, AudioError, ResolvedAudio};
@@ -117,6 +119,10 @@ pub struct RenderProjectOptions {
     /// collides with words already in the artwork is a fact about *these*
     /// photographs, and the answer can change between one batch and the next.
     pub subtitle_placement: Option<Placement>,
+    /// How the camera cuts and moves, for this run (D-220). `None` means
+    /// whatever `project.yaml` says, which is [`Camera::Classic`] unless it
+    /// says `camera: recap`.
+    pub camera: Option<Camera>,
     /// Save the film's subtitles as a `.srt` beside it, for this run (D-214).
     ///
     /// Independent of [`Self::subtitles`]: the file is what an upload form
@@ -189,6 +195,7 @@ impl RenderProjectOptions {
             subtitles: None,
             subtitle_theme: None,
             subtitle_placement: None,
+            camera: None,
             subtitle_file: None,
             keep_cache: false,
             aspect: None,
@@ -665,6 +672,23 @@ pub fn render_project(
                 ),
             )
             .with("worker_memory", capacity::gigabytes(capacity.per_worker))
+            // The look of this run, overrides included, so a log can say what
+            // a film was asked to be (D-220).
+            .with(
+                "camera",
+                options.camera.unwrap_or(project.settings.camera).as_str(),
+            )
+            .with(
+                "subtitles",
+                if options.subtitles.unwrap_or(project.settings.subtitles) {
+                    options
+                        .subtitle_theme
+                        .unwrap_or(project.settings.subtitle_theme)
+                        .as_str()
+                } else {
+                    "none"
+                },
+            )
             .with(
                 "encoder",
                 options
@@ -716,6 +740,12 @@ pub fn render_project(
     // it under progress output (D-167).
     if let Some(detail) = unchosen_voice_warning(&project) {
         sink.record(&Event::warn("render", "no voice chosen").with("detail", detail.clone()));
+        on_event(FilmEvent::Warned { detail });
+    }
+    if let Some(detail) = word_timing_warning(options, &project) {
+        sink.record(
+            &Event::warn("render", "words timed by estimate").with("detail", detail.clone()),
+        );
         on_event(FilmEvent::Warned { detail });
     }
 
@@ -1490,6 +1520,16 @@ fn resolve_and_render(
     let occurrences = occurrences_of(project);
 
     let image_hashes = ImageHashes::default();
+    let cuts = plan_cuts(
+        project,
+        options,
+        &project_id,
+        &occurrences,
+        &image_hashes,
+        tools,
+        cancel,
+        log,
+    );
     // Scenes whose narration needs no voice service go first (D-199): a
     // recording, silence, or a line already in the speech cache. Otherwise a
     // few lines the service is throttling occupy every audio worker and the
@@ -1544,6 +1584,8 @@ fn resolve_and_render(
                 output,
                 encode,
                 &image_hashes,
+                cuts.as_ref(),
+                cancel,
                 log,
             )
             .and_then(|plan| render_one(tools, &plan, cancel, log));
@@ -1702,6 +1744,8 @@ fn plan_scene(
     output: OutputSpec,
     encode: &EncodeSettings,
     image_hashes: &ImageHashes,
+    cuts: Option<&Cuts>,
+    cancel: &Cancel,
     log: &dyn Diagnostics,
 ) -> Result<Plan, MediaError> {
     let narration = audio.duration;
@@ -1712,15 +1756,27 @@ fn plan_scene(
     let content = image_hashes.of(&scene.image, spoonstill_media::scene::hash_file)?;
 
     let index32 = u32::try_from(index).unwrap_or(u32::MAX);
-    let motion = motion_for(
+    let mut motion = motion_for(
         &scene.spec.motion,
         project_id,
         index32,
         occurrence,
         &content,
         project,
+        options.camera.unwrap_or(project.settings.camera),
     );
-    let captions = captions_for(project, options, scene, audio, index32, log)?;
+    // D-221: with the cuts planned, only a punch cut punches. D-223: a
+    // picture with a thought bubble moves to it.
+    let transition = match cuts {
+        Some(cuts) => {
+            motion.shot = cuts.shots.get(index).copied();
+            let cut = cuts.for_scene(index, project, project_id, image_hashes, frames, output)?;
+            motion.punch_in = cut.as_ref().is_some_and(|(cut, _)| cut.kind.punches());
+            cut
+        }
+        None => None,
+    };
+    let captions = captions_for(project, options, scene, audio, index32, cancel, log)?;
     // Burned in or not is one decision and the file is another: a scene's
     // words reach the picture only when subtitles are on, and the cache key
     // only when they reach the picture. Asking for the file alone therefore
@@ -1735,6 +1791,7 @@ fn plan_scene(
         output,
         encode,
         subtitles.as_ref(),
+        transition.as_ref().map(|(_, key)| key.as_str()),
     );
 
     Ok(Plan {
@@ -1755,6 +1812,7 @@ fn plan_scene(
             scene_index: index32,
             encode: encode.clone(),
             subtitles,
+            transition: transition.map(|(cut, _)| cut),
         },
         frames,
         captions: if wants_subtitle_file(project, options) {
@@ -1763,6 +1821,288 @@ fn plan_scene(
             Vec::new()
         },
     })
+}
+
+/// The film's cuts, planned before any scene renders (D-221).
+///
+/// Planned for the whole film at once because Recap Forge's rules look back:
+/// no effect within three cuts of itself. Each scene then draws its own cut
+/// from its predecessor's still and move, which are known before either
+/// scene has a narration — so the pool still renders scenes in any order.
+struct Cuts {
+    kinds: Vec<Transition>,
+    occurrences: Vec<u32>,
+    /// Each scene's move: Recap Forge's camera, aimed at its picture's points
+    /// of interest, and at its thought bubble when it has one the finder is
+    /// sure of (D-223, D-224).
+    shots: Vec<Shot>,
+}
+
+/// The cuts for this run: under the Recap camera only, since the plain camera
+/// is a film that cuts.
+#[allow(clippy::too_many_arguments)]
+fn plan_cuts(
+    project: &Project,
+    options: &RenderProjectOptions,
+    project_id: &str,
+    occurrences: &[u32],
+    image_hashes: &ImageHashes,
+    tools: &Tools,
+    cancel: &Cancel,
+    log: &dyn Diagnostics,
+) -> Option<Cuts> {
+    if options.camera.unwrap_or(project.settings.camera) != Camera::Recap {
+        return None;
+    }
+    // Seeded by the picture, as the camera is (D-153), so a reordered film
+    // keeps most of its cuts. A still that cannot be read gets an empty hash
+    // here; its scene fails on its own, with its own message, later.
+    let scenes: Vec<(String, u64)> = project
+        .scenes
+        .iter()
+        .zip(occurrences)
+        .map(|(scene, occurrence)| {
+            let content = image_hashes
+                .of(&scene.image, spoonstill_media::scene::hash_file)
+                .unwrap_or_default();
+            let seed = hash::fnv1a_fields(&[
+                b"cut-seed-v1",
+                project_id.as_bytes(),
+                content.as_bytes(),
+                &occurrence.to_le_bytes(),
+            ]);
+            (scene.spec.caption.clone().unwrap_or_default(), seed)
+        })
+        .collect();
+    let said: Vec<(&str, u64)> = scenes
+        .iter()
+        .map(|(text, seed)| (text.as_str(), *seed))
+        .collect();
+    let readings = bubble_readings(project, image_hashes, tools, cancel, log);
+    let inputs: Vec<ShotInput> = readings
+        .iter()
+        .zip(&scenes)
+        .map(|(reading, (text, seed))| ShotInput {
+            seconds: shot::estimated_seconds(Some(text)),
+            // A picture that was not read has no points of interest; its
+            // shot looks a little left or right of the middle, by its seed,
+            // rather than straight at it.
+            points: reading.map_or_else(
+                || {
+                    let side = if (seed >> 17) & 1 == 0 { 0.38 } else { 0.62 };
+                    [(side, 0.45), (1.0 - side, 0.45)]
+                },
+                |r| r.points,
+            ),
+            bubble: reading.and_then(|r| r.bubble()),
+            seed: *seed,
+        })
+        .collect();
+    let shots = shot::plan(&inputs);
+    log.record(
+        &Event::info("render", "shots planned")
+            .with("scenes", project.scenes.len().to_string())
+            .with(
+                "read",
+                readings.iter().filter(|r| r.is_some()).count().to_string(),
+            )
+            .with(
+                "to_bubbles",
+                shots.iter().filter(|s| s.bubble).count().to_string(),
+            ),
+    );
+    Some(Cuts {
+        kinds: transition::plan(&said),
+        occurrences: occurrences.to_vec(),
+        shots,
+    })
+}
+
+/// Where the thought-bubble readings are kept, under the project's state
+/// folder: one small file per picture, named by its bytes, so a picture is
+/// read once whatever scene it is in and however often the film is rendered.
+pub const BUBBLE_CACHE_DIR: [&str; 2] = ["cache", "bubbles"];
+
+/// What the readings were made with: the model and the window layout. A
+/// different finder reads again rather than trusting these.
+const BUBBLE_FINDER: &str = "clip-b32q-w34-sal-2";
+
+/// Each scene's thought-bubble reading (D-223), from the cache or from one
+/// call to the kit for every picture not read before. `None` for a scene
+/// whose picture was not read — no kit, no image model, no measured size —
+/// which keeps its ordinary move. A failure is logged and costs the bubble
+/// moves, never the render.
+fn bubble_readings(
+    project: &Project,
+    image_hashes: &ImageHashes,
+    tools: &Tools,
+    cancel: &Cancel,
+    log: &dyn Diagnostics,
+) -> Vec<Option<spoonstill_core::bubble::Reading>> {
+    use spoonstill_core::bubble::Reading;
+    let mut folder = project.root.join(STATE_DIR);
+    for part in BUBBLE_CACHE_DIR {
+        folder.push(part);
+    }
+    let saved = |content: &str| folder.join(format!("{content}-{BUBBLE_FINDER}.tsv"));
+    let contents: Vec<Option<String>> = project
+        .scenes
+        .iter()
+        .map(|scene| {
+            image_hashes
+                .of(&scene.image, spoonstill_media::scene::hash_file)
+                .ok()
+        })
+        .collect();
+    let mut readings: Vec<Option<Reading>> = contents
+        .iter()
+        .map(|content| {
+            let text = std::fs::read_to_string(saved(content.as_deref()?)).ok()?;
+            let fields: Vec<&str> = text.trim().split('\t').collect();
+            Reading::parse(&fields)
+        })
+        .collect();
+
+    // The pictures still to read, each once.
+    let mut wanted: Vec<(PathBuf, u32, u32)> = Vec::new();
+    let mut wanted_content: Vec<String> = Vec::new();
+    for ((scene, content), reading) in project.scenes.iter().zip(&contents).zip(&readings) {
+        if reading.is_some() {
+            continue;
+        }
+        let (Some(content), Some(geometry)) = (content, scene.geometry) else {
+            continue;
+        };
+        if !wanted_content.contains(content) {
+            wanted.push((scene.image.clone(), geometry.width(), geometry.height()));
+            wanted_content.push(content.clone());
+        }
+    }
+    if wanted.is_empty() {
+        return readings;
+    }
+    let Some(kit) = spoonstill_tts::kokoro::Kit::from_env().filter(|kit| kit.sees_bubbles()) else {
+        log.record(
+            &Event::info("render", "thought bubbles not looked for")
+                .with(
+                    "detail",
+                    "the voices on this computer are not installed, or were installed before \
+                     the image model; installing them again adds it",
+                )
+                .with("pictures", wanted.len().to_string()),
+        );
+        return readings;
+    };
+    let started = std::time::Instant::now();
+    let fresh = match kit.bubbles(tools.ffmpeg(), &wanted, cancel) {
+        Ok(fresh) => fresh,
+        Err(error) => {
+            log.record(
+                &Event::warn("render", "thought bubbles not looked for")
+                    .with("detail", error.to_string()),
+            );
+            return readings;
+        }
+    };
+    log.record(
+        &Event::info("render", "thought bubbles read")
+            .with("pictures", wanted.len().to_string())
+            .with("seconds", format!("{:.1}", started.elapsed().as_secs_f64())),
+    );
+    for (content, reading) in wanted_content.iter().zip(&fresh) {
+        // Kept for next time if it can be; a cache that cannot be written
+        // costs a reading, never a render.
+        let path = saved(content);
+        let partial = spoonstill_media::atomic::partial_path(&path);
+        let kept = spoonstill_media::atomic::ensure_parent(&path).is_ok()
+            && std::fs::write(&partial, reading.line()).is_ok()
+            && spoonstill_media::atomic::move_into_place(&partial, &path).is_ok();
+        if !kept {
+            let _ = std::fs::remove_file(&partial);
+        }
+    }
+    for (slot, content) in readings.iter_mut().zip(&contents) {
+        if slot.is_none()
+            && let Some(content) = content
+            && let Some(at) = wanted_content.iter().position(|c| c == content)
+        {
+            *slot = fresh.get(at).copied();
+        }
+    }
+    readings
+}
+
+impl Cuts {
+    /// Scene `index`'s cut and the text that keys it, or `None` for a scene
+    /// that simply starts — including one whose cut needs a predecessor that
+    /// was never measured, which cuts rather than guesses.
+    #[allow(clippy::too_many_arguments)]
+    fn for_scene(
+        &self,
+        index: usize,
+        project: &Project,
+        project_id: &str,
+        image_hashes: &ImageHashes,
+        scene_frames: u32,
+        output: OutputSpec,
+    ) -> Result<Option<(TransitionIn, String)>, MediaError> {
+        let Some(&kind) = self.kinds.get(index) else {
+            return Ok(None);
+        };
+        let frames = kind.frames(output.fps(), scene_frames);
+        if !kind.needs_previous() {
+            let key = format!("{}:{frames}", kind.as_str());
+            return Ok(Some((
+                TransitionIn {
+                    kind,
+                    frames,
+                    previous: None,
+                },
+                key,
+            )));
+        }
+        let Some(before) = index.checked_sub(1).and_then(|i| project.scenes.get(i)) else {
+            return Ok(None);
+        };
+        let Some(geometry) = before.geometry else {
+            return Ok(None);
+        };
+        let content = image_hashes.of(&before.image, spoonstill_media::scene::hash_file)?;
+        let mut motion = motion_for(
+            &before.spec.motion,
+            project_id,
+            u32::try_from(index - 1).unwrap_or(u32::MAX),
+            self.occurrences.get(index - 1).copied().unwrap_or(0),
+            &content,
+            project,
+            Camera::Recap,
+        );
+        // Its shot ended where its planned move did (D-224).
+        motion.shot = self.shots.get(index - 1).copied();
+        let (num, den) = geometry.sar();
+        // Everything the held frame is drawn from: the still's bytes, how it
+        // measured, and its move.
+        let key = format!(
+            "{}:{frames}:{content}:{}x{}:{num}/{den}:{}:{:016x}",
+            kind.as_str(),
+            geometry.width(),
+            geometry.height(),
+            motion.descriptor(),
+            motion.seed,
+        );
+        Ok(Some((
+            TransitionIn {
+                kind,
+                frames,
+                previous: Some(PreviousShot {
+                    image: before.image.clone(),
+                    geometry,
+                    motion,
+                }),
+            },
+            key,
+        )))
+    }
 }
 
 /// One scene's plan, fixed before any worker starts.
@@ -2013,6 +2353,7 @@ fn motion_for(
     occurrence: u32,
     content: &str,
     project: &Project,
+    camera: Camera,
 ) -> MotionSpec {
     let seeded = MotionSpec::seeded_with(
         project.settings.motion_seed,
@@ -2033,6 +2374,9 @@ fn motion_for(
             seeded.amount
         },
         seed: seeded.seed,
+        camera,
+        punch_in: true,
+        shot: None,
     }
 }
 
@@ -2082,6 +2426,7 @@ fn captions_for(
     scene: &ResolvedScene,
     audio: &ResolvedAudio,
     index: u32,
+    cancel: &Cancel,
     log: &dyn Diagnostics,
 ) -> Result<Option<SubtitleSpec>, MediaError> {
     let burn = options.subtitles.unwrap_or(project.settings.subtitles);
@@ -2095,8 +2440,57 @@ fn captions_for(
         return Ok(None);
     };
 
-    let budget = theme.style().max_chars;
+    let placement = options
+        .subtitle_placement
+        .unwrap_or(project.settings.subtitle_placement);
     let narration = audio.duration;
+
+    // A theme that lights the word being said is timed by the word (D-220):
+    // by hearing each word where the voice kit can, by the pauses where not.
+    if let Some(highlight) = theme.highlight() {
+        let spoken = audio.kind != SILENT_KIND;
+        let speech = if spoken {
+            spoonstill_core::speech::Speech::find(&spoonstill_media::audio::levels(&audio.path)?)
+        } else {
+            None
+        };
+        let heard = if spoken {
+            heard_words(project, audio, text, cancel, index, log)
+        } else {
+            None
+        };
+        let timed = captions::word_timed(
+            text,
+            narration,
+            &highlight,
+            heard.as_deref(),
+            speech.as_ref(),
+        );
+        if timed.cues.is_empty() {
+            return Ok(None);
+        }
+        log.record(
+            &Event::info("render", "subtitles timed by the word")
+                .with("scene_index", index.to_string())
+                .with("cues", timed.cues.len().to_string())
+                .with(
+                    "by",
+                    if heard.is_some() {
+                        "hearing"
+                    } else {
+                        "estimate"
+                    },
+                )
+                .with("counted", timed.on_pauses.to_string()),
+        );
+        return Ok(Some(SubtitleSpec {
+            theme,
+            placement,
+            cues: timed.cues,
+        }));
+    }
+
+    let budget = theme.style().max_chars;
     let mut timed = captions::timed(text, narration, budget, None);
     if timed.cues.is_empty() {
         return Ok(None);
@@ -2120,15 +2514,102 @@ fn captions_for(
 
     Ok(Some(SubtitleSpec {
         theme,
-        placement: options
-            .subtitle_placement
-            .unwrap_or(project.settings.subtitle_placement),
+        placement,
         cues: timed.cues,
     }))
 }
 
 /// What [`ResolvedAudio::kind`] says for a scene with no narration.
 const SILENT_KIND: &str = "silent";
+
+/// Where heard word times are kept, under [`STATE_DIR`] (D-220): one small
+/// file per narration and caption, so a film rendered again is not listened
+/// to again. Two components for D-188's reason.
+pub const WORDS_CACHE_DIR: [&str; 2] = ["cache", "words"];
+
+/// When each word of `text` is said in this scene's narration, heard by the
+/// voice kit, or `None` when it cannot be (D-220).
+///
+/// Kept per narration and caption — the narration's content key and the
+/// caption's hash name the file — so changing either listens again and
+/// nothing else does. A kit that is not installed, or a caption with no Latin
+/// letters, is `None` without a word: the render said so once, up front. A
+/// kit that is installed and fails is logged, and the scene is timed by the
+/// pauses: the words are still right, only less exactly placed, and a film is
+/// not refused for that.
+fn heard_words(
+    project: &Project,
+    audio: &ResolvedAudio,
+    text: &str,
+    cancel: &Cancel,
+    index: u32,
+    log: &dyn Diagnostics,
+) -> Option<Vec<captions::SpokenWord>> {
+    use spoonstill_tts::kokoro;
+    let count = text.split_whitespace().count();
+    let mut saved = project.root.join(STATE_DIR);
+    for part in WORDS_CACHE_DIR {
+        saved.push(part);
+    }
+    let saved = saved.join(format!(
+        "{:016x}-{:016x}-{}.tsv",
+        audio.key,
+        hash::fnv1a(text.as_bytes()),
+        kokoro::ALIGNMENT
+    ));
+    if let Ok(tsv) = std::fs::read_to_string(&saved)
+        && let Some(words) = kokoro::parse_words(&tsv)
+        && words.len() == count
+    {
+        return Some(words);
+    }
+    let kit = kokoro::Kit::from_env()?;
+    match kit.align(&audio.path, text, cancel) {
+        Ok(Some(words)) => {
+            // Kept for next time if it can be; a cache that cannot be written
+            // costs a listen, never a render.
+            let partial = spoonstill_media::atomic::partial_path(&saved);
+            let kept = spoonstill_media::atomic::ensure_parent(&saved).is_ok()
+                && std::fs::write(&partial, kokoro::format_words(&words)).is_ok()
+                && spoonstill_media::atomic::move_into_place(&partial, &saved).is_ok();
+            if !kept {
+                let _ = std::fs::remove_file(&partial);
+            }
+            Some(words)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            log.record(
+                &Event::warn("render", "word timing failed; timed by the pauses")
+                    .with("scene_index", index.to_string())
+                    .with("detail", error.to_string()),
+            );
+            None
+        }
+    }
+}
+
+/// The warning a render gives once, up front, when its subtitles light each
+/// word and the words cannot be heard (D-220).
+fn word_timing_warning(options: &RenderProjectOptions, project: &Project) -> Option<String> {
+    let theme = options
+        .subtitle_theme
+        .unwrap_or(project.settings.subtitle_theme);
+    let burn = options.subtitles.unwrap_or(project.settings.subtitles);
+    if !burn || theme.highlight().is_none() {
+        return None;
+    }
+    if spoonstill_tts::kokoro::Kit::from_env().is_some_and(|kit| kit.is_ready()) {
+        return None;
+    }
+    Some(format!(
+        "The {theme} subtitles follow each word as it is said, and hearing exactly when takes \
+         the voices made on this computer, which are not installed. Each word is placed by the \
+         pauses instead, usually within a tenth of a second. Install them (Voice, then On this \
+         computer, or `still voices --provider kokoro --install`) and render again to time \
+         every word exactly."
+    ))
+}
 
 /// The film's subtitles, as lines on the film's own clock (D-214).
 ///
@@ -2223,6 +2704,7 @@ fn write_subtitle_file(
 /// It is here because a segment *contains* the narration: without it, replacing
 /// a recording with a different one of the same length reused the old segment
 /// and the operator got a film of their previous voice-over (D-107).
+#[allow(clippy::too_many_arguments)]
 fn segment_key(
     content: &str,
     audio: u64,
@@ -2231,6 +2713,7 @@ fn segment_key(
     output: OutputSpec,
     encode: &EncodeSettings,
     subtitles: Option<&SubtitleSpec>,
+    transition: Option<&str>,
 ) -> u64 {
     let geometry = format!("{}x{}@{}", output.width(), output.height(), output.fps());
     // D-162. A hardware encoder produces different bytes from the same inputs,
@@ -2274,6 +2757,12 @@ fn segment_key(
         &timescale_bytes,
     ];
     fields.extend(subtitle_fields.iter().map(String::as_bytes));
+    // D-221. Only a scene with a cut has these fields, so a film that never
+    // asked for the Recap camera keys every segment exactly as it did.
+    if let Some(transition) = transition {
+        fields.push(b"transition");
+        fields.push(transition.as_bytes());
+    }
 
     // Length-prefixed, not separated: this list ends with an operator's own
     // words, and a separator is only unambiguous while no field can contain it.
@@ -2587,6 +3076,7 @@ mod tests {
             &project.scenes[0],
             &audio,
             0,
+            &Cancel::new(),
             &log,
         )
         .expect("the narration can be read")
@@ -2647,6 +3137,7 @@ mod tests {
             &project.scenes[0],
             &missing("file"),
             0,
+            &Cancel::new(),
             &log,
         );
         assert!(matches!(none, Ok(None)), "{none:?}");
@@ -2658,6 +3149,7 @@ mod tests {
             &project.scenes[1],
             &missing("file"),
             1,
+            &Cancel::new(),
             &log,
         )
         .expect("not read")
@@ -2671,6 +3163,7 @@ mod tests {
             &project.scenes[0],
             &missing("silent"),
             0,
+            &Cancel::new(),
             &log,
         )
         .expect("not read")
@@ -2686,6 +3179,7 @@ mod tests {
             &project.scenes[0],
             &missing("file"),
             0,
+            &Cancel::new(),
             &log,
         );
         assert!(unread.is_err(), "{unread:?}");
@@ -2731,6 +3225,8 @@ mod tests {
                 output(),
                 &EncodeSettings::default(),
                 &ImageHashes::default(),
+                None,
+                &Cancel::new(),
                 &spoonstill_core::diagnostics::Noop,
             )
             .expect("a plan")
@@ -2776,6 +3272,7 @@ mod tests {
             text: text.to_owned(),
             start,
             end,
+            words: Vec::new(),
         }
     }
 
@@ -3477,6 +3974,7 @@ mod tests {
             output(),
             &encode,
             None,
+            None,
         );
 
         assert_ne!(
@@ -3488,6 +3986,7 @@ mod tests {
                 motion,
                 output(),
                 &encode,
+                None,
                 None
             ),
             "a different narration — the one input whose absence let a re-recorded \
@@ -3503,6 +4002,7 @@ mod tests {
                 motion,
                 output(),
                 &encode,
+                None,
                 None
             ),
             "the same scene must key the same, or nothing is ever reused"
@@ -3517,6 +4017,7 @@ mod tests {
                 motion,
                 output(),
                 &encode,
+                None,
                 None
             ),
             "different image"
@@ -3530,6 +4031,7 @@ mod tests {
                 motion,
                 output(),
                 &encode,
+                None,
                 None
             ),
             "one more frame"
@@ -3543,6 +4045,7 @@ mod tests {
                 MotionSpec::new(MotionKind::ZoomOut, 0.1, Anchor::Center),
                 output(),
                 &encode,
+                None,
                 None
             ),
             "a different move"
@@ -3556,6 +4059,7 @@ mod tests {
                 motion,
                 OutputSpec::new(Aspect::Portrait9x16, 1080, 30).unwrap(),
                 &encode,
+                None,
                 None
             ),
             "a different aspect"
@@ -3573,6 +4077,7 @@ mod tests {
                     crf: 18,
                     encoder: VideoEncoder::Software
                 },
+                None,
                 None
             ),
             "a different preset"
@@ -3605,6 +4110,7 @@ mod tests {
                     crf: 18,
                     encoder,
                 },
+                None,
                 None,
             )
         };
@@ -3691,7 +4197,16 @@ mod tests {
         assert_eq!((encode.preset.as_str(), encode.crf), ("medium", 18));
 
         assert_eq!(
-            segment_key("aaaaaaaaaaaaaaaa", AUDIO, 112, motion, out, &encode, None),
+            segment_key(
+                "aaaaaaaaaaaaaaaa",
+                AUDIO,
+                112,
+                motion,
+                out,
+                &encode,
+                None,
+                None
+            ),
             0x342b_94f3_2103_9a02,
             "the segment cache key changed — every project on every disk \
              re-encodes once (D-107, D-118). That is a decision, not a test \
@@ -3756,6 +4271,7 @@ mod tests {
             text: text.to_owned(),
             start: 0.0,
             end: 2.0,
+            words: Vec::new(),
         };
 
         // Two cues, against one cue whose text carries the separator and then
@@ -3782,6 +4298,7 @@ mod tests {
                 output(),
                 &encode,
                 Some(spec),
+                None,
             )
         };
         assert_ne!(
@@ -3803,6 +4320,7 @@ mod tests {
             MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center),
             output(),
             &EncodeSettings::default(),
+            None,
             None,
         );
         let name = format!("seg-{:04}-{key:016x}.mp4", 7);
@@ -4157,6 +4675,7 @@ mod tests {
                     scene_index: 0,
                     encode: EncodeSettings::default(),
                     subtitles: None,
+                    transition: None,
                 },
                 frames,
                 captions: Vec::new(),

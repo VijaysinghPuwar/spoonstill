@@ -741,9 +741,12 @@ impl fmt::Display for ProblemKind {
                     if *scenes == 1 { "is" } else { "are" }
                 )?;
                 match native_short_edge {
+                    // Both places it can be set, because the same line is read
+                    // in the window, which has no flags (D-220).
                     Some(edge) => write!(
                         f,
-                        "`--short-edge {edge}` renders every scene at its own detail"
+                        "`--short-edge {edge}`, or {edge}p under Output > Size in \
+                         the window, renders every scene at its own detail"
                     ),
                     None => f.write_str("no output size renders them all at their own detail"),
                 }

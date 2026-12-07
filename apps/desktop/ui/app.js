@@ -87,6 +87,12 @@ let outError = "";
 // and, like them, neither is ever written into that file (D-013).
 let chosenAspect = null;
 let chosenSize = null;
+// Where the voices come from and how the camera moves, for the next render
+// (D-220). Null means "whatever `project.yaml` says", like everything above.
+let chosenProvider = null;
+let chosenCamera = null;
+// The cameras, fetched once, for the Output screen's chooser.
+let cameras = null;
 // The two lists the choosers are drawn from, fetched once. Every pixel
 // dimension in them was computed by Rust, because 4K portrait is 2160x3840 and
 // a page that worked that out itself would be a second OutputSpec (D-010).
@@ -128,12 +134,29 @@ function show(which) {
 
 function setStatus(text) { el("status").textContent = text || ""; }
 
+// The provider the Voice screen shows and the next render speaks with: this
+// window's choice, else the project's own (D-220).
+function activeProvider() {
+  return chosenProvider || project?.provider || "";
+}
+
+// What the two providers are called on screen. The id stays the id: it is
+// what `--provider` and `tts.provider` take.
+const PROVIDER_NAMES = {
+  edge: "Microsoft's online voices",
+  kokoro: "The voices on this computer",
+};
+function providerName(id) {
+  return PROVIDER_NAMES[id] ?? id;
+}
+
 function tab(name) {
   for (const button of el("tabs").children) button.classList.toggle("on", button.dataset.tab === name);
   for (const pane of TABS) el("pane-" + pane).hidden = pane !== name;
   el("pane-chapter").hidden = true;
   if (name === "voice") loadVoices();
   if (name === "subtitles") loadThemes();
+  if (name === "render") drawSummary();
 }
 
 // --------------------------------------------------------------------- home
@@ -646,7 +669,7 @@ async function newProject() {
   // and Rust refuses a folder that already holds a film.
   const chosen = await dialog({
     directory: true, multiple: false,
-    title: "Choose an empty folder for the new project",
+    title: "Choose a folder for the project — an empty one, or one that already holds your pictures",
   });
   if (typeof chosen !== "string") return;
   try {
@@ -710,6 +733,7 @@ async function load(path, fresh = false) {
   // appear. `drawFormats` returns early until they land, and is called again
   // when they do.
   loadFormats().then(drawFormats);
+  loadCameras().then(() => { drawCamera(); drawLook(); });
   if (project.scenes.length === 0) tab("scenes");
   // Not awaited: whether this machine has FFmpeg is one spawn, and the grid
   // should not wait on it to appear. It settles into the Render screen and
@@ -1399,7 +1423,14 @@ function voiceName(voice) {
 function describe(id) {
   if (!id) return "";
   const known = voices.find((v) => v.id === id);
-  const voice = known ?? { id: String(id), locale: String(id).split("-").slice(0, 2).join("-") };
+  // Only an id shaped like Microsoft's (`en-US-…`) carries its language; a
+  // voice on this computer is a bare name, and "Atlas · atlas" is what reading
+  // a language out of it drew (D-220).
+  const prefix = String(id).split("-").slice(0, 2).join("-");
+  const voice = known ?? {
+    id: String(id),
+    locale: /^[a-z]{2,3}-[A-Z]{2}$/.test(prefix) ? prefix : "",
+  };
   const language = languageOf(voice.locale);
   return language ? `${voiceName(voice)} · ${language}` : voiceName(voice);
 }
@@ -1429,7 +1460,9 @@ async function refreshVoice() {
   try {
     voiceState = await invoke("voice_choice", {
       chosen: chosenVoice,
-      projectVoice: project?.voice ?? "",
+      // A voice `project.yaml` names belongs to the project's own provider;
+      // with another one chosen here it would be refused at the first line.
+      projectVoice: chosenProvider ? "" : project?.voice ?? "",
       providerDefault,
     });
   } catch (error) {
@@ -1448,10 +1481,11 @@ async function loadVoices() {
 
   const state = el("provider-state");
   state.className = "state";
-  state.textContent = `Asking ${project.provider} what it has…`;
+  state.textContent = `Asking ${providerName(activeProvider())} what they have…`;
+  el("voice-provider").value = activeProvider();
 
   try {
-    const status = await invoke("provider_status", { provider: project.provider });
+    const status = await invoke("provider_status", { provider: activeProvider() });
     providerDefault = status.default_voice || "";
     // `providerDefault` is an input to the rule, so the answer is re-asked the
     // moment it lands — this is the first point at which "nobody chose this"
@@ -1486,7 +1520,7 @@ async function loadVoices() {
   let remembered = null;
   try {
     // The saved copy when the service will not answer, and it says so (D-213).
-    const catalogue = await invoke("voices", { provider: project.provider });
+    const catalogue = await invoke("voices", { provider: activeProvider() });
     voices = catalogue.voices ?? [];
     remembered = catalogue.remembered ?? null;
   } catch (error) {
@@ -1521,7 +1555,7 @@ async function loadVoices() {
   state.className = remembered ? "state missing" : "state ready";
   state.textContent = remembered
     ? `${remembered} ${spoken} scene${spoken === 1 ? "" : "s"} will be spoken once it answers.`
-    : `${project.provider} is ready — ${voices.length} voices, ` +
+    : `${providerName(activeProvider())}: ready — ${voices.length} voices, ` +
       `${spoken} scene${spoken === 1 ? "" : "s"} will be spoken.`;
   // Asked again the next time this screen opens, so a fresh list replaces the
   // saved one as soon as the service is back.
@@ -1600,6 +1634,12 @@ function drawVoices() {
     li.children[4].textContent = voice.note;
     li.children[4].title = voice.note;
     li.children[5].textContent = voice.id;
+    // A voice whose id is only its name — the voices on this computer — has
+    // nothing in the id column but a repeat; what tells Atlas from Kai is the
+    // description, which the stylesheet puts there instead (D-220).
+    const named = voiceName(voice) === voice.id;
+    li.classList.toggle("named", named);
+    if (named) li.children[5].textContent = "";
     li.children[6].title = "Hear this voice";
     li.setAttribute("aria-selected", String(isCurrent));
     li.title = isCurrent
@@ -1642,13 +1682,38 @@ async function chooseVoice(id) {
   );
 }
 
+// Online or on this computer (D-220). The two lists share no voice, so a
+// voice chosen from one is never carried to the other: switching selects the
+// new provider's own default where it can be seen and changed, and switching
+// back hands the voice back to the project.
+async function chooseProvider(id) {
+  if (!project) return;
+  chosenProvider = id && id !== project.provider ? id : null;
+  chosenVoice = null;
+  voices = [];
+  voicesLoaded = false;
+  el("voice-rows").innerHTML = "";
+  await loadVoices();
+  await chooseVoice(chosenProvider ? providerDefault || null : null);
+}
+
+// "Use the project default" means the project's provider too.
+async function resetVoice() {
+  if (chosenProvider) {
+    await chooseProvider(null);
+    return;
+  }
+  await chooseVoice(null);
+}
+
 function drawVoiceChoice() {
   const current = effectiveVoice();
   const voice = voices.find((v) => v.id === current);
 
   if (voice) {
     el("chosen-name").textContent = `${voiceName(voice)} — ${languageOf(voice.locale)}`;
-    el("chosen-id").textContent = `${voice.gender} · ${voice.id}`;
+    el("chosen-id").textContent =
+      `${voice.gender} · ${voiceName(voice) === voice.id && voice.note ? voice.note : voice.id}`;
   } else if (current) {
     el("chosen-name").textContent = describe(current);
     el("chosen-id").textContent = current;
@@ -1657,7 +1722,7 @@ function drawVoiceChoice() {
     // reached to say what it would use. Naming "the project's own voice" here
     // was the same false claim the tag below used to make.
     el("chosen-name").textContent = "No voice chosen";
-    el("chosen-id").textContent = project?.provider || "";
+    el("chosen-id").textContent = activeProvider();
   }
 
   // Four answers, four tags. This used to read "From project.yaml" for every
@@ -1672,12 +1737,15 @@ function drawVoiceChoice() {
   el("chosen-why").textContent = voiceState?.detail ?? "";
   drawPin();
 
-  el("voice-default").disabled = !chosenVoice;
+  el("voice-default").disabled = !chosenVoice && !chosenProvider;
   // The rail is what an operator reads at the moment they reach for Render, so
   // it is the one place "nobody chose this" matters most (D-166).
+  // `describe` when the catalogue has not loaded yet: the id carries the name
+  // and the language, and a raw `en-US-AndrewMultilingualNeural` in the rail
+  // reads as a fault until the Voice screen has been opened once.
   el("rail-voice").textContent = voice
     ? `${voiceName(voice)} · ${languageOf(voice.locale)}`
-    : current || "none chosen";
+    : describe(current) || "none chosen";
   el("rail-voice-said").textContent = voiceState?.said ?? "";
   el("go-voice").classList.toggle("unchosen", origin === "unchosen");
   el("go-voice").title = voiceState?.detail ?? "";
@@ -1695,11 +1763,18 @@ function drawPin() {
   const button = el("pin-voice");
   const voice = effectiveVoice();
   const pinned = Boolean(voiceState?.isFallback);
-  button.disabled = !voice;
+  // A fallback is one name read by whichever provider each project names, and
+  // Microsoft's has no Atlas: a voice on this computer is chosen per project.
+  const local = activeProvider() === "kokoro";
+  button.disabled = !voice || (local && !pinned);
   button.textContent = pinned ? "\u2713 Used for every project" : "Use for every project";
   button.className = pinned ? "on" : "";
   button.title = !voice
     ? "Choose a voice first."
+    : local && !pinned
+      ? "A fallback reads every project that names no voice, and most of them use "
+        + "Microsoft's online voices, which have no voice of this name. Choose a voice "
+        + "on this computer for each project instead."
     : pinned
       ? `Every project on this machine that names no voice is read by ${voice}. `
         + "Click to stop."
@@ -1743,7 +1818,7 @@ async function preview(id) {
   try {
     const path = await invoke("preview_voice", {
       root: project.root,
-      provider: project.provider,
+      provider: activeProvider(),
       voice,
       text: "",
     });
@@ -1814,8 +1889,50 @@ function resetOutput() {
   el("out-name").value = project?.output_name ?? "";
   chosenAspect = null;
   chosenSize = null;
+  chosenCamera = null;
   drawFormats();
+  drawCamera();
+  rememberChoices();
   return refreshOutput();
+}
+
+// ------------------------------------------------------ camera (D-220)
+
+async function loadCameras() {
+  if (cameras) return;
+  try {
+    cameras = await invoke("cameras");
+  } catch (error) {
+    note(String(error), true);
+  }
+}
+
+// The project's own camera, or this run's, and what it does in a sentence.
+function drawCamera() {
+  if (!cameras || !project) return;
+  const select = el("out-camera");
+  select.innerHTML = "";
+  for (const choice of cameras) {
+    const option = document.createElement("option");
+    option.value = choice.id;
+    // What it does, in the menu itself: "Recap" alone says nothing until it
+    // has been chosen and its sentence appears below.
+    const what = choice.id === "recap" ? "Recap — an effect on every cut" : "Classic — plain cuts";
+    option.textContent = choice.id === project.camera ? `${what} (the project's own)` : what;
+    select.appendChild(option);
+  }
+  const current = chosenCamera ?? project.camera;
+  select.value = current;
+  el("out-camera-note").textContent =
+    cameras.find((choice) => choice.id === current)?.description ?? "";
+}
+
+function chooseCamera() {
+  if (!project) return;
+  const camera = el("out-camera").value;
+  chosenCamera = camera === project.camera ? null : camera;
+  drawCamera();
+  rememberChoices();
 }
 
 // ------------------------------------------------- shape and size (D-143)
@@ -1868,12 +1985,24 @@ function drawFormats() {
     option.textContent = `${size.id} — ${size.dimensions[aspect] ?? ""}`;
     sizes.appendChild(option);
   }
+  // The size the Scenes screen's warning names, when the stills are smaller
+  // than the frame: every scene at its own detail, nothing enlarged (D-220).
+  // Offered here because the window has no `--short-edge` to type it into.
+  const native = project.native_short_edge;
+  if (native && native !== project.short_edge && !formats.sizes.some((s) => s.short_edge === native)) {
+    const option = document.createElement("option");
+    option.value = String(native);
+    option.textContent = `${native}p — every photo at its own detail, nothing enlarged`;
+    sizes.appendChild(option);
+  }
   sizes.value = chosenSize ?? (named ? named.id : String(project.short_edge));
 
   const size = formats.sizes.find((s) => s.id === sizes.value);
   el("out-dimensions").textContent = size
     ? `${size.dimensions[aspect]} — ${size.description}`
-    : project.geometry;
+    : sizes.value === String(native)
+      ? `${native}px short edge — the size of your smallest photo, so none is enlarged`
+      : project.geometry;
 }
 
 function chooseFormat() {
@@ -1934,14 +2063,43 @@ async function browseOutput() {
 
 // The two choices are the window's, not the project's — so they live in the
 // window's own storage, keyed by folder, and `project.yaml` stays an input.
+// The subtitles and the camera in a few words, for the rail and the Render
+// screen (D-220): both change every frame, and a choice made two screens back
+// and said nowhere is how a film came out without the look it was meant to have.
+function lookText() {
+  if (!project) return "\u2014";
+  // Short enough for the rail: the look's own name says it is subtitles.
+  const subtitles = subtitlesOn() ? effectiveTheme() : "no subtitles";
+  const camera = (chosenCamera ?? project.camera) === "recap" ? "Recap cuts" : "plain cuts";
+  return `${subtitles} \u00b7 ${camera}`;
+}
+
+function drawLook() {
+  const text = lookText();
+  el("rail-look").textContent = text;
+  if (!rendering) el("r-look").textContent = text;
+}
+
+// What the next render will make, drawn when the Render screen opens rather
+// than only once it has started: the last step says what it is about to do.
+function drawSummary() {
+  if (!project || rendering) return;
+  el("r-voice").textContent = voiceState
+    ? `${describe(voiceState.voice) || "chosen per line"} \u2014 ${voiceState.said.toLowerCase()}`
+    : "\u2014";
+  el("r-look").textContent = lookText();
+  el("r-out").textContent = outFull || "\u2014";
+}
+
 function rememberChoices() {
   if (!project) return;
+  drawLook();
   try {
     localStorage.setItem(
       "choices:" + project.root,
       JSON.stringify({
         chosenVoice, outDir, outName, chosenSubtitles, chosenTheme,
-        chosenAspect, chosenSize,
+        chosenAspect, chosenSize, chosenProvider, chosenCamera,
         subtitlePosition: el("subs-position").value,
         subtitleFile: el("subs-file").value === "srt",
       }),
@@ -1951,6 +2109,8 @@ function rememberChoices() {
 
 function restoreChoices() {
   chosenVoice = null;
+  chosenProvider = null;
+  chosenCamera = null;
   chosenSubtitles = null;
   chosenTheme = null;
   chosenAspect = null;
@@ -1974,7 +2134,11 @@ function restoreChoices() {
     if (typeof saved.outName === "string" && saved.outName) name = saved.outName;
     if (typeof saved.chosenAspect === "string") chosenAspect = saved.chosenAspect;
     if (typeof saved.chosenSize === "string") chosenSize = saved.chosenSize;
+    if (typeof saved.chosenProvider === "string") chosenProvider = saved.chosenProvider;
+    if (typeof saved.chosenCamera === "string") chosenCamera = saved.chosenCamera;
   } catch { /* nothing remembered, or storage is unavailable */ }
+  drawCamera();
+  drawLook();
   el("out-dir").value = dir;
   el("out-name").value = name;
   guard(refreshOutput());
@@ -2005,10 +2169,12 @@ async function render() {
   buildLive();
   el("live-note").textContent = "";
   el("bar").style.width = "0";
+  // Named the way the rail names it, not by its id (D-220).
   el("r-voice").textContent = voiceState
-    ? `${voiceState.voice || "chosen per line"} \u2014 ${voiceState.said.toLowerCase()}`
+    ? `${describe(voiceState.voice) || "chosen per line"} \u2014 ${voiceState.said.toLowerCase()}`
     : "\u2014";
   el("r-out").textContent = outFull;
+  el("r-look").textContent = lookText();
   tab("render");
 
   const progress = new Channel();
@@ -2129,6 +2295,9 @@ async function render() {
         // changed the preview.
         aspect: chosenAspect,
         resolution: chosenSize,
+        // D-220, the same override rule: null is "what project.yaml says".
+        provider: chosenProvider,
+        camera: chosenCamera,
       },
       onProgress: progress,
     });
@@ -3052,7 +3221,8 @@ el("reveal-2").addEventListener("click", () => guard(invoke("reveal_project")));
 
 el("preview").addEventListener("click", () => preview(null));
 el("pin-voice").addEventListener("click", () => guard(pinVoice()));
-el("voice-default").addEventListener("click", () => chooseVoice(null));
+el("voice-default").addEventListener("click", () => guard(resetVoice()));
+el("voice-provider").addEventListener("change", () => guard(chooseProvider(el("voice-provider").value)));
 el("voice-search").addEventListener("input", onFrame(drawVoices));
 el("subs-default").addEventListener("click", resetSubtitles);
 el("subs-position").addEventListener("change", () => { drawPreview(); rememberChoices(); });
@@ -3067,8 +3237,15 @@ el("out-browse").addEventListener("click", () => guard(browseOutput()));
 el("out-default").addEventListener("click", () => guard(resetOutput()));
 el("out-aspect").addEventListener("change", chooseFormat);
 el("out-size").addEventListener("change", chooseFormat);
+el("out-camera").addEventListener("change", chooseCamera);
 
-for (const button of [...el("tabs").children, el("go-voice"), el("go-output")]) {
+// One step to the next, in the rail's order: the screens are a sequence as
+// well as a set (D-220), and the last thing on each says where to go next.
+for (const button of document.querySelectorAll("[data-next]")) {
+  button.addEventListener("click", () => tab(button.dataset.next));
+}
+
+for (const button of [...el("tabs").children, el("go-voice"), el("go-look"), el("go-output")]) {
   button.addEventListener("click", () => tab(button.dataset.tab));
 }
 

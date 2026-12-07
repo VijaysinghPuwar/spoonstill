@@ -1,6 +1,6 @@
 [package]
 name = "spoonstill-tts"
-description = "The TTS provider trait, and the Edge implementation. ElevenLabs is not written yet."
+description = "The TTS provider trait and its providers: Edge, online, and Kokoro, on this computer (D-220)."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true

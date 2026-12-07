@@ -1,0 +1,1164 @@
+//! Voices made on this computer, and the time each word is said (D-220).
+//!
+//! The second provider. Where [`crate::edge`] asks a service on the internet,
+//! this one speaks with Kokoro-82M (Apache-2.0) in a Python environment this
+//! application owns — the same arrangement D-207 made for `edge-tts`, one
+//! folder beside `runs.csv`, made and updated by pressing Install. Once it is
+//! installed nothing here needs a network, an account or a key.
+//!
+//! The voices are the author's own blends — Atlas, Kai, Nova and the rest —
+//! designed for their Recap Forge and reproduced recipe for recipe in
+//! `kokoro.py`, which this module writes into the environment and runs. Each
+//! sentence is read for its mood (excited, shouting, tense, sad, a question,
+//! calm), which sets its pace, its colour, its loudness and the breath after it.
+//!
+//! The same environment carries a speech recognizer, Whisper `base.en`, for one
+//! job only: saying **when** each word of a caption is spoken, so a word-timed
+//! subtitle can light up the word being said ([`Kit::align`]). Measured on the
+//! author's own narrations before it was chosen (D-220): a word's start found
+//! by sharing out the time between the pauses is off by 102 ms at the median
+//! and 260 ms at the ninetieth percentile; heard by `base.en`, 40 ms and 100 ms.
+//!
+//! # One call, one process
+//!
+//! Every line and every alignment is one run of the helper, which loads its
+//! model, does one thing and exits. Loading is a small part of a call —
+//! measured at 0.3 s for the voice and 0.4 s for the recognizer — and a stopped
+//! render then leaves nothing running. The machine is shared out by [`Slots`]:
+//! half the cores' worth of calls at once, at most four, two threads each,
+//! because a line spoken on two threads takes 3.1 s where one thread takes
+//! 5.2 s and eight take 1.9 s (measured on a ten-core M-series machine).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+use spoonstill_core::bubble::Reading;
+use spoonstill_core::captions::SpokenWord;
+use spoonstill_media::command::{Cancel, FfmpegCommand};
+use spoonstill_media::tools::{describe_failure, locate};
+use spoonstill_media::{Finished, MediaError};
+
+use crate::{Availability, Provider, Remedy, Request, Spoken, TtsError, Voice, opening};
+
+/// The name used in `project.yaml`, on the command line and in the window.
+pub const ID: &str = "kokoro";
+
+/// The voice a line gets when nobody named one and it is written in Latin
+/// letters: the warm male storyteller the author chose for their own films.
+pub const DEFAULT_VOICE: &str = "Atlas";
+
+/// The voice a Hindi line gets when nobody named one.
+const HINDI_VOICE: &str = "Arjun";
+
+/// The helper, built into this binary and written into the environment.
+const HELPER: &str = include_str!("kokoro.py");
+
+/// What Install asks pip for. Ranges rather than pins, so a repair picks up a
+/// fix; bounded above, so a release that changes what these are cannot arrive
+/// on its own. These are the versions D-220 was measured with: kokoro-onnx
+/// 0.6.1 and faster-whisper 1.2.1.
+const PACKAGES: &[&str] = &[
+    "kokoro-onnx>=0.6.1,<0.7",
+    "faster-whisper>=1.2.1,<2",
+    "certifi",
+];
+
+/// The model files, and the size each must have. The checksums are checked by
+/// the helper when it fetches them; a size is what a cheap readiness check can
+/// afford, and it is what a download cut short gets wrong.
+const MODEL_FILES: &[(&str, u64)] = &[
+    ("kokoro-v1.0.onnx", 325_532_387),
+    ("voices-v1.0.bin", 28_214_398),
+];
+
+/// The image model the thought-bubble finder reads with, and its size
+/// (D-223). Not in [`MODEL_FILES`]: a kit installed before it existed still
+/// speaks, and finds no bubbles until it is installed again.
+const VISION_FILE: (&str, u64) = ("vision_model_quantized.onnx", 89_117_001);
+
+/// Where the helper puts the word-timing model, inside the models folder.
+const WHISPER_DIR: &str = "whisper-base.en";
+
+/// What a saved word timing was made with: the recognizer, and this
+/// module's way of matching its words to the script. A saved answer whose
+/// name lacks it is not read, so changing either is a fresh listen.
+pub const ALIGNMENT: &str = "base.en-1";
+
+/// Environment override for the kit's folder. Tests and a packaged build;
+/// the same shape as [`crate::edge::EDGE_TTS_ENV`].
+pub const KIT_ENV: &str = "SPOONSTILL_KOKORO_ROOT";
+
+/// How long Install may take: pip pulls about 250 MB of packages, then the
+/// models are about 500 MB more, on whatever connection the operator has.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Every voice, as `(id, locale, gender, what it is for)`. The recipes are in
+/// `kokoro.py`; a test checks that the two lists name the same voices.
+pub const VOICES: &[(&str, &str, &str, &str)] = &[
+    (
+        "Atlas",
+        "en-US",
+        "Male",
+        "Warm, deep storyteller. Clear and expressive; good for long stories.",
+    ),
+    (
+        "Kai",
+        "en-US",
+        "Male",
+        "Fast, bright recap host. Lively; good for action recaps.",
+    ),
+    (
+        "Nova",
+        "en-US",
+        "Female",
+        "Warm narrator. Friendly; good for every kind of story.",
+    ),
+    (
+        "Rex",
+        "en-US",
+        "Male",
+        "Heavy and dramatic. Villains, horror and big moments.",
+    ),
+    (
+        "Leo",
+        "en-US",
+        "Male",
+        "Light, friendly hero. School, isekai and comedy.",
+    ),
+    (
+        "Arthur",
+        "en-GB",
+        "Male",
+        "British storyteller, rich and classic. Fantasy.",
+    ),
+    (
+        "Luna",
+        "en-US",
+        "Female",
+        "Soft and mysterious. Mystery, romance and sad stories.",
+    ),
+    (
+        "Aria",
+        "en-US",
+        "Female",
+        "Bright and lively. Fun, action and drama.",
+    ),
+    (
+        "Elena",
+        "en-GB",
+        "Female",
+        "British, smooth and elegant. Fantasy and royals.",
+    ),
+    (
+        "Arjun",
+        "hi-IN",
+        "Male",
+        "Hindi. A friendly, smooth storyteller.",
+    ),
+    (
+        "Vikram",
+        "hi-IN",
+        "Male",
+        "Hindi. Deep and serious, for action and drama.",
+    ),
+    ("Meera", "hi-IN", "Female", "Hindi. A warm, clear narrator."),
+    (
+        "Kabir",
+        "hi-IN",
+        "Male",
+        "Hindi. Fast and punchy, the reel voice.",
+    ),
+    ("Anaya", "hi-IN", "Female", "Hindi. Bright and lively."),
+    (
+        "Kavya",
+        "hi-IN",
+        "Female",
+        "Hindi. Soft and calm, for emotional stories.",
+    ),
+];
+
+/// This application's own voice kit: a Python environment, the helper, and
+/// the models.
+#[derive(Debug, Clone)]
+pub struct Kit {
+    root: PathBuf,
+}
+
+impl Kit {
+    /// The kit where this machine keeps it: [`KIT_ENV`] when set, otherwise
+    /// `kokoro/` beside `runs.csv`. `None` only on a machine with no home.
+    #[must_use]
+    pub fn from_env() -> Option<Kit> {
+        if let Some(root) = std::env::var_os(KIT_ENV).filter(|v| !v.is_empty()) {
+            return Some(Kit::at(PathBuf::from(root)));
+        }
+        spoonstill_state::runs::config_dir().map(|dir| Kit::at(dir.join("kokoro")))
+    }
+
+    /// The kit in `root`.
+    #[must_use]
+    pub fn at(root: impl Into<PathBuf>) -> Kit {
+        Kit { root: root.into() }
+    }
+
+    /// The folder it lives in.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn venv(&self) -> PathBuf {
+        self.root.join("venv")
+    }
+
+    fn python(&self) -> PathBuf {
+        in_venv(&self.venv(), "python")
+    }
+
+    fn models(&self) -> PathBuf {
+        self.root.join("models")
+    }
+
+    /// Whether everything a call needs is in place. No process is spawned:
+    /// this runs every time a provider is built.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.missing().is_none()
+    }
+
+    /// The first thing that is not in place, said as a fact.
+    fn missing(&self) -> Option<String> {
+        if !self.python().exists() {
+            return Some(format!(
+                "no Python environment at {}",
+                self.venv().display()
+            ));
+        }
+        for (name, size) in MODEL_FILES {
+            let path = self.models().join(name);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.len() == *size => {}
+                Ok(meta) => {
+                    return Some(format!(
+                        "{} is {} bytes, not {size}",
+                        path.display(),
+                        meta.len()
+                    ));
+                }
+                Err(_) => return Some(format!("{} is missing", path.display())),
+            }
+        }
+        let whisper = self.models().join(WHISPER_DIR).join("model.bin");
+        if !whisper.is_file() {
+            return Some(format!("{} is missing", whisper.display()));
+        }
+        None
+    }
+
+    /// The helper, written beside the environment under a name taken from its
+    /// own contents — so an update of this application brings its helper with
+    /// it, and nothing ever runs a copy that has drifted from this binary.
+    fn helper(&self) -> Result<PathBuf, TtsError> {
+        let name = format!(
+            "voicekit-{:016x}.py",
+            spoonstill_core::hash::fnv1a(HELPER.as_bytes())
+        );
+        let path = self.root.join(name);
+        if std::fs::read_to_string(&path).is_ok_and(|text| text == HELPER) {
+            return Ok(path);
+        }
+        std::fs::create_dir_all(&self.root).map_err(|source| TtsError::Io {
+            path: self.root.clone(),
+            source,
+        })?;
+        let partial = path.with_extension(format!("py.partial-{}", std::process::id()));
+        std::fs::write(&partial, HELPER)
+            .and_then(|()| std::fs::rename(&partial, &path))
+            .map_err(|source| {
+                let _ = std::fs::remove_file(&partial);
+                TtsError::Io {
+                    path: path.clone(),
+                    source,
+                }
+            })?;
+        // The helpers of earlier builds. Each build writes its own again when
+        // it is missing, so none is lost; without this every update would
+        // leave one more behind in the config folder for good.
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let file = entry.file_name();
+                let file = file.to_string_lossy();
+                if file.starts_with("voicekit-") && file.ends_with(".py") && entry.path() != path {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(path)
+    }
+
+    /// Run one helper command, in a slot, and hand back what it said.
+    fn run(
+        &self,
+        args: &[&std::ffi::OsStr],
+        limit: Duration,
+        cancel: &Cancel,
+    ) -> Result<Finished, TtsError> {
+        let helper = self.helper()?;
+        let Some(_slot) = Slots::shared().take(cancel) else {
+            return Err(TtsError::Cancelled {
+                provider: ID.to_owned(),
+            });
+        };
+        let mut command = FfmpegCommand::new(self.python());
+        // `-I`: the helper's imports come from the environment and nothing
+        // else — not the current folder, not PYTHONPATH, not a user site.
+        command.arg("-I").arg(&helper).args(args);
+        let finished = command
+            .spawn()
+            .and_then(|child| child.wait_until_cancellable_with(limit, cancel, Duration::ZERO));
+        match finished {
+            Ok(finished) => Ok(finished),
+            Err(MediaError::Cancelled { .. }) => Err(TtsError::Cancelled {
+                provider: ID.to_owned(),
+            }),
+            Err(error) => Err(TtsError::Process(Box::new(error))),
+        }
+    }
+
+    /// Whether thought bubbles can be looked for (D-223): the kit is
+    /// installed and holds the image model.
+    #[must_use]
+    pub fn sees_bubbles(&self) -> bool {
+        self.is_ready()
+            && std::fs::metadata(self.models().join(VISION_FILE.0))
+                .is_ok_and(|meta| meta.len() == VISION_FILE.1)
+    }
+
+    /// Read every picture for a thought bubble, in one call that loads the
+    /// image model once (D-223). `pictures` are paths with their measured
+    /// width and height; the answer is one [`Reading`] each, in order. A
+    /// picture the helper cannot read answers a negative presence.
+    ///
+    /// # Errors
+    ///
+    /// The kit is missing its image model, the helper failed, or it answered
+    /// in a form this build cannot read.
+    pub fn bubbles(
+        &self,
+        ffmpeg: &Path,
+        pictures: &[(PathBuf, u32, u32)],
+        cancel: &Cancel,
+    ) -> Result<Vec<Reading>, TtsError> {
+        if pictures.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.sees_bubbles() {
+            return Err(TtsError::Unavailable {
+                provider: ID.to_owned(),
+                detail: "the thought-bubble finder's image model is not installed; install the \
+                         voices on this computer again to add it"
+                    .to_owned(),
+            });
+        }
+        let stem = std::env::temp_dir().join(format!(
+            "spoonstill-bubbles-{}-{}",
+            std::process::id(),
+            sequence()
+        ));
+        let list = stem.with_extension("txt");
+        let answer = stem.with_extension("tsv");
+        let cleanup = || {
+            let _ = std::fs::remove_file(&list);
+            let _ = std::fs::remove_file(&answer);
+        };
+        // One picture a line. A path the line format cannot carry is not
+        // sent, and reads as a picture with nothing found in it.
+        let sendable = |path: &Path| {
+            let text = path.to_string_lossy();
+            !text.contains('\t') && !text.contains('\n')
+        };
+        let lines: String = pictures
+            .iter()
+            .filter(|(path, _, _)| sendable(path))
+            .map(|(path, w, h)| format!("{}\t{w}\t{h}\n", path.display()))
+            .collect();
+        std::fs::write(&list, lines).map_err(|source| TtsError::Io {
+            path: list.clone(),
+            source,
+        })?;
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().min(8))
+            .to_string();
+        let models = self.models();
+        let result = self.run(
+            &[
+                "bubbles".as_ref(),
+                models.as_os_str(),
+                threads.as_ref(),
+                ffmpeg.as_os_str(),
+                list.as_os_str(),
+                answer.as_os_str(),
+            ],
+            Duration::from_secs(120)
+                + Duration::from_secs(3) * u32::try_from(pictures.len()).unwrap_or(u32::MAX),
+            cancel,
+        );
+        let finished = match result {
+            Ok(finished) => finished,
+            Err(error) => {
+                cleanup();
+                return Err(error);
+            }
+        };
+        if !finished.status.success() {
+            cleanup();
+            return Err(TtsError::Unavailable {
+                provider: ID.to_owned(),
+                detail: format!(
+                    "the thought-bubble finder failed: {}",
+                    last_line(&finished.stderr)
+                ),
+            });
+        }
+        let read = std::fs::read_to_string(&answer);
+        cleanup();
+        let tsv = read.map_err(|source| TtsError::Io {
+            path: answer.clone(),
+            source,
+        })?;
+        let mut found: std::collections::HashMap<String, Reading> =
+            std::collections::HashMap::new();
+        for line in tsv.lines().filter(|l| !l.trim().is_empty()) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let reading = fields
+                .split_first()
+                .and_then(|(path, rest)| Some(((*path).to_owned(), Reading::parse(rest)?)));
+            let Some((path, reading)) = reading else {
+                return Err(TtsError::Unavailable {
+                    provider: ID.to_owned(),
+                    detail: "the thought-bubble finder answered in a form this build cannot read"
+                        .to_owned(),
+                });
+            };
+            found.insert(path, reading);
+        }
+        let unread = Reading {
+            presence: -1.0,
+            x: 0.5,
+            y: 0.5,
+            apart: f64::INFINITY,
+            points: [(0.5, 0.5), (0.5, 0.5)],
+        };
+        Ok(pictures
+            .iter()
+            .map(|(path, _, _)| {
+                found
+                    .get(path.display().to_string().as_str())
+                    .copied()
+                    .unwrap_or(unread)
+            })
+            .collect())
+    }
+
+    /// When each word of `text` is said in `audio`, a PCM WAV (D-220).
+    ///
+    /// `Ok(None)` when the kit is not installed, or when the caption has no
+    /// Latin letters for the English recognizer to hear: the caller then times
+    /// the words as it did before, by sharing out the time between the pauses.
+    /// An error is a kit that is installed and failed, which the caller
+    /// reports.
+    ///
+    /// One word per whitespace-separated word of `text`, in order, spelled as
+    /// written — the recognizer decides when, never what.
+    ///
+    /// # Errors
+    ///
+    /// [`TtsError`] when the helper fails or its answer cannot be read.
+    pub fn align(
+        &self,
+        audio: &Path,
+        text: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<Vec<SpokenWord>>, TtsError> {
+        if !self.is_ready() || !text.chars().any(|c| c.is_ascii_alphabetic()) {
+            return Ok(None);
+        }
+        let stem = audio.with_extension(format!("align-{}-{}", std::process::id(), sequence()));
+        let script = stem.with_extension("txt");
+        let answer = stem.with_extension("tsv");
+        let cleanup = || {
+            let _ = std::fs::remove_file(&script);
+            let _ = std::fs::remove_file(&answer);
+        };
+        std::fs::write(&script, text).map_err(|source| TtsError::Io {
+            path: script.clone(),
+            source,
+        })?;
+        let models = self.models();
+        let threads = Slots::threads().to_string();
+        let result = self.run(
+            &[
+                "align".as_ref(),
+                models.as_os_str(),
+                threads.as_ref(),
+                audio.as_os_str(),
+                script.as_os_str(),
+                answer.as_os_str(),
+            ],
+            Duration::from_secs(120) + Duration::from_millis(40 * text.len() as u64),
+            cancel,
+        );
+        let finished = match result {
+            Ok(finished) => finished,
+            Err(error) => {
+                cleanup();
+                return Err(error);
+            }
+        };
+        if !finished.status.success() {
+            cleanup();
+            return Err(TtsError::NoAudio {
+                provider: ID.to_owned(),
+                text: opening(text),
+                detail: format!("word timing failed: {}", last_line(&finished.stderr)),
+            });
+        }
+        let read = std::fs::read_to_string(&answer);
+        cleanup();
+        let tsv = read.map_err(|source| TtsError::Io {
+            path: answer.clone(),
+            source,
+        })?;
+        let words = parse_words(&tsv).ok_or_else(|| TtsError::NoAudio {
+            provider: ID.to_owned(),
+            text: opening(text),
+            detail: "word timing answered in a form this build cannot read".to_owned(),
+        })?;
+        if words.len() != text.split_whitespace().count() {
+            return Err(TtsError::NoAudio {
+                provider: ID.to_owned(),
+                text: opening(text),
+                detail: format!(
+                    "word timing returned {} words for a caption of {}",
+                    words.len(),
+                    text.split_whitespace().count()
+                ),
+            });
+        }
+        Ok(Some(words))
+    }
+
+    /// Make or repair the environment, fetch the models, and say what ran.
+    fn install(&self) -> Result<String, String> {
+        let mut ran = Vec::new();
+        let mut tried = Vec::new();
+        let packages = |python: &Path| {
+            let mut command = FfmpegCommand::new(python);
+            command
+                .args([
+                    "-m",
+                    "pip",
+                    "install",
+                    "--upgrade",
+                    "--disable-pip-version-check",
+                    "--quiet",
+                ])
+                .args(PACKAGES);
+            command
+        };
+
+        // A working environment is updated in place; anything else is made
+        // from the first Python that can install the packages. Not every Python
+        // can: the speech libraries publish builds for some versions only, and
+        // on 2026-12-07 Homebrew's newest, 3.15, had none.
+        let mut made = false;
+        if self.python().exists() {
+            let command = packages(&self.python());
+            let shown = command.display();
+            match command.spawn().and_then(|c| c.wait_until(INSTALL_TIMEOUT)) {
+                Ok(finished) if finished.status.success() => {
+                    ran.push(shown);
+                    made = true;
+                }
+                Ok(finished) => tried.push(format!("`{shown}`: {}", last_line(&finished.stderr))),
+                Err(error) => tried.push(describe_failure("python", &error)),
+            }
+        }
+        if !made {
+            for (program, prefix) in pythons() {
+                let _ = std::fs::remove_dir_all(self.venv());
+                std::fs::create_dir_all(&self.root)
+                    .map_err(|e| format!("could not create {}: {e}", self.root.display()))?;
+                let mut venv = FfmpegCommand::new(&program);
+                venv.args(prefix).args(["-m", "venv"]).arg(self.venv());
+                let shown = venv.display();
+                match venv.spawn().and_then(|c| c.wait_until(INSTALL_TIMEOUT)) {
+                    Ok(finished) if finished.status.success() => {}
+                    Ok(finished) => {
+                        tried.push(format!("`{shown}`: {}", last_line(&finished.stderr)));
+                        continue;
+                    }
+                    Err(error) => {
+                        tried.push(describe_failure(&program.to_string_lossy(), &error));
+                        continue;
+                    }
+                }
+                let command = packages(&self.python());
+                let pip = command.display();
+                match command.spawn().and_then(|c| c.wait_until(INSTALL_TIMEOUT)) {
+                    Ok(finished) if finished.status.success() => {
+                        ran.push(shown);
+                        ran.push(pip);
+                        made = true;
+                        break;
+                    }
+                    Ok(finished) => tried.push(format!("`{pip}`: {}", last_line(&finished.stderr))),
+                    Err(error) => tried.push(describe_failure("python", &error)),
+                }
+            }
+        }
+        if !made {
+            let _ = std::fs::remove_dir_all(self.venv());
+            return Err(format!(
+                "no Python on this machine could install the voice kit. It needs Python 3.10 to \
+                 3.14 (python.org, or `brew install python@3.12`). Tried: {}",
+                tried.join("; ")
+            ));
+        }
+
+        let helper = self.helper().map_err(|e| e.to_string())?;
+        let mut prepare = FfmpegCommand::new(self.python());
+        prepare
+            .arg("-I")
+            .arg(&helper)
+            .arg("prepare")
+            .arg(self.models());
+        let shown = prepare.display();
+        match prepare.spawn().and_then(|c| c.wait_until(PREPARE_TIMEOUT)) {
+            Ok(finished) if finished.status.success() => ran.push(shown),
+            Ok(finished) => {
+                return Err(format!(
+                    "fetching the voice models failed: {}",
+                    last_line(&finished.stderr)
+                ));
+            }
+            Err(error) => return Err(describe_failure("python", &error)),
+        }
+        match self.missing() {
+            None => Ok(ran.join(" && ")),
+            Some(what) => Err(format!("the install finished but {what}")),
+        }
+    }
+}
+
+/// The Pythons Install tries, best first: the versions the speech libraries
+/// publish builds for, then whatever `python3` is.
+fn pythons() -> Vec<(PathBuf, Vec<&'static str>)> {
+    const VERSIONS: [&str; 5] = ["3.12", "3.13", "3.11", "3.14", "3.10"];
+    let mut out: Vec<(PathBuf, Vec<&'static str>)> = Vec::new();
+    if cfg!(windows) {
+        for version in VERSIONS {
+            out.push((
+                locate("py"),
+                vec![match version {
+                    "3.12" => "-3.12",
+                    "3.13" => "-3.13",
+                    "3.11" => "-3.11",
+                    "3.14" => "-3.14",
+                    _ => "-3.10",
+                }],
+            ));
+        }
+        out.push((locate("python"), Vec::new()));
+        return out;
+    }
+    for version in VERSIONS {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let path = Path::new(dir).join(format!("python{version}"));
+            if path.is_file() {
+                out.push((path, Vec::new()));
+            }
+        }
+        let framework = PathBuf::from(format!(
+            "/Library/Frameworks/Python.framework/Versions/{version}/bin/python3"
+        ));
+        if framework.is_file() {
+            out.push((framework, Vec::new()));
+        }
+        let located = locate(&format!("python{version}"));
+        if located.is_absolute() && located.is_file() && !out.iter().any(|(p, _)| *p == located) {
+            out.push((located, Vec::new()));
+        }
+    }
+    out.push((locate("python3"), Vec::new()));
+    out
+}
+
+/// A program inside a virtual environment, spelled the way the platform lays
+/// one out.
+fn in_venv(root: &Path, program: &str) -> PathBuf {
+    if cfg!(windows) {
+        root.join("Scripts").join(format!("{program}.exe"))
+    } else {
+        root.join("bin").join(program)
+    }
+}
+
+fn last_line(stderr: &str) -> String {
+    stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.contains("[warning]"))
+        .unwrap_or("no output")
+        .to_owned()
+}
+
+fn sequence() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Word times as the helper writes them and a saved timing keeps them: a
+/// `#` line, then one `start<TAB>end<TAB>word` line a word.
+#[must_use]
+pub fn format_words(words: &[SpokenWord]) -> String {
+    let mut out = format!("# {} words, {ALIGNMENT}\n", words.len());
+    for word in words {
+        out.push_str(&format!(
+            "{:.3}\t{:.3}\t{}\n",
+            word.start, word.end, word.text
+        ));
+    }
+    out
+}
+
+/// Read back what [`format_words`] or the helper wrote; `None` for anything
+/// else, so a damaged file is listened to again rather than trusted.
+#[must_use]
+pub fn parse_words(tsv: &str) -> Option<Vec<SpokenWord>> {
+    let mut words = Vec::new();
+    for line in tsv.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
+        let mut parts = line.splitn(3, '\t');
+        let start: f64 = parts.next()?.parse().ok()?;
+        let end: f64 = parts.next()?.parse().ok()?;
+        let text = parts.next()?.to_owned();
+        if !(start.is_finite() && end.is_finite() && end >= start && start >= 0.0) {
+            return None;
+        }
+        words.push(SpokenWord { text, start, end });
+    }
+    Some(words)
+}
+
+/// How many helper calls run at once, machine-wide (D-220).
+///
+/// Every worker of every pool shares these, so a render with eight audio
+/// workers and four segment workers still runs only this many models.
+struct Slots {
+    free: Mutex<usize>,
+    returned: Condvar,
+}
+
+/// A held slot, given back on drop.
+struct Slot;
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let slots = Slots::shared();
+        let mut free = slots
+            .free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *free += 1;
+        slots.returned.notify_one();
+    }
+}
+
+impl Slots {
+    fn shared() -> &'static Slots {
+        static SHARED: OnceLock<Slots> = OnceLock::new();
+        SHARED.get_or_init(|| Slots {
+            free: Mutex::new(Self::count()),
+            returned: Condvar::new(),
+        })
+    }
+
+    fn cores() -> usize {
+        std::thread::available_parallelism().map_or(2, std::num::NonZero::get)
+    }
+
+    /// Half the cores' worth of calls, between one and four: each call is two
+    /// threads and about 570 MB, so four is about 2.3 GB at most.
+    fn count() -> usize {
+        (Self::cores() / 2).clamp(1, 4)
+    }
+
+    /// Threads for one call.
+    fn threads() -> usize {
+        Self::cores().clamp(1, 2)
+    }
+
+    /// Wait for a slot, or `None` if the run is stopped while waiting.
+    fn take(&self, cancel: &Cancel) -> Option<Slot> {
+        let mut free = self
+            .free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if cancel.is_requested() {
+                return None;
+            }
+            if *free > 0 {
+                *free -= 1;
+                return Some(Slot);
+            }
+            free = self
+                .returned
+                .wait_timeout(free, Duration::from_millis(100))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// The voice a line is spoken in, by its canonical name, or the sentence
+/// saying why it cannot be.
+fn voice_for(requested: &str, text: &str) -> Result<&'static str, String> {
+    let language = spoonstill_core::language::of(text);
+    let wanted = requested.trim();
+    if wanted.is_empty() || wanted.eq_ignore_ascii_case("default") {
+        return match language {
+            None => Ok(DEFAULT_VOICE),
+            Some("hi") => Ok(HINDI_VOICE),
+            Some(other) => Err(format!(
+                "this line is written in {other}, and the voices on this computer read English \
+                 and Hindi. Choose a Microsoft voice for it."
+            )),
+        };
+    }
+    let Some(&(id, locale, _, _)) = VOICES
+        .iter()
+        .find(|(id, ..)| id.eq_ignore_ascii_case(wanted))
+    else {
+        return Err(format!(
+            "there is no voice called {wanted:?} on this computer; the voices are {}",
+            VOICES.iter().map(|v| v.0).collect::<Vec<_>>().join(", ")
+        ));
+    };
+    let reads = if locale.starts_with("hi") {
+        Some("hi")
+    } else {
+        None
+    };
+    if reads != language {
+        let script = language.unwrap_or("English");
+        let instead = if language == Some("hi") {
+            HINDI_VOICE
+        } else {
+            DEFAULT_VOICE
+        };
+        return Err(format!(
+            "this line is written in {script}, and {id} cannot read it. Choose {instead}, or \
+             name no voice and the script chooses."
+        ));
+    }
+    Ok(id)
+}
+
+/// The local provider.
+#[derive(Debug, Clone)]
+pub struct Kokoro {
+    kit: Option<Kit>,
+}
+
+impl Kokoro {
+    /// The provider over this machine's kit.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Kokoro {
+            kit: Kit::from_env(),
+        }
+    }
+
+    /// The provider over the kit in `root`. Tests.
+    #[must_use]
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Kokoro {
+            kit: Some(Kit::at(root)),
+        }
+    }
+
+    fn remedy(&self) -> Remedy {
+        Remedy::installable(
+            "The voices made on this computer — Atlas, Kai, Nova and more — are not installed \
+             yet. Press Install: it fetches about 750 MB once (the voice and word-timing models \
+             and the programs that run them) and takes a few minutes. After that they need no \
+             internet and no account.",
+            ID,
+            self.kit
+                .as_ref()
+                .and_then(Kit::missing)
+                .unwrap_or_else(|| "this machine has no folder for application data".to_owned()),
+        )
+    }
+}
+
+impl Provider for Kokoro {
+    fn id(&self) -> &str {
+        ID
+    }
+
+    fn availability(&self) -> Availability {
+        match &self.kit {
+            Some(kit) if kit.is_ready() => Availability::Ready,
+            _ => Availability::Missing(self.remedy()),
+        }
+    }
+
+    fn voices(&self) -> Result<Vec<Voice>, TtsError> {
+        // The list is this build's, installed or not: it is what Install will
+        // make available, and the window shows it beside the Install button.
+        Ok(VOICES
+            .iter()
+            .map(|(id, locale, gender, note)| Voice {
+                id: (*id).to_owned(),
+                locale: (*locale).to_owned(),
+                gender: (*gender).to_owned(),
+                note: (*note).to_owned(),
+            })
+            .collect())
+    }
+
+    fn default_voice(&self) -> &str {
+        DEFAULT_VOICE
+    }
+
+    fn install(&self) -> Result<String, TtsError> {
+        let kit = self.kit.as_ref().ok_or_else(|| TtsError::Unavailable {
+            provider: ID.to_owned(),
+            detail: "this machine has no folder for application data".to_owned(),
+        })?;
+        kit.install().map_err(|detail| TtsError::Unavailable {
+            provider: ID.to_owned(),
+            detail,
+        })
+    }
+
+    fn speak(
+        &self,
+        request: &Request<'_>,
+        destination: &Path,
+        cancel: &Cancel,
+    ) -> Result<Spoken, TtsError> {
+        let kit = match &self.kit {
+            Some(kit) if kit.is_ready() => kit,
+            _ => {
+                return Err(TtsError::Unavailable {
+                    provider: ID.to_owned(),
+                    detail: self.remedy().need,
+                });
+            }
+        };
+        if request.text.trim().is_empty() {
+            return Err(TtsError::BadRequest {
+                provider: ID.to_owned(),
+                detail: "the line is empty".to_owned(),
+            });
+        }
+        let voice =
+            voice_for(request.voice, request.text).map_err(|detail| TtsError::BadRequest {
+                provider: ID.to_owned(),
+                detail,
+            })?;
+        let speed = match request.setting("speed") {
+            None => 1.0,
+            Some(text) => match text.trim().parse::<f64>() {
+                Ok(speed) if (0.5..=2.0).contains(&speed) => speed,
+                _ => {
+                    return Err(TtsError::BadRequest {
+                        provider: ID.to_owned(),
+                        detail: format!("speed {text:?} is not a number from 0.5 to 2.0"),
+                    });
+                }
+            },
+        };
+
+        let script =
+            destination.with_extension(format!("text-{}-{}", std::process::id(), sequence()));
+        std::fs::write(&script, request.text).map_err(|source| TtsError::Io {
+            path: script.clone(),
+            source,
+        })?;
+        let models = kit.models();
+        let threads = Slots::threads().to_string();
+        let speed_text = format!("{speed:.3}");
+        // A minute to start, and a second for every ten characters: Kokoro on
+        // one thread speaks at about real time, ten characters a second of it.
+        let limit = Duration::from_secs(60)
+            + Duration::from_millis(100 * request.text.chars().count() as u64);
+        let mut how = String::new();
+        let outcome = kit.run(
+            &[
+                "speak".as_ref(),
+                models.as_os_str(),
+                threads.as_ref(),
+                voice.as_ref(),
+                speed_text.as_ref(),
+                script.as_os_str(),
+                destination.as_os_str(),
+            ],
+            limit,
+            cancel,
+        );
+        let _ = std::fs::remove_file(&script);
+        let finished = outcome.inspect_err(|_| {
+            let _ = std::fs::remove_file(destination);
+        })?;
+        how.push_str(&finished.command);
+        let bytes = std::fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
+        if !finished.status.success() || bytes <= 44 {
+            let _ = std::fs::remove_file(destination);
+            return Err(TtsError::NoAudio {
+                provider: ID.to_owned(),
+                text: opening(request.text),
+                detail: last_line(&finished.stderr),
+            });
+        }
+        // The text went in a file, so the command line names no word of it
+        // (D-016) and is safe to log as it is.
+        Ok(Spoken {
+            bytes,
+            how,
+            voice: voice.to_owned(),
+            attempts: 1,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The voices this module offers are the voices the helper can make: a
+    /// name here with no recipe there is a voice the window lists and the
+    /// render refuses.
+    #[test]
+    fn every_listed_voice_has_a_recipe_in_the_helper_and_back() {
+        for (id, ..) in VOICES {
+            assert!(
+                HELPER.contains(&format!("    \"{id}\": {{")),
+                "{id} has no recipe in kokoro.py"
+            );
+        }
+        let recipes = HELPER
+            .lines()
+            .filter(|l| l.starts_with("    \"") && l.contains("\": {\"mix\""))
+            .count();
+        assert_eq!(
+            recipes,
+            VOICES.len(),
+            "kokoro.py has a recipe this list does not offer"
+        );
+    }
+
+    #[test]
+    fn a_line_with_no_voice_named_gets_one_for_its_script() {
+        assert_eq!(voice_for("", "He opens his eyes."), Ok("Atlas"));
+        assert_eq!(voice_for("default", "He opens his eyes."), Ok("Atlas"));
+        assert_eq!(voice_for("", "वह अपनी आँखें खोलता है।"), Ok("Arjun"));
+        assert!(
+            voice_for("", "Он открывает глаза.")
+                .unwrap_err()
+                .contains("Microsoft")
+        );
+    }
+
+    #[test]
+    fn a_named_voice_is_found_in_any_case_and_refused_for_the_wrong_script() {
+        assert_eq!(voice_for("nova", "A line."), Ok("Nova"));
+        assert_eq!(voice_for("KABIR", "एक पंक्ति।"), Ok("Kabir"));
+        let refusal = voice_for("Atlas", "एक पंक्ति।").unwrap_err();
+        assert!(refusal.contains("Arjun"), "{refusal}");
+        let refusal = voice_for("Meera", "A line.").unwrap_err();
+        assert!(refusal.contains("Atlas"), "{refusal}");
+        let refusal = voice_for("Brian", "A line.").unwrap_err();
+        assert!(refusal.contains("Atlas, Kai, Nova"), "{refusal}");
+    }
+
+    #[test]
+    fn the_answer_is_read_back_word_for_word_and_nonsense_is_refused() {
+        let words =
+            parse_words("# heard 2 of 2\n0.000\t0.120\tBase\n0.120\t0.400\tCity,\n").unwrap();
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[1].text, "City,");
+        assert!((words[1].start - 0.12).abs() < 1e-9);
+        assert!(parse_words("0.5\t0.2\tbackwards\n").is_none());
+        assert!(parse_words("NaN\t0.2\tx\n").is_none());
+        assert!(parse_words("0.1\tword\n").is_none());
+    }
+
+    /// An empty kit folder is a provider that says Install, and an `align`
+    /// that steps aside rather than failing the render.
+    /// The helper is written once per build and replaces the ones earlier
+    /// builds left, so an update does not leave a script behind for good.
+    #[test]
+    fn writing_the_helper_takes_the_old_ones_away() {
+        let root =
+            std::env::temp_dir().join(format!("spoonstill-kokoro-helper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("a folder");
+        std::fs::write(root.join("voicekit-0000000000000000.py"), "old").expect("an old helper");
+        std::fs::write(root.join("notes.txt"), "kept").expect("something else");
+        let kit = Kit::at(root.clone());
+        let path = kit.helper().expect("written");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), HELPER);
+        let mut left: Vec<String> = std::fs::read_dir(&root)
+            .expect("listed")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let ours = path
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(left, vec!["notes.txt".to_owned(), ours]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_kit_asks_to_be_installed_and_alignment_steps_aside() {
+        let root =
+            std::env::temp_dir().join(format!("spoonstill-kokoro-empty-{}", std::process::id()));
+        let provider = Kokoro::at(&root);
+        match provider.availability() {
+            Availability::Missing(remedy) => {
+                assert_eq!(remedy.install.as_deref(), Some(ID));
+                assert!(
+                    remedy.detail.contains("Python environment"),
+                    "{}",
+                    remedy.detail
+                );
+            }
+            Availability::Ready => panic!("an empty folder is not a kit"),
+        }
+        let kit = Kit::at(&root);
+        assert!(
+            kit.align(&root.join("x.wav"), "Some words.", &Cancel::new())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(provider.voices().unwrap().len(), VOICES.len());
+        assert_eq!(provider.default_voice(), "Atlas");
+    }
+
+    #[test]
+    fn slots_and_threads_share_the_machine_out() {
+        assert!((1..=4).contains(&Slots::count()));
+        assert!((1..=2).contains(&Slots::threads()));
+    }
+}

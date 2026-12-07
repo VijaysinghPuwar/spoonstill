@@ -30,6 +30,7 @@
 #![warn(missing_docs)]
 
 pub mod edge;
+pub mod kokoro;
 pub mod pace;
 
 use std::path::Path;
@@ -317,7 +318,10 @@ pub trait Provider: Send + Sync {
 /// room for another (the `MoneyPrinterTurbo/app/services/voice.py` mistake).
 #[must_use]
 pub fn providers() -> Vec<Box<dyn Provider>> {
-    vec![Box::new(edge::Edge::from_env())]
+    vec![
+        Box::new(edge::Edge::from_env()),
+        Box::new(kokoro::Kokoro::from_env()),
+    ]
 }
 
 /// Find one by the name a project used.

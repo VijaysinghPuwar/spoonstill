@@ -179,6 +179,10 @@ struct ProjectView {
     aspect: String,
     /// The project's own short edge, which the size chooser opens on.
     short_edge: u32,
+    /// The largest short edge at which every still shows at its own detail,
+    /// when the stills are smaller than the frame (D-188) — offered in the size
+    /// chooser, because the warning that names it is read here too (D-220).
+    native_short_edge: Option<u32>,
     /// Whether `project.yaml` asks for burned-in subtitles (D-106).
     subtitles: bool,
     /// Which theme it names, resolved to a real one.
@@ -187,6 +191,8 @@ struct ProjectView {
     subtitle_placement: String,
     /// Whether `project.yaml` asks for a `.srt` beside the film (D-214).
     subtitle_file: bool,
+    /// Which camera it names (D-220): `classic` or `recap`.
+    camera: String,
     scenes: Vec<SceneView>,
     /// Scenes waiting for a picture, in film order (D-193).
     waiting: Vec<WaitingView>,
@@ -1131,10 +1137,20 @@ async fn validate_project_inner(
             geometry: format!("{}x{} @ {} fps", spec.width(), spec.height(), spec.fps()),
             aspect: spec.aspect().as_str().to_owned(),
             short_edge: spec.short_edge(),
+            native_short_edge: project
+                .problems
+                .iter()
+                .find_map(|problem| match &problem.kind {
+                    spoonstill_core::ProblemKind::UndersizedSources {
+                        native_short_edge, ..
+                    } => *native_short_edge,
+                    _ => None,
+                }),
             subtitles: project.settings.subtitles,
             subtitle_theme: project.settings.subtitle_theme.as_str().to_owned(),
             subtitle_placement: project.settings.subtitle_placement.as_str().to_owned(),
             subtitle_file: project.settings.subtitle_file,
+            camera: project.settings.camera.as_str().to_owned(),
             has_errors: project.has_errors(),
             empty: project.scenes.is_empty()
                 && project.awaiting.is_empty()
@@ -1414,7 +1430,17 @@ async fn create_project(session: State<'_, Session>, path: String) -> Result<Str
 
 async fn create_project_inner(session: &Session, path: String) -> Result<String, String> {
     let root = tauri::async_runtime::spawn_blocking(move || {
-        spoonstill_app::create_project(std::path::Path::new(&path)).map_err(|e| e.to_string())
+        match spoonstill_app::create_project(std::path::Path::new(&path)) {
+            Ok(root) => Ok(root),
+            // A folder that is already a project is opened, not refused
+            // (D-224). The refusal exists so that a new film is never made on
+            // top of another; choosing your own folder of pictures under "New
+            // project" asks for neither, and answering it with an error in the
+            // status line left the operator on Home with nothing open — twice,
+            // with Samir and with a folder of twenty upscaled stills.
+            Err(spoonstill_app::IngestError::AlreadyAProject { path, .. }) => Ok(path),
+            Err(error) => Err(error.to_string()),
+        }
     })
     .await
     .map_err(|e| format!("the folder could not be made: {e}"))??;
@@ -2050,6 +2076,25 @@ struct RenderRequest {
     aspect: Option<String>,
     /// The same, for the size: a name (`4k`) or a short edge in pixels.
     resolution: Option<String>,
+    /// Speak with this provider, for this run only — the Voice screen's
+    /// "Online" or "On this computer" (D-220). `None` leaves the project's own.
+    provider: Option<String>,
+    /// Move the camera this way, for this run only (D-220). `None` leaves the
+    /// project's own.
+    camera: Option<String>,
+}
+
+/// The cameras, for the Output screen's chooser (D-220).
+#[tauri::command]
+fn cameras() -> Vec<ThemeView> {
+    spoonstill_core::Camera::ALL
+        .into_iter()
+        .map(|camera| ThemeView {
+            id: camera.as_str().to_owned(),
+            description: camera.description().to_owned(),
+            default: camera == spoonstill_core::Camera::default(),
+        })
+        .collect()
 }
 
 /// The subtitle themes, for the window's chooser (D-106).
@@ -2219,7 +2264,23 @@ async fn render_project_inner(
         subtitle_file,
         aspect,
         resolution,
+        provider,
+        camera,
     } = request;
+
+    // Refused here like the theme below: a name the window should never have
+    // sent is a bug worth seeing (D-055).
+    let camera = match camera.filter(|c| !c.is_empty()) {
+        None => None,
+        Some(name) => Some(
+            spoonstill_core::Camera::parse(&name)
+                .ok_or_else(|| format!("{name:?} is not a camera. It is classic or recap."))?,
+        ),
+    };
+    let provider = provider.filter(|p| !p.is_empty());
+    if let Some(name) = &provider {
+        spoonstill_app::tts::provider(name).map_err(|e| e.to_string())?;
+    }
 
     // Refused here rather than deep in the render, for the same reason the
     // output path is: a name the window should never have sent is a bug worth
@@ -2286,6 +2347,8 @@ async fn render_project_inner(
                 // An override for this run. Nothing here writes to
                 // `project.yaml` (D-013).
                 voice: voice.filter(|v| !v.is_empty()),
+                provider,
+                camera,
                 out,
                 subtitles,
                 subtitle_theme,
@@ -2733,6 +2796,7 @@ fn main() {
             remove_scene,
             move_scene,
             subtitle_themes,
+            cameras,
             output_formats,
             subtitle_preview,
             render_project,
@@ -3027,16 +3091,14 @@ mod tests {
             "the photograph is not in the project"
         );
 
-        // A refused folder is not adopted: the window stays open on the project
-        // it has, rather than pointing at one that was never made. A folder
-        // that already holds stills is D-080's refusal.
-        let elsewhere = dir.join("somebody elses photographs");
-        std::fs::create_dir_all(&elsewhere).expect("scratch");
-        std::fs::write(elsewhere.join("001.jpg"), b"not really a photograph").expect("scratch");
+        // A refused path is not adopted: the window stays open on the project
+        // it has, rather than pointing at one that was never made.
+        let not_a_folder = dir.join("a file, not a folder");
+        std::fs::write(&not_a_folder, b"text").expect("scratch");
         assert!(
             tauri::async_runtime::block_on(create_project_inner(
                 &session,
-                elsewhere.display().to_string()
+                not_a_folder.display().to_string()
             ))
             .is_err()
         );
@@ -3044,7 +3106,34 @@ mod tests {
             project_root(&session, &root).expect("still the project that was made"),
             PathBuf::from(&root)
         );
-        assert!(project_root(&session, &elsewhere.display().to_string()).is_err());
+
+        // D-224. A folder that already holds pictures is opened, not refused —
+        // the operator chose their own folder under "New project" — and the
+        // window is then open on it, exactly as "Open" would leave it. D-080's
+        // rule still holds: nothing is made on top of it.
+        let elsewhere = dir.join("somebody elses photographs");
+        std::fs::create_dir_all(&elsewhere).expect("scratch");
+        std::fs::write(elsewhere.join("001.jpg"), b"not really a photograph").expect("scratch");
+        let opened = tauri::async_runtime::block_on(create_project_inner(
+            &session,
+            elsewhere.display().to_string(),
+        ))
+        .expect("a folder of pictures opens");
+        assert_eq!(PathBuf::from(&opened), elsewhere);
+        assert_eq!(
+            project_root(&session, &opened).expect("the window is open on it"),
+            elsewhere
+        );
+        let held: Vec<_> = std::fs::read_dir(&elsewhere)
+            .expect("listed")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            held,
+            vec![std::ffi::OsString::from("001.jpg")],
+            "nothing was made in it"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

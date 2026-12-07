@@ -35,6 +35,7 @@
 
 use crate::geometry::{OutputSpec, SourceGeometry};
 use crate::hash::fnv1a_fields;
+use crate::shot::{Ease, Key, Shot};
 use core::fmt;
 
 /// Colour normalization pinned into every segment (D-037).
@@ -43,6 +44,18 @@ use core::fmt;
 /// segment-profile mismatch, and per D-041 the concat demuxer will not mention
 /// it.
 const COLOUR: &str = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
+
+/// Recap Forge's grade (D-224), as FFmpeg's `eq`.
+const GRADE: &str = "eq=saturation=1.10:contrast=1.07:brightness=0.008";
+
+/// Recap Forge's `make_vignette` at the reference's 0.2 (D-224), as an FFmpeg
+/// expression in a picture's `X`, `Y`, `W` and `H`: 1 within 45% of the way
+/// from the middle to a corner, falling to 0.8 at the corners along a 1.6
+/// power, measured on the frame's own proportions. FFmpeg's own `vignette`
+/// was measured and does not have this shape — it darkens from the middle out
+/// and, shaped to a 16:9 frame, turns the corners black.
+const VIGNETTE: &str =
+    "(1-0.2*pow(clip((hypot((X-W/2)/(W/2),(Y-H/2)/(H/2))/sqrt(2)-0.45)/0.55,0,1),1.6))";
 
 /// How the camera moves across the still.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -233,6 +246,79 @@ pub const MAX_AMOUNT: f64 = 0.50;
 /// The zoom span every benchmark in `ffmpeg-findings.md` was taken at.
 pub const DEFAULT_AMOUNT: f64 = 0.10;
 
+/// How the camera behaves at each cut and through each shot (D-220).
+///
+/// A property of the whole film, not of one scene: a recap channel's look is
+/// that **every** cut lands the same way, so a film is rendered under one camera
+/// and the choice is made once — `camera:` in `project.yaml`, `--camera` on
+/// the command line, the Camera choice in the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Camera {
+    /// The move runs at an even speed from the first frame to the last, and a
+    /// cut is a cut. **The default, and it must stay the default**: every film
+    /// made before D-220 was made with it, and a project that does not say
+    /// `camera:` renders exactly the segments it always has.
+    #[default]
+    Classic,
+    /// The recap-channel look (D-220). Each shot opens on a **zoom punch** — the
+    /// new still lands 10–14% too close and settles in a fifth of a second —
+    /// and its move then eases in and out instead of running at an even speed.
+    /// Measured off the channel the author asked to match: a straight cut, the
+    /// image 10–15% too big, settled in 5–7 frames at 30 fps, then a slow push.
+    Recap,
+}
+
+impl Camera {
+    /// Every camera, in the order a chooser should offer them.
+    pub const ALL: [Camera; 2] = [Camera::Classic, Camera::Recap];
+
+    /// The name in `project.yaml`, on the command line and in the cache key.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Camera::Classic => "classic",
+            Camera::Recap => "recap",
+        }
+    }
+
+    /// One line an operator can choose between.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Camera::Classic => {
+                "A slow, even zoom or pan on every still, and a plain cut between them."
+            }
+            Camera::Recap => {
+                "Most cuts land with a zoom punch; some whip across or dissolve, and time passing dips to black. A shot with a thought bubble zooms or slides into it; the rest push or pan on a smooth ease. Recap-channel style."
+            }
+        }
+    }
+
+    /// Parse the `camera:` value or `--camera`. Case-insensitive.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let wanted = text.trim().to_ascii_lowercase();
+        Camera::ALL
+            .into_iter()
+            .find(|camera| camera.as_str() == wanted)
+    }
+}
+
+impl fmt::Display for Camera {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How long the zoom punch takes to settle, in seconds (D-220).
+///
+/// Six frames at 30 fps, twelve at 60: the channel this matches settles in
+/// five to seven frames at 30.
+pub const PUNCH_SECONDS: f64 = 0.2;
+
+/// The punch sizes a seeded scene chooses between — 10%, 12% or 14% too close.
+const PUNCH_AMOUNTS: [f64; 3] = [0.10, 0.12, 0.14];
+
 /// One camera move: what it does, how far, and about which point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MotionSpec {
@@ -245,6 +331,21 @@ pub struct MotionSpec {
     /// The seed this spec was derived from, carried so it can be written into
     /// state and the cache key (D-035, D-043). Zero when hand-specified.
     pub seed: u64,
+    /// How the shot opens and how the move is paced (D-220).
+    /// [`Camera::Classic`] unless the film asked for another.
+    pub camera: Camera,
+    /// Whether the cut into this scene lands with the zoom punch, under
+    /// [`Camera::Recap`] (D-221). Recap Forge punches only the cuts whose
+    /// transition is a punch; the others slide, wipe or dissolve in, and a
+    /// punch on top of those is two effects at once. Ignored by
+    /// [`Camera::Classic`], which never punches.
+    pub punch_in: bool,
+    /// The move a [`Camera::Recap`] shot makes, planned for the whole film by
+    /// [`crate::shot::plan`] — Recap Forge's camera, aimed at the picture's
+    /// points of interest and at a thought bubble when it holds one
+    /// (D-223, D-224). `None` for the plain camera, and for a Recap shot
+    /// rendered on its own, which then makes its seeded move on an ease.
+    pub shot: Option<Shot>,
 }
 
 /// Which rule decides a scene's Ken Burns move (D-153).
@@ -310,6 +411,34 @@ impl MotionSpec {
             amount: clamp_amount(amount),
             anchor,
             seed: 0,
+            camera: Camera::Classic,
+            punch_in: true,
+            shot: None,
+        }
+    }
+
+    /// The same move, under `camera`.
+    #[must_use]
+    pub const fn with_camera(mut self, camera: Camera) -> Self {
+        self.camera = camera;
+        self
+    }
+
+    /// How far too close the shot opens, as a fraction — zero under
+    /// [`Camera::Classic`], which has no punch.
+    ///
+    /// Taken from bits of the seed that choose nothing else, so a scene's
+    /// kind, anchor and amount are exactly what they are under `classic` and
+    /// only the punch is new. A hand-specified move (seed zero) gets the
+    /// smallest punch.
+    #[must_use]
+    pub fn punch(&self) -> f64 {
+        match self.camera {
+            Camera::Classic => 0.0,
+            Camera::Recap if !self.punch_in => 0.0,
+            Camera::Recap => {
+                PUNCH_AMOUNTS[((self.seed >> 52) % PUNCH_AMOUNTS.len() as u64) as usize]
+            }
         }
     }
 
@@ -383,18 +512,34 @@ impl MotionSpec {
             amount: clamp_amount(amount),
             anchor,
             seed,
+            camera: Camera::Classic,
+            punch_in: true,
+            shot: None,
         }
     }
 
     /// A short stable description, for logs, state, and the cache key.
+    ///
+    /// **Unchanged under [`Camera::Classic`]**, character for character: the
+    /// segment key is built from this string (D-043), and a film that never
+    /// asked for a camera must find every segment it already has (D-220).
     #[must_use]
     pub fn descriptor(&self) -> String {
-        format!(
+        let plain = format!(
             "{}@{}:{:.4}",
             self.kind.as_str(),
             self.anchor.as_str(),
             self.amount
-        )
+        );
+        match self.camera {
+            Camera::Classic => plain,
+            Camera::Recap => {
+                let shot = self
+                    .shot
+                    .map_or_else(String::new, |shot| format!("+shot:{}", shot.descriptor()));
+                format!("{plain}+recap:{:.2}{shot}", self.punch())
+            }
+        }
     }
 }
 
@@ -435,6 +580,32 @@ pub fn build_filter(
     frames: u32,
 ) -> String {
     let frames = frames.max(1);
+    let expressions = match motion.camera {
+        Camera::Classic => {
+            let p = progress_expr(frames);
+            (
+                zoom_expr(motion, &p),
+                axis_expr(Axis::X, motion, &p),
+                axis_expr(Axis::Y, motion, &p),
+            )
+        }
+        Camera::Recap => recap_exprs(motion, frames, output.fps()),
+    };
+    // The reference's look belongs to the planned Recap shot only: the plain
+    // camera's chain stays byte for byte what it was (D-043).
+    let look = (motion.camera == Camera::Recap && motion.shot.is_some()).then_some("c");
+    chain(source, output, &expressions, frames, look)
+}
+
+/// The chain around a move: square pixels, the cover-fit, `zoompan` with these
+/// `z`, `x` and `y` for `frames` frames, and the fixed tail.
+fn chain(
+    source: SourceGeometry,
+    output: OutputSpec,
+    (z, x, y): &(String, String, String),
+    frames: u32,
+    look: Option<&str>,
+) -> String {
     let (pw, ph) = (output.prescale_width(), output.prescale_height());
 
     let mut chain = String::with_capacity(320);
@@ -459,16 +630,38 @@ pub fn build_filter(
          crop={pw}:{ph},"
     ));
 
+    // D-224: the reference's grade, once, on the still — Recap Forge's
+    // `_grade`: saturation up a tenth, contrast up 7%, two levels brighter.
+    if look.is_some() {
+        chain.push_str(&format!("{GRADE},"));
+    }
+
     // D-030: d=N on a single non-looped still. The frame count is structural.
     chain.push_str(&format!(
         "zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={w}x{h}:fps={fps}",
-        z = zoom_expr(motion, frames),
-        x = axis_expr(Axis::X, motion, frames),
-        y = axis_expr(Axis::Y, motion, frames),
         w = output.width(),
         h = output.height(),
         fps = output.fps(),
     ));
+
+    // D-224: and its vignette, on every frame, before the tail.
+    // The mask is drawn once, a single frame that `lut2` holds for every
+    // frame after it; light above black is scaled by it, and colour toward
+    // neutral by the same amount, which is what scaling RGB does. Labels are
+    // tagged so a scene's camera and its transition's held frame can each have
+    // one in the same graph.
+    if let Some(tag) = look {
+        chain.push_str(&format!(
+            ",format=yuv420p[vg{tag}];\
+             color=c=black:s={w}x{h}:r={fps},format=yuv420p,trim=end_frame=1,\
+             geq=lum='255*{VIGNETTE}':cb='255*{VIGNETTE}':cr='255*{VIGNETTE}'[vm{tag}];\
+             [vg{tag}][vm{tag}]lut2=c0='(x-16)*y/255+16':c1='(x-128)*y/255+128':\
+             c2='(x-128)*y/255+128'",
+            w = output.width(),
+            h = output.height(),
+            fps = output.fps(),
+        ));
+    }
 
     // D-037, then D-033, then the pixel format. This tail is not negotiable.
     chain.push(',');
@@ -493,9 +686,8 @@ fn progress_expr(frames: u32) -> String {
     format!("min(on/{},1)", frames - 1)
 }
 
-fn zoom_expr(motion: MotionSpec, frames: u32) -> String {
+fn zoom_expr(motion: MotionSpec, p: &str) -> String {
     let a = expr_num(motion.amount);
-    let p = progress_expr(frames);
     match motion.kind {
         MotionKind::ZoomIn => format!("1+{a}*{p}"),
         MotionKind::ZoomOut => format!("1+{a}-{a}*{p}"),
@@ -522,16 +714,15 @@ enum Axis {
 /// construction — a constant anchor fraction, or `min(on/D,1)` which cannot
 /// exceed 1 — no reachable value of `on` addresses a pixel outside the canvas.
 /// There is no clamp because there is nothing to clamp.
-fn axis_expr(axis: Axis, motion: MotionSpec, frames: u32) -> String {
+fn axis_expr(axis: Axis, motion: MotionSpec, p: &str) -> String {
     let (ax, ay) = motion.anchor.fractions();
-    let p = progress_expr(frames);
 
     let fraction = match (axis, motion.kind) {
         // Camera tracks right: the window travels from the left edge to the
         // right edge. "Left" and "right" name the camera move, not the image.
-        (Axis::X, MotionKind::PanRight) => p,
+        (Axis::X, MotionKind::PanRight) => p.to_owned(),
         (Axis::X, MotionKind::PanLeft) => format!("1-{p}"),
-        (Axis::Y, MotionKind::PanDown) => p,
+        (Axis::Y, MotionKind::PanDown) => p.to_owned(),
         (Axis::Y, MotionKind::PanUp) => format!("1-{p}"),
         // Every other case is the anchor: the fixed point of a zoom, or the
         // cross-axis position of a pan.
@@ -543,6 +734,172 @@ fn axis_expr(axis: Axis, motion: MotionSpec, frames: u32) -> String {
         Axis::X => format!("({fraction})*(iw-iw/zoom)"),
         Axis::Y => format!("({fraction})*(ih-ih/zoom)"),
     }
+}
+
+/// The frames a zoom punch takes to settle at `fps` (D-220): never fewer than
+/// two, or there is no motion to see.
+#[must_use]
+pub fn punch_frames(fps: u32) -> u32 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let frames = (PUNCH_SECONDS * f64::from(fps)).round() as u32;
+    frames.max(2)
+}
+
+/// `z`, `x` and `y` for [`Camera::Recap`] (D-220).
+///
+/// Two things are layered, and each is a factor rather than a sum so the
+/// window stays inside the canvas by construction, as D-034 asks:
+///
+/// - **The move**, exactly the one [`Camera::Classic`] would make — same kind,
+///   same anchor, same span — but on an eased clock: `(1-cos(πp))/2` in place
+///   of `p`, so the shot starts and ends still instead of jerking into motion
+///   at the cut. Its zoom is `zb`, and its window is the classic window for
+///   `zb`.
+/// - **The punch**, a multiplier `m = 1 + P·(1-q)³` with `q` running from 0 to
+///   1 over [`punch_frames`] — an ease-out cubic, so the still lands too close
+///   and decelerates onto the move. `zoom = zb·m`.
+///
+/// The punched window is the move's window shrunk **about its own centre**:
+/// `x = xb + (iw/zb - iw/zoom)/2`. Since `m ≥ 1` the punched window is never
+/// wider than the move's, so it lies inside the move's window, which lies
+/// inside the canvas — and a punch on a pan lands on what the pan is looking
+/// at, not on the canvas edge the pan starts from.
+fn recap_exprs(motion: MotionSpec, frames: u32, fps: u32) -> (String, String, String) {
+    if let Some(shot) = motion.shot {
+        let punch = (motion.punch() > 0.0).then(|| {
+            format!(
+                "*(1+{P}*pow(1-min(on/{T},1),3))",
+                P = expr_num(motion.punch()),
+                T = punch_frames(fps),
+            )
+        });
+        return shot_exprs(&shot, &progress_expr(frames), punch.as_deref());
+    }
+    let a = expr_num(motion.amount);
+    let p = progress_expr(frames);
+    // The eased clock. `p` is already confined to [0,1], so this is too.
+    let e = format!("(1-cos(PI*{p}))/2");
+
+    let base_zoom = match motion.kind {
+        MotionKind::ZoomIn => format!("(1+{a}*{e})"),
+        MotionKind::ZoomOut => format!("(1+{a}-{a}*{e})"),
+        MotionKind::PanLeft | MotionKind::PanRight | MotionKind::PanUp | MotionKind::PanDown => {
+            format!("(1+{a})")
+        }
+    };
+    // A cut that does not punch has no factor at all, rather than a factor
+    // of one, so its expression says what it does (D-221).
+    let punch = (motion.punch() > 0.0).then(|| {
+        format!(
+            "*(1+{P}*pow(1-min(on/{T},1),3))",
+            P = expr_num(motion.punch()),
+            T = punch_frames(fps),
+        )
+    });
+
+    let (ax, ay) = motion.anchor.fractions();
+    let fraction = |axis: Axis| match (axis, motion.kind) {
+        (Axis::X, MotionKind::PanRight) | (Axis::Y, MotionKind::PanDown) => e.clone(),
+        (Axis::X, MotionKind::PanLeft) | (Axis::Y, MotionKind::PanUp) => format!("1-{e}"),
+        (Axis::X, _) => expr_num(ax),
+        (Axis::Y, _) => expr_num(ay),
+    };
+
+    let Some(punch) = punch else {
+        let x = format!("({f})*(iw-iw/zoom)", f = fraction(Axis::X));
+        let y = format!("({f})*(ih-ih/zoom)", f = fraction(Axis::Y));
+        return (base_zoom, x, y);
+    };
+    let z = format!("{base_zoom}{punch}");
+    let x = format!(
+        "({f})*(iw-iw/{base_zoom})+(iw/{base_zoom}-iw/zoom)/2",
+        f = fraction(Axis::X)
+    );
+    let y = format!(
+        "({f})*(ih-ih/{base_zoom})+(ih/{base_zoom}-ih/zoom)/2",
+        f = fraction(Axis::Y)
+    );
+    (z, x, y)
+}
+
+/// `z`, `x` and `y` for a planned shot at progress `p` (D-224).
+///
+/// Between each pair of keys the zoom and the window's middle travel together
+/// on the shot's easing, as Recap Forge's `camera()` interpolates them; a
+/// three-key shot switches pair at its middle key. The window is then clamped
+/// inside the picture, which is Recap Forge's `_clamp` for a cover-fit
+/// picture. `punch`, when the cut punches, multiplies the zoom about the
+/// same middle.
+fn shot_exprs(shot: &Shot, p: &str, punch: Option<&str>) -> (String, String, String) {
+    let keys = shot.keys();
+    let eased = |q: &str| match shot.ease {
+        Ease::InOutSine => format!("(1-cos(PI*{q}))/2"),
+        Ease::OutCubic => format!("(1-pow(1-{q},3))"),
+        Ease::InOutCubic => format!("if(lt({q},0.5),4*pow({q},3),1-pow(2-2*{q},3)/2)"),
+    };
+    let between = |a: Key, b: Key, value: fn(&Key) -> f64| {
+        let span = (b.t - a.t).max(1e-6);
+        let q = format!(
+            "clip(({p}-{t})/{span},0,1)",
+            t = expr_num(a.t),
+            span = expr_num(span)
+        );
+        format!(
+            "({from}+{change}*{e})",
+            from = expr_num(value(&a)),
+            change = expr_num(value(&b) - value(&a)),
+            e = eased(&q)
+        )
+    };
+    let along = |value: fn(&Key) -> f64| {
+        if keys.len() == 3 {
+            format!(
+                "if(lt({p},{middle}),{first},{second})",
+                middle = expr_num(keys[1].t),
+                first = between(keys[0], keys[1], value),
+                second = between(keys[1], keys[2], value)
+            )
+        } else {
+            between(keys[0], keys[1], value)
+        }
+    };
+    let z = format!("{}{}", along(|k| k.z), punch.unwrap_or(""));
+    let x = format!("clip({}*iw-iw/zoom/2,0,iw-iw/zoom)", along(|k| k.cx));
+    let y = format!("clip({}*ih-ih/zoom/2,0,ih-ih/zoom)", along(|k| k.cy));
+    (z, x, y)
+}
+
+/// The last frame of a scene's move, as one picture (D-221).
+///
+/// What the next scene's transition starts from: Recap Forge blends the
+/// incoming shot with the outgoing one's final frame, held. Drawn from the
+/// outgoing still by its own move, at its end — so the next scene needs
+/// neither the previous segment nor its length, and renders in parallel with
+/// it as before.
+///
+/// Both cameras end in the same place: at the last frame the eased clock of
+/// [`Camera::Recap`] reads 1, as the linear one does, and the punch has long
+/// settled. The chain is [`build_filter`]'s with the progress fixed at 1 and
+/// one frame out, so it is the same cover-fit, scaler, colour pinning and
+/// pixel format — a held frame that differs from the scene's real last frame
+/// would jump at the start of the transition.
+#[must_use]
+pub fn final_frame_filter(
+    source: SourceGeometry,
+    output: OutputSpec,
+    motion: MotionSpec,
+) -> String {
+    let end = "1";
+    // A planned shot ends on its last key, punch long settled (D-224).
+    if let (Camera::Recap, Some(shot)) = (motion.camera, motion.shot) {
+        return chain(source, output, &shot_exprs(&shot, end, None), 1, Some("h"));
+    }
+    let expressions = (
+        zoom_expr(motion, end),
+        axis_expr(Axis::X, motion, end),
+        axis_expr(Axis::Y, motion, end),
+    );
+    chain(source, output, &expressions, 1, None)
 }
 
 #[cfg(test)]
@@ -579,6 +936,110 @@ mod tests {
              setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
              setsar=1,format=yuv420p"
         );
+    }
+
+    /// D-220: the recap chain, pinned the same way. The move is classic's
+    /// zoom-in on an eased clock, times a punch that starts 10% too close and
+    /// settles over six frames at 30 fps; the window shrinks about its centre.
+    #[test]
+    fn the_recap_chain_is_exactly_the_documented_recipe() {
+        let filter = build_filter(
+            src(),
+            out(Aspect::Landscape16x9),
+            MotionSpec::new(MotionKind::ZoomIn, 0.10, Anchor::Center).with_camera(Camera::Recap),
+            112,
+        );
+        let zb = "(1+0.100000*(1-cos(PI*min(on/111,1)))/2)";
+        let punch = "(1+0.100000*pow(1-min(on/6,1),3))";
+        assert_eq!(
+            filter,
+            format!(
+                "scale=5760:3240:force_original_aspect_ratio=increase:out_range=tv,\
+                 crop=5760:3240,\
+                 zoompan=z='{zb}*{punch}':\
+                 x='(0.500000)*(iw-iw/{zb})+(iw/{zb}-iw/zoom)/2':\
+                 y='(0.500000)*(ih-ih/{zb})+(ih/{zb}-ih/zoom)/2':\
+                 d=112:s=1920x1080:fps=30,\
+                 setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+                 setsar=1,format=yuv420p"
+            )
+        );
+    }
+
+    /// D-220's promise to every existing film: choosing nothing changes
+    /// nothing. The classic chain and descriptor are what they were, and only
+    /// a recap move's descriptor — the cache key's view of it — is new.
+    #[test]
+    fn classic_is_untouched_and_recap_is_a_different_key() {
+        let seeded = MotionSpec::seeded("p", 3, "abc");
+        assert_eq!(seeded.camera, Camera::Classic);
+        assert_eq!(seeded.punch(), 0.0);
+        assert!(!seeded.descriptor().contains("recap"));
+        let filter = build_filter(src(), out(Aspect::Landscape16x9), seeded, 90);
+        assert!(
+            !filter.contains("cos(") && !filter.contains("pow("),
+            "{filter}"
+        );
+
+        let recap = seeded.with_camera(Camera::Recap);
+        assert_eq!(
+            (recap.kind, recap.anchor, recap.amount),
+            (seeded.kind, seeded.anchor, seeded.amount),
+            "the camera changes how the move runs, not which move"
+        );
+        assert!(recap.descriptor().starts_with(&seeded.descriptor()));
+        assert_ne!(recap.descriptor(), seeded.descriptor());
+    }
+
+    /// The punch is one of the three sizes, chosen by the seed, and across a
+    /// film all three occur — a film whose every cut punched by exactly the
+    /// same amount is the mechanical look D-220 exists to avoid.
+    #[test]
+    fn the_punch_varies_across_a_film_and_stays_in_range() {
+        let mut seen = std::collections::HashSet::new();
+        for index in 0..200 {
+            let m = MotionSpec::seeded("film", index, "hash").with_camera(Camera::Recap);
+            let p = m.punch();
+            assert!(PUNCH_AMOUNTS.contains(&p), "{p}");
+            seen.insert((p * 100.0).round() as u32);
+        }
+        assert_eq!(seen.len(), PUNCH_AMOUNTS.len(), "{seen:?}");
+    }
+
+    #[test]
+    fn the_punch_settles_in_a_fifth_of_a_second_at_every_rate() {
+        assert_eq!(punch_frames(30), 6);
+        assert_eq!(punch_frames(60), 12);
+        assert_eq!(punch_frames(24), 5);
+        assert_eq!(punch_frames(1), 2, "never fewer than two");
+    }
+
+    /// Every recap expression is free of the `on/0` a one-frame scene would
+    /// otherwise divide by, like classic's (D-030).
+    #[test]
+    fn a_single_frame_recap_segment_emits_no_division_by_zero() {
+        for kind in MotionKind::ALL {
+            let filter = build_filter(
+                src(),
+                out(Aspect::Landscape16x9),
+                MotionSpec::new(kind, 0.1, Anchor::NorthEast).with_camera(Camera::Recap),
+                1,
+            );
+            assert!(!filter.contains("on/0"), "{filter}");
+        }
+    }
+
+    #[test]
+    fn cameras_round_trip_through_their_names() {
+        for camera in Camera::ALL {
+            assert_eq!(Camera::parse(camera.as_str()), Some(camera));
+            assert_eq!(
+                Camera::parse(&format!(" {} ", camera.as_str().to_uppercase())),
+                Some(camera)
+            );
+        }
+        assert_eq!(Camera::parse("cinematic"), None);
+        assert_eq!(Camera::default(), Camera::Classic);
     }
 
     /// D-033. Asserted positionally, not by "contains" — a `setsar` that has

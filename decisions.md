@@ -11169,3 +11169,246 @@ the second time in two days that "import everything for this chapter" has
 meant three folders in a row, and a drop of pictures that are all already in
 the project is at least worth saying so. Not built here: whether the same
 photograph twice is a mistake or a title card is the author's call.
+
+### D-220 — Recap Forge's look: the Recap camera, karaoke subtitles, and voices on this computer · Accepted
+
+**Asked 2026-12-06**: take the subtitles, the zoom and *"all other things"* from
+Recap Forge, the author's own Python tool, install the voice it uses, and do it
+without slop. Recap Forge's source was read, and where a number exists there it
+is used here unchanged; where its output exists it was compared against.
+
+- **The Recap camera** (`camera: recap`, `--camera recap`, the Output screen's
+  Camera box). The same seeded moves as the plain camera, on an eased clock, and
+  the cut lands with a zoom punch: 10, 12 or 14% too close, settling over 0.2 s.
+  `Camera::Classic` is untouched to the byte — the pinned chain and the pinned
+  segment key both still pass — so no existing project re-encodes.
+- **Karaoke subtitles** (`subtitles: karaoke`). Three white capitals at a time
+  with a black edge; the word being said turns yellow and grows 16%, and each
+  cue pops in. Cut exactly as Recap Forge cuts: **280 of 280** captions of the
+  Samir chapter split identically. Every picture of a scene goes into one raw
+  stream that `setpts` moves onto its frames, so a scene costs one extra input
+  and one `overlay` however many words it has.
+- **When each word is said** is heard, not guessed: faster-whisper `base.en`
+  aligns the narration, and the script's own spelling is kept by matching its
+  words to what was heard. Read back off a rendered segment, the lit word of
+  Samir's scene 006 changes on frames 9, 26, 138, 148, 155 and 167, the frames
+  its words start on. Without the kit, words are placed by the pauses — a
+  median error of about 102 ms against about 40 ms heard — and the render says
+  so once. Cached per narration in `.spoonstill/cache/words/`.
+- **Voices on this computer**: Kokoro-82M through `kokoro-onnx`, with Recap
+  Forge's fifteen voice blends (Atlas, Kai, Nova and the Hindi six) and its
+  per-sentence mood. Atlas here and Atlas there are **the same sound**: 161,883
+  samples, largest difference 3·10⁻⁵. Installed by one button (or
+  `still voices --provider kokoro --install`) into a venv in the config folder;
+  the models are checked by SHA-256. An install whose pip packages were already
+  cached took **8.3 s**; a cold one downloads about 354 MB plus Whisper's model
+  and was not timed.
+- **The window**: the Voice screen chooses Online or On this computer, the
+  Output screen the camera, the screens are numbered 1–5 with a *Next* on each,
+  and the subtitle preview shows karaoke with a word lit. A click-through of the
+  real page against a recorded bridge passed 27 of 27, and failed when the
+  provider was taken out of the render request and when the reset forgot it.
+
+**Measured on a copy of Samir** (8 scenes, 1080p, Recap camera, karaoke): its
+own recordings rendered in **12.5 s** cold and **0.69 s** again; spoken by Atlas,
+**19.6 s**.
+
+**Found by using the real window**, and fixed: a karaoke scene logged
+`subtitles drawn cues=0` (it counted only plain caption bands; it now counts
+cues and the word pictures apart), and the small-stills warning offered
+`--short-edge 756` to a window, which has no flags — its Size box now offers
+that size, and the warning names both places.
+
+#### What this is not, and what is not known
+
+- **A fallback voice stays a Microsoft voice.** "Use for every project" is off
+  for a local voice: most projects name Microsoft's service, which has no Atlas.
+- **The kit is tried on this Mac only**; Windows and Linux are untested.
+- **The real-window walk-through was interrupted** at the Scenes screen; the
+  rest of the flow is covered by the click-through above, not by hand.
+
+### D-221 — A cut under the Recap camera punches, and sometimes whips or dissolves · Accepted
+
+**Asked 2026-12-07**, with Recap Forge's own preview of the Samir chapter
+(`Test_preview.mp4`): *"you did not add the sense effect which it does"* and
+*"so that it gives verify also and does not look boring"* — scene effects, and
+variety. Its sound tracks for effects and ambience are silent (−91 dB), so the
+variety is all in the picture.
+
+**The first version ported all eleven of Recap Forge's effects** — punch,
+punch-blur, zoom-through, whip, push, blurred dissolve, iris, wipe, light leak,
+glitch, dip to black — with its table and its rules. The author watched the
+ten-scene film and answered: *"the transition effect is kind of distracting"*,
+then *"look glitched and AI slop"*. Read frame by frame beside the reference,
+they were right, and the reasons were specific:
+
+- FFmpeg's `zoomin` magnified the old shot into a blank, blocky frame before
+  the new one arrived; the reference's zoom-through is a short radial streak
+  FFmpeg has no filter for.
+- The push held two scenes side by side for 0.4 s at an even speed — Recap
+  Forge eases it, and `xfade` cannot.
+- The light leak flooded the frame orange; the glitch was a stretch of noise
+  where the reference's is two frames of split colour.
+
+One suspicion was measured and ruled out: the frame each cut starts from is
+the previous scene's last frame, exactly. Brightness across a cut is flat
+(67.2 → 67.8), and the framing is the same; what changes is the new caption.
+
+**What is kept is what reads as editing.** Most cuts land with the camera's
+zoom punch — the look the author first asked for, 112% easing to 100% over
+about six frames. Some whip — Recap Forge's, a 0.28 s slide under a blur that
+peaks mid-move, more often when the line moves. Some dissolve, in 0.25 s. A dip
+to black only when the line says time has passed, and the film opens out of
+black. A whip or a dissolve never follows itself; after three punches a fourth
+is less likely.
+
+**Each cut is drawn at the start of the incoming scene from the outgoing
+scene's last frame, held** — Recap Forge's construction — drawn again from the
+previous still and its move, so scenes still render in parallel and the film
+is still joined by copying. `xfade` hands back 4:4:4, which the encoder's High
+profile refuses, so every cut converts back to 4:2:0.
+
+**Measured.** The ten-scene Samir copy, spoken by Atlas with karaoke: cut
+fade-in, punch, punch, punch, whip, punch, whip, punch, punch, punch, rendered
+in **12 s** with the narrations cached. A test reads a whip off a segment frame
+by frame — the old shot whole on frame 0, only ever leaving, half gone and on
+the left half-way, gone at the end — and failed when the direction was
+reversed. A plain-camera film keys every segment as before: the cut is a key
+field only when there is one.
+
+### D-222 — Four more of Recap Forge's subtitle looks · Accepted
+
+**Asked 2026-12-07**: *"add more subtitles which this one has"*. Recap Forge
+offers eleven looks. The four that need no new typeface are added, timed by the
+word as karaoke is, with its numbers:
+
+- **pop** — one to three big words (0.086 of the frame), the group landing from
+  115% with no bounce, the word being said in yellow.
+- **reveal** — one line that builds as it is said: words not yet said are not
+  drawn, each new one lands from 115%, the newest is yellow, and every word
+  keeps the place it will have when the line is whole.
+- **wordbox** — white capitals with no edge, the word being said on a bright
+  purple rounded box. The CapCut look.
+- **storyglow** — one line of white capitals with a dark-blue edge and a soft
+  blue glow. It lights no word, so a cue is one picture.
+
+**Verified on rendered frames**, not only on the renderer: the reveal line
+seen growing *The → The last → The last thing → … Kai*, the box under
+*REMEMBERS* and then the next word. The first look at these was wrong in a
+way worth writing down: the command line had been built before the renderer
+changed, so the films showed the new names drawn the old way, and the
+segments they left were keyed as the new looks. The binary was rebuilt and
+the folder's segments cleared before the frames above were read.
+
+**Not added**: Stranger, Wick, Storybook, Cinematic and System need Fraunces,
+Playfair, Bebas Neue and Orbitron. All four are OFL and ship with Recap Forge;
+bundling them is a separate decision about the binary's size.
+
+### D-223 — A shot with a thought bubble moves to it, and only when it is sure · Accepted
+
+**Asked 2026-12-07**, with a picture from the Samir chapter: *"There is one
+scene or effect in which it does to the cloud bubble and it should only happen
+when there is a cloud bubble"* — and, of the picture, *"like this if it happens
+you can go a zoom in or slide zoom effect which happen in Recap one"*.
+
+**The move.** Under the Recap camera a shot whose picture holds a thought
+bubble does one of two things over the whole shot, eased in and out: a
+**push** from the whole frame to 1.3× toward the bubble, or a **slide** that
+starts at 1.15× on the other side of the picture — where the thinking
+character usually is — and glides across to the bubble at 1.3×. The window is
+clamped inside the picture on every frame. Both take three to seven seconds,
+which stays calm at 2× playback, as the author asked of every effect. A shot
+without a trusted bubble keeps its seeded move.
+
+**Finding the bubble** is the part that decides whether this is an effect or a
+camera diving into corners. Recap Forge's own image model, CLIP ViT-B/32
+quantized (89,117,001 bytes, SHA-256 `583fd111…`), reads each picture in 34
+overlapping windows at two sizes, each scored against two phrasings of a
+thought bubble and the thirteen things the model was found to mistake for one
+(lightning, explosions, the Earth from space, a skyline, a room, a crowd, a
+monster, a face, a person, a golden aura, a hologram, the sky, a building).
+Their text embeddings were computed once and ship in the helper, so only the
+vision model is installed.
+
+**Measured on all 280 pictures of the chapter, each labelled by eye** — 267
+with a bubble, 13 without; three thumbnail labels were found wrong at full
+size and corrected first:
+
+- **Zero-shot with one phrasing pair, first try: unusable.** Bubbles at 0.04,
+  an explosion at 0.67. Not shipped.
+- **Sureness, as shipped:** no picture without a bubble above 0.11; the
+  lowest bubble 0.29. Threshold 0.55.
+- **Place.** The peak of the windows' scores, the lower half of the frame
+  weighted down (bubbles sit above heads). The large and small windows each
+  vote on the place; more than 0.25 of the picture apart and the place is
+  not trusted. Every accepted point was looked at drawn on its picture; the
+  best-single-window alternative was compared on 48 and lands on the
+  character more often. Two points land on the trail of circles between head
+  and bubble (084, 110); at 1.3× both bubbles stay largely in frame.
+- **Result:** 227 of 267 bubbles moved to, none of the 13 without. Reading
+  the 280 takes 105 s on this Mac, once: readings are cached per picture.
+
+A render test reads a push and a slide back off segments: a box in the top
+right starts small at the corner, ends more than 1.5× larger and nearer the
+middle, and the slide begins on the far side; with the focus removed it fails.
+
+#### What this is not
+
+- **Measured on one chapter.** There is no other chapter on this machine; the
+  only other folder of pictures holds the same 181 files. The rule is cautious
+  on purpose — a missed bubble costs a plain shot.
+- **Not a bubble animation.** The picture is a still; the camera moves to it.
+- **Not under the plain camera**, and not without the voices-on-this-computer
+  kit installed since this change: the render says so once and moves on.
+
+### D-224 — The Recap camera is Recap Forge's, measured shot by shot against the reference · Accepted
+
+**Asked 2026-12-07**, with the reference film again: *"analyse this screen by
+screen and then make the effect like that"*.
+
+**Measured first.** Each of the reference's twenty shots was found in its own
+source picture (Samir 001–020) at five moments, by normalized cross-correlation
+over zooms 1.00–1.60: every frame located at 0.78–0.97. The reference's camera
+zooms between 1.00 and 1.24, makes six kinds of move, never the same twice in a
+row, and aims its pushes, pulls and travels at points of interest — exactly
+Recap Forge's `plan_camera`. Its points come from `saliency_points` (spectral
+residual, colour, a centre bias); ported to numpy, they predict the measured
+window of all nine pushes and pulls to within 0.01 of the picture.
+
+**Ported** (`spoonstill-core::shot`, the kit's `interest`): the seven moves
+with Recap Forge's zooms, easings and weights; reveal only past 5.5 s, no
+travel or reveal under 2.2 s, judged on the line's estimated length (2.6
+words a second) because the voices have not spoken when the film is planned.
+A push or a travel in a picture with a trusted thought bubble goes to the
+bubble (D-223); the other moves stay Recap Forge's, which keeps a chapter
+where nearly every picture has a bubble as varied as the reference.
+
+**The look**, Recap Forge's numbers: the grade (`eq`, saturation +10%,
+contrast +7%) once on the still, and the 0.2 vignette. FFmpeg's `vignette` was
+measured and rejected — it darkens from the middle out, and shaped to 16:9 it
+blacks the corners out. Recap Forge's formula is drawn once as a mask and
+applied with `lut2`, light above black and colour toward neutral by the same
+factor: on a flat grey frame, corners 0.798 and sides 0.935 against Recap
+Forge's 0.800 and 0.941; through the whole chain 0.773 and 0.930. 300 frames
+at 1080p cost 0.2 s more.
+
+**Read back off the new film** with the same tracker: pans 1.12–1.16 crossing
+about 0.10, pulls 1.18 to 1.02, a drift 1.06 to 1.08, travels 1.18–1.22, and
+shot 5 — a push in both — 1.04→1.14 ending at (0.55, 0.44) against the
+reference's 1.02→1.14 at (0.56, 0.46). The plain camera is byte for byte what
+it was; its pinned chain and segment key pass.
+
+**Also fixed, found in the author's session**: *New project* on a folder that
+already holds pictures refused it ("open it instead of creating it") and left
+the window on Home; it now opens it. The author then rendered a folder of
+twenty upscaled stills through it.
+
+#### What this is not
+
+- **Not the same dice.** Which move lands on which shot is spoonstill's draw;
+  Recap Forge's comes from Python's `random` and its energy reading of each
+  line, neither ported.
+- **No depth parallax yet.** The reference's "living pictures" move near and
+  far parts of a still apart (Depth Anything V2, a 99 MB model). It is the one
+  layer of the reference not reproduced.
+- **No tilt** of a degree on one shot in four: `zoompan` cannot rotate.

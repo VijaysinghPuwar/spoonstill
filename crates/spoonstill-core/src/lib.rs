@@ -17,6 +17,7 @@
 /// project's name and its on-disk footprint is this one string.
 pub const STATE_DIR: &str = ".spoonstill";
 
+pub mod bubble;
 pub mod captions;
 pub mod chapter;
 pub mod diagnostics;
@@ -27,22 +28,26 @@ pub mod motion;
 pub mod path_safety;
 pub mod project;
 pub mod remedy;
+pub mod shot;
 pub mod speech;
 pub mod timing;
+pub mod transition;
 
 pub use captions::{Cue, Placement, Rgba, SubtitleSpec, SubtitleTheme, ThemeStyle, Weight};
 pub use diagnostics::{Diagnostics, Event, Severity};
 pub use geometry::{
     Aspect, GeometryError, OutputSpec, PRESCALE_FACTOR, Resolution, SourceGeometry,
 };
-pub use motion::{Anchor, MotionKind, MotionSeed, MotionSpec, build_filter};
+pub use motion::{Anchor, Camera, MotionKind, MotionSeed, MotionSpec, build_filter};
 pub use path_safety::{PathError, RealPath, resolve_within};
 pub use project::{
     AudioSource, MotionRequest, Problem, ProblemKind, ProviderId, SceneDraft, SceneId, SceneSpec,
     TtsSettings, Validation, VoiceId, validate_draft, validate_drafts,
 };
 pub use remedy::Remedy;
+pub use shot::Shot;
 pub use timing::{SAMPLE_RATE, duration_for_frames, frames_for_duration, samples_for_frames};
+pub use transition::Transition;
 
 /// Human-owned manifest, relative to the project root (D-013).
 ///

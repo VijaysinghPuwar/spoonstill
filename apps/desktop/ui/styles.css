@@ -295,6 +295,20 @@ body {
 }
 
 .nav button span { flex: 1; min-width: 0; }
+
+/* The screens are steps, taken in order (D-220): each is numbered, and each
+   ends with a button to the next. */
+.nav { counter-reset: step; }
+.nav button span::before {
+  counter-increment: step;
+  content: counter(step);
+  display: inline-block;
+  width: 1.4em;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+.nav button.on span::before { color: var(--ink-2); }
 .nav button:hover { background: var(--hover); }
 
 .nav button.on {
@@ -621,6 +635,9 @@ button.big { padding: 10px 24px; font-size: 14px; min-width: 230px; }
   outline-offset: 2px;
 }
 .select { max-width: 260px; }
+/* The Output screen's boxes carry a sentence each ("16:9 — landscape —
+   YouTube, a television…"), and 260px cut it mid-word (D-220). */
+#out-aspect, #out-size, #out-camera { max-width: 100%; }
 #voice-count { flex: none; white-space: nowrap; }
 .field input.bad { border-color: var(--bad); }
 
@@ -1238,6 +1255,10 @@ button.small { padding: 3px 9px; font-size: 11px; }
   :root { --w-resolved: 120px; }
   .voices .v-note { display: none; }
   .voices li { grid-template-columns: minmax(110px, 200px) 104px minmax(100px, 190px) 58px minmax(0, 1fr) auto; }
+  /* A voice named by its id shows its description in the id's place: the
+     same six columns, and the one that tells two voices apart (D-220). */
+  .voices li.named .v-note { display: block; }
+  .voices li.named .v-id { display: none; }
 }
 
 @media (max-width: 1180px) {
@@ -1262,6 +1283,7 @@ button.small { padding: 3px 9px; font-size: 11px; }
   .arrange-button.wordy::after { content: "✕"; font-size: 11px; }
   .arrange-button.wordy.armed::after { content: "✕?"; }
   .voices .v-id { display: none; }
+  .voices li.named .v-note { display: none; }
   .voices li { grid-template-columns: minmax(110px, 200px) 104px minmax(0, 1fr) 58px auto; }
 }
 

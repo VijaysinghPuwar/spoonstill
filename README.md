@@ -344,6 +344,21 @@ line answered like that is asked for again, on its own clock, while the rest
 carry on; a take that stops before its own line does is never kept
 ([D-215](decisions.md)).
 
+**Voices on this computer.** Microsoft's voices need the internet; the
+Recap Forge voices do not. Atlas, Kai, Nova and twelve more — the Hindi six
+among them — are Kokoro-82M with Recap Forge's own blends and per-sentence
+mood, and Atlas here is sample for sample the Atlas Recap Forge makes
+([D-220](decisions.md)). One install fetches the voice models (about 354 MB)
+and the small Whisper model that times karaoke subtitles by ear.
+
+```bash
+still voices --provider kokoro --install            # once
+still render ~/chapter --provider kokoro --voice Atlas
+```
+
+In the window it is the **Voice** screen's first box: *Online* or *On this
+computer*.
+
 In the window, the **Voice** screen lists the provider's whole catalogue with a
 language filter, a gender filter and a search box, and **auditions any row on
 click** — through the same cache a real scene uses, so it costs nothing the
@@ -355,7 +370,7 @@ Off unless you ask, because text burned into pixels cannot be taken out again
 without re-rendering.
 
 ```bash
-still subtitles                                     # ten looks, and what each is for
+still subtitles                                     # fifteen looks, and what each is for
 still render ~/holiday --out ~/film.mp4 --subtitles boxed
 still render ~/holiday --out ~/film.mp4 --subtitle-position top
 still render ~/holiday --out ~/film.mp4 --no-subtitles
@@ -374,6 +389,17 @@ still render ~/holiday --out ~/film.mp4 --subtitles recap --srt   # and film.srt
 | `bold` | Heavy white, thick black edge, hard shadow, one line. Loud short-form video. |
 | `glow` | Heavy white with a soft cyan neon halo. Night scenes and sci-fi. |
 | `pill` | Heavy dark text on a white rounded tag, a few words at a time. Phone-editor look. |
+| `karaoke` | White capitals, three words at a time; the word being said turns yellow and grows. |
+| `pop` | One to three big words at a time, popping in; the word being said is yellow. |
+| `reveal` | One line that builds word by word as it is said; the newest word is yellow. |
+| `wordbox` | White capitals; the word being said sits on a bright purple box. CapCut look. |
+| `storyglow` | White capitals with a dark-blue edge and a soft blue glow, one line. Story recaps. |
+
+The last five are **timed by the word** ([D-220](decisions.md),
+[D-222](decisions.md)), cut and drawn with Recap Forge's own numbers. When
+the voices on this computer are installed, each word lights on the frame it is
+said — heard, not guessed; without them it is placed by the pauses, usually
+within a tenth of a second, and the render says so.
 
 Every measurement in a theme is a **fraction of the frame**, so one theme is one
 design at 720p and at 4K.
@@ -468,6 +494,22 @@ output in each axis *before* the motion filter runs, so the window is
 structurally incapable of walking off the image and the zoom never loses
 resolution. Reference implementations get this wrong in three different ways;
 `ffmpeg-findings.md` §1–§3 documents exactly how.
+
+**The Recap camera** (`camera: recap`, `--camera recap`, or *Camera* on the
+Output screen) is the recap-channel look, after Recap Forge
+([D-220](decisions.md), [D-221](decisions.md)). The same moves on an eased
+clock; most cuts land with a **zoom punch** (112% settling to 100% in about six
+frames), some **whip** across under a motion blur or **dissolve**, and a line
+that says time has passed **dips to black**. The film opens out of black. Every
+shot moves the way Recap Forge's camera does — a push, pull, pan, tilt, travel,
+reveal or drift aimed at the picture's points of interest, measured against the
+author's reference film shot by shot ([D-224](decisions.md)) — under its grade
+and its vignette. In a picture with a **thought bubble**, a push zooms into it
+and a travel slides across to it ([D-223](decisions.md)) — found by the same
+image model Recap Forge uses, which the voices-on-this-computer install
+fetches, and only where it is sure. Each
+cut is drawn inside the scene it opens, so scenes still render in parallel and
+a re-render still reuses them. The plain camera is unchanged, to the byte.
 
 ### Reordering and removing scenes
 
@@ -752,13 +794,14 @@ fps: 30
 manifest: scenes.csv    # use a CSV scene list instead of scanning the folder
 
 motion_seed: v2         # v2 makes a reorder free. Absent means v1, forever.
+camera: classic         # or recap: eased moves, punch and whip cuts
 
 defaults:
   duration: 4.0         # how long an unpaired still holds, in seconds
   zoom_amount: 0.10     # a 10% push
 
 tts:
-  provider: edge
+  provider: edge        # or kokoro: the voices on this computer (D-220)
   voice: default        # `default` means "let the script choose"
   trim_head: 0.10       # provider padding trimmed from synthesized speech only
   trim_tail: 0.25
@@ -769,7 +812,7 @@ encode:
 
 subtitles:
   enabled: false        # burned into the picture when true
-  theme: classic        # classic · boxed · band · card · punch · minimal
+  theme: classic        # any of the fifteen in `still subtitles` — karaoke, pop, reveal…
   position: bottom      # or top
   srt: false            # also save the lines as film.srt beside the film
 ```
@@ -920,11 +963,11 @@ before it is called a test**.
 
 | | |
 |---|---|
-| Rust | **~59,500 lines** across 6 crates + a Tauri app · edition 2024, pinned to 1.94 |
-| UI | ~5,400 lines of hand-written HTML/CSS/JS — no framework, no build step |
-| Tests | **922 `#[test]` functions** — 54 unit-test modules, 19 integration suites |
+| Rust | **~63,900 lines** across 6 crates + a Tauri app · edition 2024, pinned to 1.94 |
+| UI | ~5,600 lines of hand-written HTML/CSS/JS — no framework, no build step |
+| Tests | **968 `#[test]` functions** — 58 unit-test modules, 22 integration suites |
 | Exit gates | **39** shell gates that render real media and assert real properties |
-| Decisions | **186 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
+| Decisions | **191 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
 | Direct dependencies | **13 third-party crates** at runtime (plus one build-time, one dev-only) — and `spoonstill-core` has **none** |
 | `unsafe` | forbidden at the workspace root |
 | CI jobs per push | 8 — advisories, macOS, Windows, both installers executed, the update executed on both systems, and the gates |
@@ -1126,7 +1169,7 @@ Read in this order; later files never override earlier ones.
 
 | File | What it is |
 |---|---|
-| [`decisions.md`](decisions.md) | **Single source of truth.** 186 numbered decisions, each with the evidence that produced it. |
+| [`decisions.md`](decisions.md) | **Single source of truth.** 191 numbered decisions, each with the evidence that produced it. |
 | [`plan.md`](plan.md) | Milestones M0–M5, each with entry conditions, deliverables, and exit gates that are runnable commands. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks measured on real hardware, with reproduction commands. Evidence, not policy. |
 | [`PROCESS.md`](PROCESS.md) | How the work is actually done — reproduce, fix, prove the test fails without the fix. |

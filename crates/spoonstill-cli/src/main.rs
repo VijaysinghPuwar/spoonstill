@@ -16,7 +16,7 @@ use spoonstill_app::render::RenderSceneOptions;
 use spoonstill_app::surface::{Cancel, EncodeSettings, VideoEncoder};
 use spoonstill_core::captions::{Placement, SubtitleTheme};
 use spoonstill_core::diagnostics::{Diagnostics, Event};
-use spoonstill_core::{Anchor, Aspect, MotionKind, MotionSpec};
+use spoonstill_core::{Anchor, Aspect, Camera, MotionKind, MotionSpec};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -294,6 +294,16 @@ struct RenderArgs {
     /// Do not save a `.srt`, whatever `project.yaml` says.
     #[arg(long, conflicts_with = "srt")]
     no_srt: bool,
+
+    /// How the camera cuts and moves: `classic` or `recap` (D-220).
+    ///
+    /// `recap` lands every cut with a zoom punch — the still opens 10-14% too
+    /// close and settles in a fifth of a second — and eases each move in and
+    /// out, the way story-recap channels cut. `classic` is an even, slow move
+    /// and a plain cut. Without the flag, `camera:` in `project.yaml` decides,
+    /// and without that, `classic`.
+    #[arg(long, value_name = "CAMERA")]
+    camera: Option<String>,
 
     /// Render this run in a different shape: `16:9`, `9:16`, `1:1` (D-143).
     ///
@@ -1138,6 +1148,18 @@ fn name_of(path: &std::path::Path) -> String {
         .into_owned()
 }
 
+/// ` --provider NAME`, or nothing for the provider `still voices` asks by
+/// default: so a hint names the provider it is about, and is the command
+/// that installs *that* one (D-220: before, a hint about the local voices
+/// said `still voices --install`, which installs the online one).
+fn provider_flag(id: &str) -> String {
+    if id == spoonstill_app::import::settings::DEFAULT_PROVIDER {
+        String::new()
+    } else {
+        format!(" --provider {id}")
+    }
+}
+
 /// `still voices` — what can this build actually say a line in.
 ///
 /// D-002: the operator finds out that a provider is unreachable here, in one
@@ -1185,11 +1207,17 @@ fn list_voices(args: &VoicesArgs) -> Result<(), String> {
                 "  not checked against a catalogue — {} is not installed here",
                 provider.id()
             );
-            println!("  `still voices --install`, then `still voices {wanted}` confirms it exists");
+            println!(
+                "  `still voices{named} --install`, then `still voices{named} {wanted}` confirms it exists",
+                named = provider_flag(provider.id())
+            );
             return Ok(());
         }
         if !args.install {
-            return Err(format!("{remedy}\n  try `still voices --install`"));
+            return Err(format!(
+                "{remedy}\n  try `still voices{} --install`",
+                provider_flag(provider.id())
+            ));
         }
         println!("  installing {}…", provider.id());
         let ran = provider.install().map_err(|e| e.to_string())?;
@@ -1536,6 +1564,14 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
             })?),
         };
 
+    let camera = match &args.camera {
+        None => None,
+        Some(name) => Some(
+            Camera::parse(name)
+                .ok_or_else(|| format!("{name:?} is not a camera. It is classic or recap."))?,
+        ),
+    };
+
     let defaults = spoonstill_app::RenderProjectOptions::for_project(&args.project);
     let options = spoonstill_app::RenderProjectOptions {
         out: args.out,
@@ -1556,6 +1592,7 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         subtitles,
         subtitle_theme,
         subtitle_placement,
+        camera,
         // Three answers, like `--subtitles`: yes, no, or whatever the project
         // says. clap has already refused both flags at once.
         subtitle_file: match (args.srt, args.no_srt) {

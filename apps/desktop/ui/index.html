@@ -246,6 +246,12 @@
                this" has to be legible. D-166. -->
           <span class="w" id="rail-voice-said"></span>
         </button>
+        <!-- D-220: the subtitles and the camera, which change how every frame
+             looks and were said nowhere once chosen. -->
+        <button class="rail-fact" data-tab="subtitles" id="go-look">
+          <span class="k">Look</span>
+          <span class="v" id="rail-look">—</span>
+        </button>
         <button class="rail-fact" data-tab="output" id="go-output">
           <span class="k">Saves to</span>
           <span class="v mono" id="rail-output">—</span>
@@ -277,6 +283,7 @@
           <button id="add" title="Photos, recordings (.mp3, .m4a, .wav…) and .txt lines. A recording or a line named after a scene — 017.mp3 — goes onto that scene.">Add photos, audio, text…</button>
           <button id="reveal">Show in Finder</button>
           <button id="recheck">Re-check</button>
+          <button class="next" data-next="voice">Next: Voice →</button>
         </div>
       </div>
 
@@ -367,7 +374,15 @@
           </p>
         </div>
         <div class="pane-tools">
+          <!-- D-220. Where the voices come from: Microsoft's service, or the
+               kit Install puts on this computer. An override for the next
+               render, like the voice itself. -->
+          <select id="voice-provider" class="select" aria-label="Where the voices come from">
+            <option value="edge">Online — Microsoft, every language</option>
+            <option value="kokoro">On this computer — Atlas, Kai, Nova…</option>
+          </select>
           <button id="voice-default">Use the project default</button>
+          <button class="next" data-next="subtitles">Next: Subtitles →</button>
         </div>
       </div>
 
@@ -431,6 +446,7 @@
         </div>
         <div class="pane-tools">
           <button id="subs-default">Use the project default</button>
+          <button class="next" data-next="output">Next: Output →</button>
         </div>
       </div>
 
@@ -487,6 +503,7 @@
         </div>
         <div class="pane-tools">
           <button id="out-default">Use the project defaults</button>
+          <button class="next" data-next="render">Next: Render →</button>
         </div>
       </div>
 
@@ -531,6 +548,16 @@
             </div>
           </section>
 
+          <!-- D-220. How the camera moves on every still. -->
+          <section class="card">
+            <h3>Camera</h3>
+            <label class="field">
+              Movement
+              <select id="out-camera" class="select"></select>
+            </label>
+            <p class="whisper left" id="out-camera-note"></p>
+          </section>
+
           <section class="card">
             <h3>What comes out</h3>
             <dl class="facts">
@@ -571,6 +598,7 @@
           <p id="progress-line" class="whisper left">Nothing has been rendered in this window yet.</p>
           <dl class="facts">
             <dt>Voice</dt><dd id="r-voice" class="mono"></dd>
+            <dt>Look</dt><dd id="r-look" class="mono"></dd>
             <dt>Film</dt><dd id="r-out" class="mono wrap"></dd>
           </dl>
         </section>

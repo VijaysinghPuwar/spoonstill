@@ -28,11 +28,11 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use spoonstill_core::MotionSeed;
 use spoonstill_core::captions::{Placement, SubtitleTheme};
 use spoonstill_core::motion::{DEFAULT_AMOUNT, MAX_AMOUNT, MIN_AMOUNT};
 use spoonstill_core::project::{MAX_SCENE_SECONDS, Problem, ProblemKind, ProviderId, VoiceId};
 use spoonstill_core::{Aspect, MANIFEST_FILE, OutputSpec, Resolution};
+use spoonstill_core::{Camera, MotionSeed};
 
 /// Default TTS provider (D-023, D-081).
 ///
@@ -134,6 +134,10 @@ pub struct Settings {
     /// this key existed: those render the film they have always rendered.
     /// `still new` writes `v2` into a fresh `project.yaml`.
     pub motion_seed: MotionSeed,
+    /// How the camera cuts and moves (D-220). **Absent means
+    /// [`Camera::Classic`]**, so a project that does not say `camera:` renders
+    /// the segments it always has.
+    pub camera: Camera,
 }
 
 impl Default for Settings {
@@ -161,6 +165,7 @@ impl Default for Settings {
             // key: a folder that says nothing is a folder that was made before
             // there was anything to say (D-153).
             motion_seed: MotionSeed::default(),
+            camera: Camera::default(),
         }
     }
 }
@@ -187,6 +192,8 @@ struct RawSettings {
     subtitles: Option<RawSubtitles>,
     /// `v1` or `v2` (D-153). Absent is `v1`.
     motion_seed: Option<String>,
+    /// `classic` or `recap` (D-220). Absent is `classic`.
+    camera: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -537,6 +544,20 @@ fn resolve(raw: RawSettings) -> (Settings, Vec<Problem>) {
         }
     }
 
+    if let Some(camera) = non_empty(raw.camera) {
+        match Camera::parse(&camera) {
+            Some(parsed) => settings.camera = parsed,
+            // Refused rather than defaulted (D-055), as `motion_seed` is: a
+            // misspelled `recap` that fell back to classic is a film rendered
+            // in a look nobody chose, found only by watching it.
+            None => problems.push(Problem::in_project(ProblemKind::UnusableSetting {
+                field: "camera",
+                value: camera,
+                expected: "classic or recap",
+            })),
+        }
+    }
+
     (settings, problems)
 }
 
@@ -755,6 +776,29 @@ mod tests {
         let found = problems("resolution: 8k\n");
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("2160p"), "{found:?}");
+    }
+
+    /// D-220. Absent is the plain camera, both names are read in any case,
+    /// and a misspelling is a problem that names the two there are — never a
+    /// quiet fall back to the look nobody asked for.
+    #[test]
+    fn the_camera_is_classic_unless_recap_is_spelled_out() {
+        assert_eq!(settings("fps: 30\n").camera, Camera::Classic);
+        assert_eq!(settings("camera: recap\n").camera, Camera::Recap);
+        assert_eq!(settings("camera: \"  Recap \"\n").camera, Camera::Recap);
+        assert_eq!(settings("camera: classic\n").camera, Camera::Classic);
+        let found = problems("camera: recapp\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("recapp") && found[0].contains("classic or recap"),
+            "{found:?}"
+        );
+        let (settings, _) = parse("camera: recapp\n").expect("parses");
+        assert_eq!(
+            settings.camera,
+            Camera::Classic,
+            "a refused value changes nothing"
+        );
     }
 
     #[test]

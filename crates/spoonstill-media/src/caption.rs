@@ -36,7 +36,9 @@
 //! to. Casting both would be a drop shadow on a drop shadow.
 
 use spoonstill_core::OutputSpec;
-use spoonstill_core::captions::{Backdrop, Placement, Rgba, SubtitleTheme, ThemeStyle, Weight};
+use spoonstill_core::captions::{
+    Backdrop, Placement, Rgba, SubtitleTheme, ThemeStyle, Weight, drawn_words, word_groups,
+};
 
 /// The three bundled weights, embedded rather than looked up on the machine.
 ///
@@ -963,6 +965,198 @@ pub fn render_cue(
     draw(&fonts, &lines, px_f, &style, placement, output)
 }
 
+/// One moment of a word-timed cue, drawn, and where its top-left corner goes
+/// on the frame (D-220).
+///
+/// Tight rather than the full frame width: the scene renderer stacks every
+/// moment of a scene into one stream, and the frame's empty sides would be
+/// most of its bytes. The position may be negative; the renderer clips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordsImage {
+    /// The pixels.
+    pub canvas: Canvas,
+    /// Where its left edge sits on the frame.
+    pub x: i64,
+    /// Where its top edge sits on the frame.
+    pub y: i64,
+}
+
+/// Draw one moment of a word-timed cue (D-220): every word in the theme's
+/// colour, the word being said (`active`) in [`Highlight::fill`] and
+/// [`Highlight::grow`] times larger on the same baseline, and the whole cue at
+/// `scale` of its size while it pops in.
+///
+/// `words` are the words as they are drawn — [`drawn_words`] — so this does
+/// no casing of its own. One line always: a cue too wide for the theme's
+/// `max_width` is drawn smaller, by the same amount whichever word is lit, so
+/// a cue never changes size as its words light up. The cue's middle stays on
+/// one line of the frame at every scale and every lit word, so the pop grows
+/// out of the middle and nothing jumps.
+///
+/// A theme with no highlight draws every word alike, which is what `active:
+/// None` draws in any theme.
+///
+/// [`Highlight::fill`]: spoonstill_core::captions::Highlight::fill
+/// [`Highlight::grow`]: spoonstill_core::captions::Highlight::grow
+/// [`drawn_words`]: spoonstill_core::captions::drawn_words
+#[must_use]
+pub fn render_words(
+    words: &[String],
+    active: Option<usize>,
+    scale: f64,
+    theme: SubtitleTheme,
+    placement: Placement,
+    output: OutputSpec,
+) -> WordsImage {
+    let style = theme.style();
+    let highlight = theme.highlight();
+    let (grow, lit_fill) = highlight.map_or((1.0, style.fill), |h| (h.grow.max(1.0), h.fill));
+    // D-222: a revealing theme hides what is not yet said and pops only the
+    // newest word; a boxed one sets the word being said on a box.
+    let reveal = highlight.is_some_and(|h| h.reveal);
+    let boxed = highlight.and_then(|h| h.boxed);
+    let fonts = Fonts::for_weight(style.weight);
+    let frame_w = f64::from(output.width());
+    let frame_h = f64::from(output.height());
+    let scale = if scale.is_finite() {
+        scale.clamp(0.05, 4.0)
+    } else {
+        1.0
+    };
+
+    let measure = |word: &str, px: f64| f64::from(fonts.measure(word, px as f32));
+    #[allow(clippy::cast_precision_loss)]
+    let gaps = words.len().saturating_sub(1) as f64;
+    let plain_width = |px: f64| -> f64 {
+        words.iter().map(|w| measure(w, px)).sum::<f64>() + measure(" ", px) * gaps
+    };
+    // Fitted once for the cue, with its widest word lit, so lighting another
+    // never makes the rest shrink.
+    let base = (style.size * frame_h).max(8.0);
+    let widest_growth = words
+        .iter()
+        .map(|w| measure(w, base * grow) - measure(w, base))
+        .fold(0.0_f64, f64::max);
+    let full = plain_width(base) + widest_growth;
+    let limit = style.max_width * frame_w;
+    let fit = if full > limit && full > 0.0 {
+        limit / full
+    } else {
+        1.0
+    };
+    let fitted = (base * fit).max(4.0);
+    // The pop scales the whole cue, except in a revealing theme, where it is
+    // the newest word's and every word keeps the place it will have.
+    let (cue_scale, word_scale) = if reveal { (1.0, scale) } else { (scale, 1.0) };
+    let px = fitted * cue_scale;
+    let size_of = |index: usize| if Some(index) == active { px * grow } else { px };
+
+    let line = words.join(" ");
+    let lines = [line];
+    let (ascent, descent) = fonts.line_metrics(&lines, (px * grow * word_scale.max(1.0)) as f32);
+    let outline_r = (style.outline_width * px).round().max(0.0) as usize;
+    let shadow_off = (style.shadow_offset * px).round().max(0.0) as usize;
+    let shadow_blur = (style.shadow_blur * px).round().max(0.0) as usize;
+    // Room for what may reach past the words: the box's padding, or a newest
+    // word drawn a little larger than its place while it pops.
+    let room = if boxed.is_some() {
+        (style.padding_x.max(style.padding_y) * px).ceil() as usize
+    } else if reveal {
+        (px * (word_scale - 1.0).max(0.0) * 2.0).ceil() as usize
+    } else {
+        0
+    };
+    let bleed = outline_r + shadow_blur * SHADOW_BLUR_PASSES + room;
+
+    let text_w: f64 = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| measure(w, size_of(i)))
+        .sum::<f64>()
+        + measure(" ", px) * gaps;
+    let canvas_w = text_w.ceil().max(1.0) as usize + 2 * bleed + shadow_off;
+    let canvas_h = f64::from(ascent + descent).ceil().max(1.0) as usize + 2 * bleed + shadow_off;
+    let baseline = bleed as f32 + ascent;
+
+    // Three masks: every word for the edge and the shadow, and the plain and
+    // lit words apart, so neither colour is painted under the other and no
+    // white fringe shows round a yellow word.
+    let mut all = Mask::new(canvas_w, canvas_h);
+    let mut plain = Mask::new(canvas_w, canvas_h);
+    let mut lit = Mask::new(canvas_w, canvas_h);
+    let space = measure(" ", px) as f32;
+    let mut pen = bleed as f32;
+    // Where the word being said was drawn, for its box: left edge, width, size.
+    let mut said: Option<(f32, f32, f32)> = None;
+    for (index, word) in words.iter().enumerate() {
+        let slot = size_of(index) as f32;
+        let place = fonts.measure(word, slot);
+        let shown = !reveal || active.is_some_and(|newest| index <= newest);
+        if shown {
+            // The newest word of a revealing line pops about its own middle.
+            let (size, left) = if reveal && Some(index) == active {
+                let size = slot * word_scale as f32;
+                (size, pen + (place - fonts.measure(word, size)) / 2.0)
+            } else {
+                (slot, pen)
+            };
+            lay(&fonts, &mut all, word, size, left, baseline);
+            let own = if Some(index) == active {
+                said = Some((left, fonts.measure(word, size), size));
+                &mut lit
+            } else {
+                &mut plain
+            };
+            lay(&fonts, own, word, size, left, baseline);
+        }
+        pen += place + space;
+    }
+
+    let mut canvas = Canvas::new(canvas_w as u32, canvas_h as u32);
+    if style.shadow.is_visible() {
+        all.shadow(shadow_off, shadow_blur)
+            .paint(&mut canvas, style.shadow);
+    }
+    if style.outline.is_visible() && outline_r > 0 {
+        all.dilate(outline_r).paint(&mut canvas, style.outline);
+    }
+    // The box goes over the shadow and under the letters.
+    if let (Some(colour), Some((left, width, size))) = (boxed, said) {
+        let (word_ascent, word_descent) = fonts.line_metrics(&lines, size);
+        let pad_x = style.padding_x as f32 * size;
+        let pad_y = style.padding_y as f32 * size;
+        rounded_rect(
+            canvas_w,
+            canvas_h,
+            left - pad_x,
+            baseline - word_ascent - pad_y,
+            width + 2.0 * pad_x,
+            word_ascent + word_descent + 2.0 * pad_y,
+            style.radius as f32 * size,
+        )
+        .paint(&mut canvas, colour);
+    }
+    plain.paint(&mut canvas, style.fill);
+    lit.paint(&mut canvas, lit_fill);
+
+    // The middle of the line, unlit and at full size, is the cue's fixed
+    // point on the frame.
+    let (full_ascent, full_descent) = fonts.line_metrics(&lines, fitted as f32);
+    let half = f64::from(full_ascent + full_descent) / 2.0;
+    let margin = style.margin * frame_h;
+    let middle = match placement {
+        Placement::Bottom => frame_h - margin - half,
+        Placement::Top => margin + half,
+    };
+    let (own_ascent, own_descent) = fonts.line_metrics(&lines, px as f32);
+    let baseline_on_frame = middle + f64::from(own_ascent - own_descent) / 2.0;
+    WordsImage {
+        canvas,
+        x: ((frame_w - text_w) / 2.0).round() as i64 - bleed as i64,
+        y: (baseline_on_frame - f64::from(baseline)).round() as i64,
+    }
+}
+
 /// Lay one rasterized glyph into the mask at `(gx, gy)`.
 ///
 /// Split out when a second caller appeared (D-157) — the shaped path and the
@@ -980,6 +1174,52 @@ fn blit(mask: &mut Mask, m: &fontdue::Metrics, bitmap: &[u8], gx: isize, gy: isi
             if tx >= 0 && ty >= 0 {
                 mask.raise(tx as usize, ty as usize, v);
             }
+        }
+    }
+}
+
+/// Draw one line's glyphs into `glyphs`, from `pen` along `baseline`.
+///
+/// Split out of [`draw`] when word-timed cues needed each word at its own size
+/// (D-220): one loop placing glyphs, so the two never disagree about where a
+/// letter goes.
+fn lay(fonts: &Fonts, glyphs: &mut Mask, line: &str, px: f32, mut pen: f32, baseline: f32) {
+    let mut previous: Option<char> = None;
+    for run in fonts.runs(line) {
+        let text = &line[run.at.clone()];
+        let face = &fonts.faces[run.face];
+
+        // A shaped run is drawn by glyph index at the offsets the shaper
+        // gave, which is the only way a conjunct or a reordered matra can
+        // land where it belongs (D-157). Everything else is drawn a
+        // character at a time, unchanged.
+        if face.shaped {
+            let scale = fonts.scale(run.face, px);
+            for placed in fonts.shape(run.face, text).iter() {
+                let (m, bitmap) = face.outlines.rasterize_indexed(placed.glyph, px);
+                let gx = (pen + placed.x_offset * scale + m.xmin as f32).round() as isize;
+                let gy = (baseline - placed.y_offset * scale - (m.ymin + m.height as i32) as f32)
+                    .round() as isize;
+                blit(glyphs, &m, &bitmap, gx, gy);
+                pen += placed.x_advance * scale;
+            }
+            previous = None;
+            continue;
+        }
+
+        for ch in text.chars() {
+            if let Some(p) = previous {
+                pen += fonts.kern_between(run.face, p, ch, px);
+            }
+            let (m, bitmap) = face.outlines.rasterize(ch, px);
+            // fontdue hands back a bitmap positioned by `xmin` from the pen
+            // and `ymin` from the baseline, measured upward — so the top
+            // edge is the baseline less the height above it.
+            let gx = (pen + m.xmin as f32).round() as isize;
+            let gy = (baseline - (m.ymin + m.height as i32) as f32).round() as isize;
+            blit(glyphs, &m, &bitmap, gx, gy);
+            pen += m.advance_width;
+            previous = Some(ch);
         }
     }
 }
@@ -1051,48 +1291,8 @@ fn draw(
     let mut glyphs = Mask::new(canvas_w, canvas_h);
     for (row, line) in lines.iter().enumerate() {
         let line_w = fonts.measure(line, px);
-        let mut pen = text_left(line_w);
         let baseline = text_top + ascent + line_height * row as f32;
-        let mut previous: Option<char> = None;
-
-        for run in fonts.runs(line) {
-            let text = &line[run.at.clone()];
-            let face = &fonts.faces[run.face];
-
-            // A shaped run is drawn by glyph index at the offsets the shaper
-            // gave, which is the only way a conjunct or a reordered matra can
-            // land where it belongs (D-157). Everything else is drawn a
-            // character at a time, unchanged.
-            if face.shaped {
-                let scale = fonts.scale(run.face, px);
-                for placed in fonts.shape(run.face, text).iter() {
-                    let (m, bitmap) = face.outlines.rasterize_indexed(placed.glyph, px);
-                    let gx = (pen + placed.x_offset * scale + m.xmin as f32).round() as isize;
-                    let gy =
-                        (baseline - placed.y_offset * scale - (m.ymin + m.height as i32) as f32)
-                            .round() as isize;
-                    blit(&mut glyphs, &m, &bitmap, gx, gy);
-                    pen += placed.x_advance * scale;
-                }
-                previous = None;
-                continue;
-            }
-
-            for ch in text.chars() {
-                if let Some(p) = previous {
-                    pen += fonts.kern_between(run.face, p, ch, px);
-                }
-                let (m, bitmap) = face.outlines.rasterize(ch, px);
-                // fontdue hands back a bitmap positioned by `xmin` from the pen
-                // and `ymin` from the baseline, measured upward — so the top
-                // edge is the baseline less the height above it.
-                let gx = (pen + m.xmin as f32).round() as isize;
-                let gy = (baseline - (m.ymin + m.height as i32) as f32).round() as isize;
-                blit(&mut glyphs, &m, &bitmap, gx, gy);
-                pen += m.advance_width;
-                previous = Some(ch);
-            }
-        }
+        lay(fonts, &mut glyphs, line, px, text_left(line_w), baseline);
     }
 
     // --- the backdrop mask ---------------------------------------------------
@@ -1209,6 +1409,29 @@ pub fn preview(
     output: OutputSpec,
 ) -> Canvas {
     let mut canvas = preview_frame(output);
+    // A word-timed theme is shown as it is seen: the first of its short cues,
+    // with a word lit — a whole sentence in white would preview a look the
+    // film never has (D-220).
+    if let Some(highlight) = theme.highlight() {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if let Some(first) = word_groups(&words, highlight.words, highlight.chars).first() {
+            let shown = drawn_words(&words[first.clone()], &highlight);
+            let lit = Some(1.min(shown.len() - 1));
+            let image = render_words(&shown, lit, 1.0, theme, placement, output);
+            for y in 0..image.canvas.height() {
+                for x in 0..image.canvas.width() {
+                    let p = image.canvas.pixel(x, y);
+                    let (fx, fy) = (image.x + i64::from(x), image.y + i64::from(y));
+                    if p.a > 0
+                        && let (Ok(fx), Ok(fy)) = (u32::try_from(fx), u32::try_from(fy))
+                    {
+                        canvas.blend(fx, fy, Rgba::new(p.r, p.g, p.b, 255), p.a);
+                    }
+                }
+            }
+        }
+        return canvas;
+    }
     let caption = render_cue(text, theme, placement, output);
     for y in 0..caption.canvas.height() {
         for x in 0..caption.canvas.width() {
@@ -1257,6 +1480,113 @@ pub fn preview_frame(output: OutputSpec) -> Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where on a word picture a colour is: how many pixels, and their mean x.
+    fn colour_at(image: &WordsImage, wanted: (u8, u8, u8)) -> (usize, f64) {
+        let (mut n, mut sum) = (0usize, 0f64);
+        for y in 0..image.canvas.height() {
+            for x in 0..image.canvas.width() {
+                let p = image.canvas.pixel(x, y);
+                let near = |a: u8, b: u8| a.abs_diff(b) < 24;
+                if p.a > 200 && near(p.r, wanted.0) && near(p.g, wanted.1) && near(p.b, wanted.2) {
+                    n += 1;
+                    sum += f64::from(x);
+                }
+            }
+        }
+        (n, if n == 0 { f64::NAN } else { sum / n as f64 })
+    }
+
+    /// D-222. The word being said sits on the theme's box, and the box moves
+    /// with it: under the first word it is left of the middle, under the
+    /// last, right.
+    #[test]
+    fn a_boxed_theme_sets_the_word_being_said_on_its_box() {
+        let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
+        let words: Vec<String> = ["THE", "LAST", "THING"].map(String::from).to_vec();
+        let purple = (124, 58, 237);
+        let first = render_words(
+            &words,
+            Some(0),
+            1.0,
+            SubtitleTheme::WordBox,
+            Placement::Bottom,
+            output,
+        );
+        let last = render_words(
+            &words,
+            Some(2),
+            1.0,
+            SubtitleTheme::WordBox,
+            Placement::Bottom,
+            output,
+        );
+        let (n_first, x_first) = colour_at(&first, purple);
+        let (n_last, x_last) = colour_at(&last, purple);
+        assert!(
+            n_first > 2000 && n_last > 2000,
+            "{n_first} and {n_last} box pixels"
+        );
+        let middle = f64::from(first.canvas.width()) / 2.0;
+        assert!(
+            x_first < middle && x_last > middle,
+            "{x_first} and {x_last} about {middle}"
+        );
+        // No word lit, no box.
+        let none = render_words(
+            &words,
+            None,
+            1.0,
+            SubtitleTheme::WordBox,
+            Placement::Bottom,
+            output,
+        );
+        assert_eq!(colour_at(&none, purple).0, 0);
+    }
+
+    /// D-222. A revealing line draws only what has been said, in the places
+    /// the whole line will have: the second word lit shows two words, the
+    /// first exactly where it is when all three are there.
+    #[test]
+    fn a_revealing_line_shows_only_what_has_been_said() {
+        let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
+        let words: Vec<String> = ["one", "two", "three"].map(String::from).to_vec();
+        let white = (255, 255, 255);
+        let yellow = (255, 214, 10);
+        let two = render_words(
+            &words,
+            Some(1),
+            1.0,
+            SubtitleTheme::Reveal,
+            Placement::Bottom,
+            output,
+        );
+        let three = render_words(
+            &words,
+            Some(2),
+            1.0,
+            SubtitleTheme::Reveal,
+            Placement::Bottom,
+            output,
+        );
+        let (white_two, x_white_two) = colour_at(&two, white);
+        let (_, x_yellow_two) = colour_at(&two, yellow);
+        let (white_three, _) = colour_at(&three, white);
+        assert!(
+            white_two > 0 && white_three > white_two,
+            "{white_two} then {white_three}"
+        );
+        // "one" is white and left of "two", which is lit; nothing is drawn
+        // where "three" will be.
+        assert!(
+            x_white_two < x_yellow_two,
+            "{x_white_two} vs {x_yellow_two}"
+        );
+        assert_eq!(
+            (two.x, two.y, two.canvas.width()),
+            (three.x, three.y, three.canvas.width())
+        );
+    }
     use spoonstill_core::Aspect;
 
     fn out() -> OutputSpec {
