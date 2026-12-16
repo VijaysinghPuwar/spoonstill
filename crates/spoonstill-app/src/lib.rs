@@ -34,7 +34,7 @@ pub use formats::{AspectChoice, SizeChoice};
 pub use import::{
     ImportError, MediaCheck, Mode, ProbeCheck, Project, ResolvedScene, Role, SkipProbe,
 };
-pub use ingest::{IngestError, Ingested, add_media, create_project};
+pub use ingest::{IngestError, Ingested, Nearby, add_media, create_project, nearby_media};
 pub use render::{RenderError, RenderSceneOptions, render_scene};
 /// Where this machine's activity CSV lives (D-093). Re-exported because the
 /// control surfaces reach this crate and stop (D-010).

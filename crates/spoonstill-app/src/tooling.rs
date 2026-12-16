@@ -279,6 +279,22 @@ fn report(id: &str, purpose: &'static str, checked: Result<(), Remedy>) -> ToolR
     }
 }
 
+/// The voices-on-this-computer kit (D-226): whether it speaks, and whether it
+/// also holds the models the Recap camera reads pictures with — thought
+/// bubbles (D-223) and depth for living pictures (D-225). A kit installed
+/// before either speaks and is incomplete; installing again adds them.
+#[must_use]
+pub fn voice_kit() -> (bool, bool) {
+    let kit = spoonstill_tts::kokoro::Kit::from_env();
+    let ready = kit
+        .as_ref()
+        .is_some_and(spoonstill_tts::kokoro::Kit::is_ready);
+    let complete = kit
+        .as_ref()
+        .is_some_and(|k| k.sees_bubbles() && k.sees_depth());
+    (ready, complete)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

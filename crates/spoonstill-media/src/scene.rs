@@ -29,6 +29,7 @@ use crate::caption;
 use crate::command::{FfmpegCommand, Progress};
 use crate::error::MediaError;
 use crate::hardware::VideoEncoder;
+use crate::living::{Drawer, LivingShot};
 use crate::probe::{self, DEFAULT_PROBE_TIMEOUT, ProbeResult};
 use crate::profile::{self, SegmentProfile};
 use crate::tools::Tools;
@@ -106,6 +107,10 @@ pub struct SceneRequest {
     /// transitions existed — which is what keeps every cached segment of a
     /// film that never asked for one.
     pub transition: Option<TransitionIn>,
+    /// The living picture (D-225): its depth map and how it travels. With a
+    /// planned Recap shot, the frames are drawn by spoonstill instead of by
+    /// `zoompan`; `None` leaves the graph exactly what it was.
+    pub living: Option<LivingShot>,
 }
 
 /// How a scene is cut into (D-221).
@@ -130,6 +135,9 @@ pub struct PreviousShot {
     pub geometry: SourceGeometry,
     /// Its move, whose end is the frame held.
     pub motion: MotionSpec,
+    /// Its living picture, when its frames were drawn by spoonstill (D-225):
+    /// the frame held is then drawn the same way, or the cut would jump.
+    pub living: Option<LivingShot>,
 }
 
 impl SceneRequest {
@@ -147,6 +155,7 @@ impl SceneRequest {
             encode: EncodeSettings::default(),
             subtitles: None,
             transition: None,
+            living: None,
         }
     }
 }
@@ -667,7 +676,38 @@ fn render_scene_inner(
         }
     };
 
-    let filter = build_filter(source, request.output, motion, frames);
+    // D-225: a living picture's frames are drawn here; anything that stops
+    // them being drawn costs the living move, never the scene.
+    let drawer = match (&request.living, motion.camera, motion.shot) {
+        (Some(living), spoonstill_core::motion::Camera::Recap, Some(shot)) => {
+            match Drawer::new(
+                tools,
+                &request.image,
+                source,
+                request.output,
+                motion,
+                shot,
+                living,
+                frames,
+            ) {
+                Ok(drawer) => Some(drawer),
+                Err(error) => {
+                    log.record(
+                        &Event::warn("render", "living picture not drawn")
+                            .with("scene_index", request.scene_index.to_string())
+                            .with("detail", error.to_string()),
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let filter = if drawer.is_some() {
+        spoonstill_core::motion::drawn_frames_filter(request.output, "c")
+    } else {
+        build_filter(source, request.output, motion, frames)
+    };
     let expected = SegmentProfile::for_output(request.output);
 
     // The resolved scene, written down before anything expensive happens. When
@@ -701,6 +741,15 @@ fn render_scene_inner(
                 ),
             )
             .with("motion", motion.descriptor())
+            .with(
+                "living",
+                match (&drawer, &request.living) {
+                    (Some(d), Some(l)) => {
+                        format!("{} canvas={:.3}", l.living.descriptor(), d.scale())
+                    }
+                    _ => "off".to_owned(),
+                },
+            )
             .with("motion_seed", format!("{:016x}", motion.seed))
             .with("filter", filter.clone()),
     );
@@ -734,9 +783,14 @@ fn render_scene_inner(
         log.record(&event);
     }
 
+    // The outgoing shot's last frame, when it was a living one: drawn as its
+    // own render drew it, to a raw file beside the segment (D-225).
+    let held = held_living_frame(tools, request, &temporary, log);
     let result = run_ffmpeg(
         tools,
         request,
+        drawer.as_ref(),
+        held.as_ref().map(HeldFrame::path),
         &filter,
         frames,
         &expected,
@@ -776,27 +830,103 @@ fn render_scene_inner(
 struct Cut<'a> {
     graph: String,
     previous: Option<&'a Path>,
+    /// Whether `previous` is a drawn frame, raw, rather than a still (D-225).
+    raw: bool,
+}
+
+/// A drawn frame on disk for as long as the scene renders.
+struct HeldFrame(PathBuf);
+
+impl HeldFrame {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for HeldFrame {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The outgoing living shot's last frame, drawn to a raw file (D-225), or
+/// `None` when the cut needs no previous frame or that shot was not living.
+/// A frame that cannot be drawn falls back to the still's own last frame.
+fn held_living_frame(
+    tools: &Tools,
+    request: &SceneRequest,
+    temporary: &Path,
+    log: &dyn Diagnostics,
+) -> Option<HeldFrame> {
+    let transition = request.transition.as_ref()?;
+    if !transition.kind.needs_previous() {
+        return None;
+    }
+    let previous = transition.previous.as_ref()?;
+    let living = previous.living.as_ref()?;
+    let shot = previous.motion.shot?;
+    let fps = request.output.fps();
+    // The previous shot's own length does not matter: its last frame is the
+    // end of its move, which is the same at any length but for the sway,
+    // which a planned length of two seconds fixes.
+    let frames = 2 * fps;
+    let drawn = Drawer::new(
+        tools,
+        &previous.image,
+        previous.geometry,
+        request.output,
+        previous.motion,
+        shot,
+        living,
+        frames,
+    )
+    .and_then(|drawer| {
+        let mut frame = vec![0u8; drawer.frame_len()];
+        drawer.draw(frames - 1, &mut frame);
+        let path = temporary.with_extension("held.yuv");
+        std::fs::write(&path, &frame).map_err(|source| MediaError::Io {
+            doing: "writing the previous shot's last frame",
+            path: path.clone(),
+            source,
+        })?;
+        Ok(HeldFrame(path))
+    });
+    match drawn {
+        Ok(held) => Some(held),
+        Err(error) => {
+            log.record(
+                &Event::warn("render", "living picture not drawn")
+                    .with("scene_index", request.scene_index.to_string())
+                    .with("detail", format!("the previous shot's last frame: {error}")),
+            );
+            None
+        }
+    }
 }
 
 /// The filter text for the cut into this scene, from the camera's `[cam]` into
 /// `out`, or `None` when the scene simply starts (D-221).
-fn transition_graph<'a>(request: &'a SceneRequest, out: &str) -> Option<Cut<'a>> {
+fn transition_graph<'a>(
+    request: &'a SceneRequest,
+    out: &str,
+    held: Option<&'a Path>,
+) -> Option<Cut<'a>> {
     let transition = request.transition.as_ref()?;
     let output = request.output;
     let previous = transition
         .previous
         .as_ref()
         .filter(|_| transition.kind.needs_previous());
-    let held = previous.map(|shot| {
-        held_frame(
-            2,
-            &final_frame_filter(shot.geometry, output, shot.motion),
-            transition.frames,
-            output.fps(),
-            "old",
-        )
+    let drawn = held.is_some();
+    let held_graph = previous.map(|shot| {
+        let last = if drawn {
+            spoonstill_core::motion::drawn_frames_filter(output, "h")
+        } else {
+            final_frame_filter(shot.geometry, output, shot.motion)
+        };
+        held_frame(2, &last, transition.frames, output.fps(), "old")
     });
-    let drawn = transition.kind.graph(
+    let drawn_cut = transition.kind.graph(
         transition.frames,
         output.fps(),
         output.height(),
@@ -805,8 +935,9 @@ fn transition_graph<'a>(request: &'a SceneRequest, out: &str) -> Option<Cut<'a>>
         out,
     )?;
     Some(Cut {
-        graph: format!("{}{drawn}", held.unwrap_or_default()),
-        previous: previous.map(|shot| shot.image.as_path()),
+        graph: format!("{}{drawn_cut}", held_graph.unwrap_or_default()),
+        previous: previous.map(|shot| held.unwrap_or(shot.image.as_path())),
+        raw: held.is_some() && previous.is_some(),
     })
 }
 
@@ -815,6 +946,8 @@ fn transition_graph<'a>(request: &'a SceneRequest, out: &str) -> Option<Cut<'a>>
 fn run_ffmpeg(
     tools: &Tools,
     request: &SceneRequest,
+    drawer: Option<&Drawer>,
+    held: Option<&Path>,
     filter: &str,
     frames: u32,
     expected: &SegmentProfile,
@@ -847,7 +980,7 @@ fn run_ffmpeg(
     // D-221: a transition goes between the two — after the camera, under the
     // words — and the outgoing still, when it needs one, is input 2.
     let video_out = if captions.is_empty() { "v" } else { "vbase" };
-    let cut = transition_graph(request, video_out);
+    let cut = transition_graph(request, video_out, held);
     let first_caption = if cut.as_ref().is_some_and(|c| c.previous.is_some()) {
         3
     } else {
@@ -868,17 +1001,40 @@ fn run_ffmpeg(
         )
     };
 
+    let raw_frames = |command: &mut FfmpegCommand| {
+        command
+            .args(["-f", "rawvideo", "-pixel_format", "yuv420p"])
+            .arg("-video_size")
+            .arg(format!(
+                "{}x{}",
+                request.output.width(),
+                request.output.height()
+            ))
+            .arg("-framerate")
+            .arg(fps.to_string());
+    };
     let mut command = FfmpegCommand::new(tools.ffmpeg());
-    command
-        .args(["-hide_banner", "-nostats", "-loglevel", "warning", "-y"])
+    command.args(["-hide_banner", "-nostats", "-loglevel", "warning", "-y"]);
+    if drawer.is_some() {
+        // D-225: the frames, drawn here, on stdin — exactly `frames` of them.
+        raw_frames(&mut command);
+        command.args(["-i", "pipe:0"]);
+    } else {
         // D-030: a single still, with no `-loop`. The unbounded `-loop 1` form
         // is the five-hour "hang", and it is unreachable from here because
         // nothing in this function can add that flag.
-        .input(&request.image)
-        .input(&request.audio);
+        command.input(&request.image);
+    }
+    command.input(&request.audio);
     // The outgoing still: one picture, decoded once and held by the `loop`
-    // filter — no `-loop` here either (D-030).
-    if let Some(previous) = cut.as_ref().and_then(|c| c.previous.as_ref()) {
+    // filter — no `-loop` here either (D-030). A living shot's is its drawn
+    // last frame, raw (D-225).
+    if let Some(cut) = cut.as_ref()
+        && let Some(previous) = cut.previous.as_ref()
+    {
+        if cut.raw {
+            raw_frames(&mut command);
+        }
         command.input(previous);
     }
 
@@ -948,6 +1104,7 @@ fn run_ffmpeg(
 
     let mut child = command.spawn()?;
     let display = child.display().to_string();
+    let feed = drawer.and_then(|_| child.take_stdin());
 
     // Every command executed, recorded in a form an operator can paste into a
     // terminal. lossless-cut's LastCommands panel is the pattern: when a render
@@ -955,14 +1112,55 @@ fn run_ffmpeg(
     // hand, and making someone reconstruct it means they reconstruct it wrong.
     log.record(&Event::info("ffmpeg", "running").with("command", display.clone()));
 
-    loop {
-        // Drain progress without blocking, so a cancellation is noticed
-        // promptly even on a scene that reports rarely.
-        while let Ok(progress) = child.progress().try_recv() {
-            on_progress(progress);
+    // How the wait ended: FFmpeg exited, the render was cancelled, or the
+    // child could not be asked.
+    enum Waited {
+        Exited,
+        Cancelled,
+        Lost(std::io::Error),
+    }
+    let waited = std::thread::scope(|scope| {
+        // The feeder (D-225): every frame drawn and written, then stdin
+        // closed, which is FFmpeg's end of input. It stops early when the
+        // render is cancelled or FFmpeg stops reading.
+        let feeder = match (drawer, feed) {
+            (Some(drawer), Some(mut stdin)) => {
+                Some(scope.spawn(move || drawer.stream(&mut stdin, &|| cancel.is_requested())))
+            }
+            _ => None,
+        };
+        let waited = loop {
+            // Drain progress without blocking, so a cancellation is noticed
+            // promptly even on a scene that reports rarely.
+            while let Ok(progress) = child.progress().try_recv() {
+                on_progress(progress);
+            }
+            if cancel.is_requested() {
+                break Waited::Cancelled;
+            }
+            match child.try_status() {
+                Ok(Some(_)) => break Waited::Exited,
+                Ok(None) => {}
+                Err(source) => break Waited::Lost(source),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if let Some(feeder) = feeder {
+            let sent = feeder.join().unwrap_or(0);
+            if sent != frames && matches!(waited, Waited::Exited) {
+                log.record(
+                    &Event::warn("render", "living picture cut short")
+                        .with("scene_index", request.scene_index.to_string())
+                        .with("frames_sent", sent.to_string())
+                        .with("frames", frames.to_string()),
+                );
+            }
         }
-
-        if cancel.is_requested() {
+        waited
+    });
+    match waited {
+        Waited::Exited => {}
+        Waited::Cancelled => {
             // D-045: ask, wait, force. Whatever it wrote is a temporary file
             // and gets removed by the caller.
             let finished = child.cancel(CANCEL_GRACE);
@@ -973,18 +1171,12 @@ fn run_ffmpeg(
             );
             return Err(MediaError::Cancelled { command: display });
         }
-
-        match child.try_status() {
-            Ok(Some(_)) => break,
-            Ok(None) => {}
-            Err(source) => {
-                return Err(MediaError::Spawn {
-                    command: display,
-                    source,
-                });
-            }
+        Waited::Lost(source) => {
+            return Err(MediaError::Spawn {
+                command: display,
+                source,
+            });
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
 
     let finished = child.wait()?;

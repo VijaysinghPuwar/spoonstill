@@ -24,6 +24,7 @@ pub mod diagnostics;
 pub mod geometry;
 pub mod hash;
 pub mod language;
+pub mod living;
 pub mod motion;
 pub mod path_safety;
 pub mod project;

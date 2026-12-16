@@ -191,12 +191,15 @@
   <section id="fill" class="centred" hidden>
     <div class="stack">
       <h2 id="fill-name">—</h2>
-      <button id="choose-media" class="primary big">Choose photos…</button>
-      <button id="fill-chapter" class="big">Import chapter…</button>
+      <button id="choose-media" class="primary big">Import pictures…</button>
+      <button id="fill-text" class="big">Import text…</button>
+      <button id="fill-audio" class="big">Import audio…</button>
+      <button id="fill-chapter" class="quiet">Split a chapter…</button>
+      <!-- D-226. Text alone is enough to start: the lines wait for their
+           pictures, and the voice reads every one that has no recording. -->
       <p class="whisper">
-        Drop them here instead if you like. Recordings and <code>.txt</code>
-        scripts can come in the same drop or be added afterwards, and anything
-        you do not supply becomes a silent scene you can write narration for.
+        Or drop files here. Numbered text (001.txt) is read by the voice you
+        choose; numbered recordings (001.mp3) are used as they are.
       </p>
       <button id="fill-back" class="link">← All projects</button>
     </div>
@@ -273,19 +276,25 @@
       <div class="pane-head">
         <div>
           <h2>Scenes</h2>
-          <p class="sub">Click a line to write what the scene says. Leave it empty and the scene is silent.
-        Use the arrows to reorder, and Remove to take a scene out — its files move to <code>removed/</code>, never deleted.
-        Narration you already have can be added at any time: a recording or a <code>.txt</code> named after its scene
-        (<code>017.mp3</code>, <code>017.txt</code>) goes onto that scene.</p>
+          <!-- D-226: one line. What each button does is on the button. -->
+          <p class="sub">A picture and what it says. Lines without a recording are read by the voice you pick next.</p>
         </div>
         <div class="pane-tools">
-          <button id="import-chapter">Import chapter…</button>
-          <button id="add" title="Photos, recordings (.mp3, .m4a, .wav…) and .txt lines. A recording or a line named after a scene — 017.mp3 — goes onto that scene.">Add photos, audio, text…</button>
-          <button id="reveal">Show in Finder</button>
-          <button id="recheck">Re-check</button>
+          <!-- D-226. One button per kind of file: pictures make scenes, and
+               text and recordings go onto the scene their number names
+               (017.txt onto scene 017). -->
+          <button id="add-pictures" title="Each picture becomes a scene, in number order.">Import pictures…</button>
+          <button id="add-text" title="Numbered .txt files — 017.txt goes onto scene 017 and is read by the voice you choose.">Import text…</button>
+          <button id="add-audio" title="Numbered recordings — 017.mp3 goes onto scene 017 and is used as it is.">Import audio…</button>
+          <button id="import-chapter" class="quiet" title="Paste a whole chapter and spoonstill cuts it into scenes.">Split a chapter…</button>
+          <button id="reveal" class="quiet">Show in Finder</button>
           <button class="next" data-next="voice">Next: Voice →</button>
         </div>
       </div>
+
+      <!-- D-226. Numbered lines or recordings found in this project's own
+           folders, offered — never added unasked. -->
+      <div class="found" id="found" hidden></div>
 
       <div class="filters">
         <div class="chips" id="chips"></div>
@@ -294,6 +303,9 @@
 
       <div class="problem-strip" id="problems" hidden>
         <ul id="problem-list" class="problems"></ul>
+        <!-- D-226. Notes that need nothing doing are folded away. -->
+        <button id="notes-toggle" class="linkish" hidden></button>
+        <ul id="note-list" class="problems notes" hidden></ul>
       </div>
 
       <div class="grid-wrap">
@@ -366,22 +378,26 @@
       <div class="pane-head">
         <div>
           <h2>Voice</h2>
-          <p class="sub">
-            Who reads every written line. <strong>Click any voice to use it</strong>
-            — <span class="mono">▶</span> hears it first. An override for the next
-            render: <code>project.yaml</code> is an input and nothing here writes
-            to it.
-          </p>
+          <p class="sub">Click a voice to use it; <span class="mono">▶</span> hears it first.</p>
         </div>
         <div class="pane-tools">
-          <!-- D-220. Where the voices come from: Microsoft's service, or the
-               kit Install puts on this computer. An override for the next
-               render, like the voice itself. -->
-          <select id="voice-provider" class="select" aria-label="Where the voices come from">
+          <!-- D-220, D-226. Where the voices come from, as two buttons rather
+               than a box nobody opened: Microsoft's service, or Kokoro on
+               this computer. The <select> stays as the one value the script
+               reads. -->
+          <div class="seg" role="group" aria-label="Where the voices come from">
+            <button id="src-edge" data-provider="edge">Online</button>
+            <button id="src-kokoro" data-provider="kokoro">On this computer (Kokoro)</button>
+          </div>
+          <select id="voice-provider" class="select" aria-label="Where the voices come from" hidden>
             <option value="edge">Online — Microsoft, every language</option>
             <option value="kokoro">On this computer — Atlas, Kai, Nova…</option>
           </select>
-          <button id="voice-default">Use the project default</button>
+          <label class="speed" title="How fast every line is read. 1.00× is the voice's own pace.">
+            Speed <input id="voice-speed" type="range" min="0.75" max="1.5" step="0.05" value="1" />
+            <span id="voice-speed-said" class="mono">1.00×</span>
+          </label>
+          <button id="voice-default" class="quiet">Use the project default</button>
           <button class="next" data-next="subtitles">Next: Subtitles →</button>
         </div>
       </div>
@@ -438,10 +454,8 @@
         <div>
           <h2>Subtitles</h2>
           <p class="sub">
-            Words burned into the picture. <strong>Click a look to use it, or
-            <em>No subtitles</em> for none.</strong> An override for the next
-            render — <code>project.yaml</code> is an input and nothing here
-            writes to it.
+            Words burned into the picture. Click a look to use it, or
+            <em>No subtitles</em> for none.
           </p>
         </div>
         <div class="pane-tools">
@@ -498,8 +512,7 @@
       <div class="pane-head">
         <div>
           <h2>Output</h2>
-          <p class="sub">Where the film lands. An override for the next render —
-            <code>project.yaml</code> is an input and nothing here writes to it.</p>
+          <p class="sub">Where the film lands, and how it moves.</p>
         </div>
         <div class="pane-tools">
           <button id="out-default">Use the project defaults</button>
@@ -556,6 +569,12 @@
               <select id="out-camera" class="select"></select>
             </label>
             <p class="whisper left" id="out-camera-note"></p>
+            <!-- D-225. Recap Forge's living pictures: near parts move
+                 against far ones. Only under the Recap camera. -->
+            <label class="check" id="out-living-row">
+              <input type="checkbox" id="out-living" checked />
+              Living pictures — near and far move apart a little, like a real camera
+            </label>
           </section>
 
           <section class="card">
@@ -636,6 +655,34 @@
         <button id="update-later">Later</button>
         <button id="update-get" hidden>Downloads page</button>
         <button id="update-install" class="primary">Update now</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- D-226. The voices on this computer, offered when they are missing or
+       are missing the picture models — the window asks instead of leaving a
+       line of grey text on the Voice screen. -->
+  <div id="kit-dialog" class="modal" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="kit-title" tabindex="-1">
+      <h2 id="kit-title">Install the voices on this computer?</h2>
+      <p id="kit-said" class="sub"></p>
+      <p id="kit-doing" class="whisper left"></p>
+      <div class="modal-actions">
+        <button id="kit-later">Not now</button>
+        <button id="kit-install" class="primary">Install</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- D-226. A render where no scene has anything to say. -->
+  <div id="silent-dialog" class="modal" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="silent-title" tabindex="-1">
+      <h2 id="silent-title">Every scene is silent</h2>
+      <p id="silent-said" class="sub"></p>
+      <div class="modal-actions">
+        <button id="silent-render">Render without sound</button>
+        <button id="silent-text">Import text…</button>
+        <button id="silent-use" class="primary" hidden></button>
       </div>
     </div>
   </div>

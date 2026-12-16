@@ -6,6 +6,7 @@ Written by spoonstill into its own private environment and run by it, one comman
     align   MODELS THREADS WAV TEXT_FILE OUT_TSV           when each word of TEXT_FILE is said in WAV
     prepare MODELS                                         fetch and check the models, load them once
     bubbles MODELS THREADS FFMPEG LIST_FILE OUT_TSV        each picture's thought bubble, and its points of interest
+    depth   MODELS THREADS FFMPEG LIST_FILE                how far away each part of each picture is
 
 THREADS is how many cores one call may use; spoonstill runs several calls at once and divides the
 machine between them. Only `prepare` touches the network: the word-timing model is fetched into
@@ -46,6 +47,15 @@ SR = 24000
 VISION_FILE = ("vision_model_quantized.onnx",
                "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model_quantized.onnx",
                89117001, "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299")
+
+# The model that tells near from far for the living pictures (D-225): Depth Anything V2 Small,
+# Apache-2.0, the ONNX build Recap Forge downloads, with the digest it pins.
+DEPTH_FILE = ("depth_anything_v2_vits.onnx",
+              "https://github.com/fabio-sim/Depth-Anything-ONNX/releases/download/v2.0.0/"
+              "depth_anything_v2_vits.onnx",
+              99373606, "d2b11a11c1d4a12b47608fa65a17ee9a4c605b55ee1730c8e3b526304f2562be")
+DEPTH_SIZE = 518
+DEPTH_MAP_WIDTH = 640
 
 # name -> recipe: the blend, the partner colours a mood mixes in, the language and the pace.
 VOICES = {
@@ -236,7 +246,9 @@ def speak(models, voice, speed, text_file, out_wav):
         pieces.append(audio * (10 ** (gain / 20)))
         moods.append(mood)
         if index < len(sentences) - 1:
-            pieces.append(np.zeros(int(pause * SR), np.float32))
+            # The pause keeps time with the chosen speed (D-226): a line asked
+            # for at 1.1x is a line read 1.1x faster, its breaths included.
+            pieces.append(np.zeros(int(pause / speed * SR), np.float32))
     if not pieces:
         raise Refused("the voice model produced only silence for this line")
     samples = np.concatenate(pieces)
@@ -726,6 +738,84 @@ def bubbles(models, ffmpeg, list_file, out_tsv):
     print(json.dumps({"pictures": len(wanted)}))
 
 
+def dilate_disc(img, r):
+    """Grey dilation by a disc of radius r (OpenCV's elliptical element of side 2r+1)."""
+    import numpy as np
+    h, w = img.shape
+    p = np.pad(img, r, mode="edge")
+    out = img.copy()
+    for dy in range(-r, r + 1):
+        # OpenCV's MORPH_ELLIPSE, row by row.
+        reach = int(round(r * ((r * r - dy * dy) / (r * r)) ** 0.5))
+        for dx in range(-reach, reach + 1):
+            np.maximum(out, p[r + dy:r + dy + h, r + dx:r + dx + w], out=out)
+    return out
+
+
+def depth(models, ffmpeg, list_file):
+    """Recap Forge's living pictures (D-225): for each picture, how near each part of it is, 1 the
+    nearest. Its `depth.estimate` — the whole picture squeezed to 518 square, ImageNet's mean and
+    spread, the model, then stretched between its 1st and 99.5th percentiles — and its
+    `_load_depth` — the near parts grown by 1.2% of the width so a character moves as one piece,
+    then blurred by 1.4% — done once here rather than on every render.
+
+    LIST_FILE holds one `picture<TAB>out file` a line. Each out file is `SSDEPTH1`, the map's
+    width and height (u32), the processed map (u16 a value, rows top down), then the unprocessed
+    map averaged down to 64 by 64, which is where Recap Forge reads the subject's depth from."""
+    import numpy as np
+    import onnxruntime as ort
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = THREADS[0]
+    options.inter_op_num_threads = 1
+    model = ort.InferenceSession(os.path.join(models, DEPTH_FILE[0]), options,
+                                 providers=["CPUExecutionProvider"])
+    name = model.get_inputs()[0].name
+    mean = np.array([0.485, 0.456, 0.406], np.float32)
+    std = np.array([0.229, 0.224, 0.225], np.float32)
+    with open(list_file, encoding="utf-8") as f:
+        wanted = [line.rstrip("\n").split("\t") for line in f if line.strip()]
+    done = 0
+    for path, out_file, width, height in wanted:
+        width, height = int(width), int(height)
+        rgb = picture(ffmpeg, path, DEPTH_SIZE, DEPTH_SIZE)
+        if rgb is None:
+            continue
+        x = ((rgb - mean) / std).transpose(2, 0, 1)[None].astype(np.float32)
+        d = model.run(None, {name: x})[0][0].astype(np.float64)
+        lo, hi = np.percentile(d, 1), np.percentile(d, 99.5)
+        d = np.clip((d - lo) / max(1e-6, hi - lo), 0, 1)[:, :, None]
+        mw = DEPTH_MAP_WIDTH
+        mh = max(8, round(mw * height / max(1, width)))
+        full = square_to(d, mh, mw)[:, :, 0]
+        # The subject's depth: Recap Forge averages the full-size map down to 64 by 64.
+        grid = square_to(d, 64 * 8, 64 * 8)[:, :, 0].reshape(64, 8, 64, 8).mean(axis=(1, 3))
+        r = max(1, int(0.012 * mw))
+        near = blur_gauss(dilate_disc(full, r), max(1.0, 0.014 * mw))
+        partial = out_file + ".partial"
+        with open(partial, "wb") as out:
+            out.write(b"SSDEPTH1")
+            out.write(np.array([mw, mh], "<u4").tobytes())
+            out.write(np.round(np.clip(near, 0, 1) * 65535).astype("<u2").tobytes())
+            out.write(np.round(np.clip(grid, 0, 1) * 65535).astype("<u2").tobytes())
+        os.replace(partial, out_file)
+        done += 1
+    print(json.dumps({"pictures": done}))
+
+
+def square_to(img, h, w):
+    """Bilinear resize of an (H, W, C) float picture to (h, w), pixel centres aligned."""
+    import numpy as np
+    H, W, _ = img.shape
+    ys = np.clip((np.arange(h) + 0.5) * H / h - 0.5, 0, H - 1)
+    xs = np.clip((np.arange(w) + 0.5) * W / w - 0.5, 0, W - 1)
+    y0, x0 = np.floor(ys).astype(int), np.floor(xs).astype(int)
+    y1, x1 = np.minimum(y0 + 1, H - 1), np.minimum(x0 + 1, W - 1)
+    fy, fx = (ys - y0)[:, None, None], (xs - x0)[None, :, None]
+    top = img[y0][:, x0] * (1 - fx) + img[y0][:, x1] * fx
+    bottom = img[y1][:, x0] * (1 - fx) + img[y1][:, x1] * fx
+    return top * (1 - fy) + bottom * fy
+
+
 # ------------------------------------------------------------------------------------- setup
 def sha256_of(path):
     digest = hashlib.sha256()
@@ -769,6 +859,7 @@ def prepare(models):
     for name, (url, size, sha) in KOKORO_FILES.items():
         fetch(url, os.path.join(models, name), size, sha)
     fetch(VISION_FILE[1], os.path.join(models, VISION_FILE[0]), VISION_FILE[2], VISION_FILE[3])
+    fetch(DEPTH_FILE[1], os.path.join(models, DEPTH_FILE[0]), DEPTH_FILE[2], DEPTH_FILE[3])
     from faster_whisper import WhisperModel
     from faster_whisper.utils import download_model
     download_model(WHISPER, output_dir=whisper_dir(models))
@@ -796,6 +887,9 @@ def main(argv):
         elif command == "bubbles" and len(args) == 5:
             THREADS[0] = int(args[1])
             bubbles(args[0], args[2], args[3], args[4])
+        elif command == "depth" and len(args) == 4:
+            THREADS[0] = int(args[1])
+            depth(args[0], args[2], args[3])
         else:
             raise Refused(f"unknown command {' '.join(argv[1:])!r}")
     except Refused as refusal:

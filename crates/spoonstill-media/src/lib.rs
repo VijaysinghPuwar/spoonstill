@@ -29,6 +29,7 @@ pub mod command;
 pub mod concat;
 pub mod error;
 pub mod hardware;
+pub mod living;
 pub mod probe;
 pub mod profile;
 pub mod scene;

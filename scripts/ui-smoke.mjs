@@ -25,6 +25,7 @@ globalThis.window = {
     event: { listen: async () => () => {} },
   },
   devicePixelRatio: 2,
+  addEventListener() {},
   matchMedia: () => ({ matches: false, addEventListener() {} }),
 };
 globalThis.document = anything();

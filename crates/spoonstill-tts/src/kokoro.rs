@@ -77,6 +77,11 @@ const MODEL_FILES: &[(&str, u64)] = &[
 /// speaks, and finds no bubbles until it is installed again.
 const VISION_FILE: (&str, u64) = ("vision_model_quantized.onnx", 89_117_001);
 
+/// The depth model the living pictures read with, and its size (D-225). Like
+/// [`VISION_FILE`], not needed to speak: a kit installed before it existed
+/// renders still pictures until it is installed again.
+const DEPTH_FILE: (&str, u64) = ("depth_anything_v2_vits.onnx", 99_373_606);
+
 /// Where the helper puts the word-timing model, inside the models folder.
 const WHISPER_DIR: &str = "whisper-base.en";
 
@@ -460,6 +465,89 @@ impl Kit {
                     .unwrap_or(unread)
             })
             .collect())
+    }
+
+    /// Whether the living pictures can be made (D-225): the kit is installed
+    /// and holds the depth model.
+    #[must_use]
+    pub fn sees_depth(&self) -> bool {
+        self.is_ready()
+            && std::fs::metadata(self.models().join(DEPTH_FILE.0))
+                .is_ok_and(|meta| meta.len() == DEPTH_FILE.1)
+    }
+
+    /// Read how far away each part of each picture is, in one call that loads
+    /// the depth model once (D-225). Each picture is given with the file its
+    /// map goes to and its measured width and height. Returns how many maps
+    /// were written; a picture the helper could not read gets no file, and
+    /// the caller sees that by its absence.
+    ///
+    /// # Errors
+    ///
+    /// The kit lacks its depth model, or the helper failed.
+    pub fn depth(
+        &self,
+        ffmpeg: &Path,
+        pictures: &[(PathBuf, PathBuf, u32, u32)],
+        cancel: &Cancel,
+    ) -> Result<usize, TtsError> {
+        if pictures.is_empty() {
+            return Ok(0);
+        }
+        if !self.sees_depth() {
+            return Err(TtsError::Unavailable {
+                provider: ID.to_owned(),
+                detail: "the depth model for living pictures is not installed; install the \
+                         voices on this computer again to add it"
+                    .to_owned(),
+            });
+        }
+        let list = std::env::temp_dir().join(format!(
+            "spoonstill-depth-{}-{}.txt",
+            std::process::id(),
+            sequence()
+        ));
+        let sendable = |path: &Path| {
+            let text = path.to_string_lossy();
+            !text.contains('\t') && !text.contains('\n')
+        };
+        let lines: String = pictures
+            .iter()
+            .filter(|(path, out, _, _)| sendable(path) && sendable(out))
+            .map(|(path, out, w, h)| format!("{}\t{}\t{w}\t{h}\n", path.display(), out.display()))
+            .collect();
+        std::fs::write(&list, lines).map_err(|source| TtsError::Io {
+            path: list.clone(),
+            source,
+        })?;
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().min(8))
+            .to_string();
+        let models = self.models();
+        let result = self.run(
+            &[
+                "depth".as_ref(),
+                models.as_os_str(),
+                threads.as_ref(),
+                ffmpeg.as_os_str(),
+                list.as_os_str(),
+            ],
+            Duration::from_secs(120)
+                + Duration::from_secs(3) * u32::try_from(pictures.len()).unwrap_or(u32::MAX),
+            cancel,
+        );
+        let _ = std::fs::remove_file(&list);
+        let finished = result?;
+        if !finished.status.success() {
+            return Err(TtsError::Unavailable {
+                provider: ID.to_owned(),
+                detail: format!("the depth reader failed: {}", last_line(&finished.stderr)),
+            });
+        }
+        Ok(pictures
+            .iter()
+            .filter(|(_, out, _, _)| out.is_file())
+            .count())
     }
 
     /// When each word of `text` is said in `audio`, a PCM WAV (D-220).
@@ -895,9 +983,9 @@ impl Kokoro {
     fn remedy(&self) -> Remedy {
         Remedy::installable(
             "The voices made on this computer — Atlas, Kai, Nova and more — are not installed \
-             yet. Press Install: it fetches about 750 MB once (the voice and word-timing models \
-             and the programs that run them) and takes a few minutes. After that they need no \
-             internet and no account.",
+             yet. Press Install: it fetches about 850 MB once (the voice, word-timing, picture \
+             and depth models, and the programs that run them) and takes a few minutes. After \
+             that they need no internet and no account.",
             ID,
             self.kit
                 .as_ref()

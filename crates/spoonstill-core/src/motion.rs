@@ -645,6 +645,16 @@ fn chain(
     ));
 
     // D-224: and its vignette, on every frame, before the tail.
+    chain.push_str(&tail(output, look));
+    chain
+}
+
+/// What follows the camera: the reference's vignette when there is a look
+/// (D-224), then D-037's colour pinning, D-033's `setsar` and the pixel
+/// format. Shared by `zoompan`'s chain and by frames drawn by spoonstill
+/// (D-225), so both end in exactly the same filters.
+fn tail(output: OutputSpec, look: Option<&str>) -> String {
+    let mut chain = String::new();
     // The mask is drawn once, a single frame that `lut2` holds for every
     // frame after it; light above black is scaled by it, and colour toward
     // neutral by the same amount, which is what scaling RGB does. Labels are
@@ -667,7 +677,35 @@ fn chain(
     chain.push(',');
     chain.push_str(COLOUR);
     chain.push_str(",setsar=1,format=yuv420p");
+    chain
+}
 
+/// The chain for a shot whose frames spoonstill draws itself (D-225): they
+/// arrive as raw `yuv420p` at the output size, already moved, and get the
+/// look and the tail `zoompan`'s frames get.
+#[must_use]
+pub fn drawn_frames_filter(output: OutputSpec, tag: &str) -> String {
+    format!("format=yuv420p{}", tail(output, Some(tag)))
+}
+
+/// The still those frames are drawn from (D-225): square pixels, cover-fit
+/// into a `width` by `height` canvas of the output's shape — the same
+/// cover-fit `zoompan`'s canvas gets, at the size the shot needs rather than
+/// three times the frame — with Lanczos, as Recap Forge enlarges, then the
+/// reference's grade, as raw `yuv420p`.
+#[must_use]
+pub fn drawn_canvas_filter(source: SourceGeometry, width: u32, height: u32) -> String {
+    let mut chain = String::new();
+    if !source.has_square_pixels() {
+        let (num, den) = source.sar();
+        let corrected = (u64::from(source.width()) * u64::from(num) / u64::from(den)).max(2);
+        let corrected = corrected.div_ceil(2) * 2;
+        chain.push_str(&format!("scale={corrected}:{},", source.height()));
+    }
+    chain.push_str(&format!(
+        "scale={width}:{height}:force_original_aspect_ratio=increase:out_range=tv:flags=lanczos,\
+         crop={width}:{height},{GRADE},format=yuv420p"
+    ));
     chain
 }
 

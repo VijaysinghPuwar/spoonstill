@@ -305,6 +305,19 @@ struct RenderArgs {
     #[arg(long, value_name = "CAMERA")]
     camera: Option<String>,
 
+    /// Living pictures under the Recap camera: `on` (the default) or `off`
+    /// (D-225). On, each shot's near parts move against its far ones, read
+    /// from the picture's depth by the voices-on-this-computer kit; off, every
+    /// shot is a flat move.
+    #[arg(long, value_name = "ON|OFF")]
+    living: Option<String>,
+
+    /// How fast every written line is read: `1` is the voice's own pace,
+    /// `1.2` a fifth faster, `0.5` to `2` allowed. Over whatever
+    /// `project.yaml` sets.
+    #[arg(long, value_name = "MULTIPLE")]
+    speed: Option<f64>,
+
     /// Render this run in a different shape: `16:9`, `9:16`, `1:1` (D-143).
     ///
     /// `shorts`, `reel`, `tiktok` and `story` all mean `9:16` — an operator
@@ -1572,6 +1585,23 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         ),
     };
 
+    let living = match args.living.as_deref().map(str::trim) {
+        None => None,
+        Some(v) if v.eq_ignore_ascii_case("on") => Some(true),
+        Some(v) if v.eq_ignore_ascii_case("off") => Some(false),
+        Some(v) => {
+            return Err(format!(
+                "{v:?} is not a living-pictures setting. It is on or off."
+            ));
+        }
+    };
+
+    if let Some(speed) = args.speed
+        && !(0.5..=2.0).contains(&speed)
+    {
+        return Err(format!("--speed {speed} is outside 0.5 to 2."));
+    }
+
     let defaults = spoonstill_app::RenderProjectOptions::for_project(&args.project);
     let options = spoonstill_app::RenderProjectOptions {
         out: args.out,
@@ -1593,6 +1623,8 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         subtitle_theme,
         subtitle_placement,
         camera,
+        living,
+        voice_speed: args.speed,
         // Three answers, like `--subtitles`: yes, no, or whatever the project
         // says. clap has already refused both flags at once.
         subtitle_file: match (args.srt, args.no_srt) {

@@ -47,6 +47,7 @@ use spoonstill_core::shot::{self, Shot, ShotInput};
 use spoonstill_core::transition::{self, Transition};
 use spoonstill_core::{Aspect, Camera, MotionSpec, OutputSpec, STATE_DIR, hash, timing};
 use spoonstill_media::hardware::VideoEncoder;
+use spoonstill_media::living::{DepthMap, LivingShot};
 use spoonstill_media::scene::{Cancel, EncodeSettings, PreviousShot, SceneRequest, TransitionIn};
 use spoonstill_media::{MediaError, Tools, concat, profile};
 
@@ -123,6 +124,15 @@ pub struct RenderProjectOptions {
     /// whatever `project.yaml` says, which is [`Camera::Classic`] unless it
     /// says `camera: recap`.
     pub camera: Option<Camera>,
+    /// Living pictures under the Recap camera, for this run (D-225): `None`
+    /// and `Some(true)` draw them wherever the kit can read a picture's
+    /// depth; `Some(false)` keeps every shot a flat move.
+    pub living: Option<bool>,
+    /// How fast every written line is read, for this run: 1.0 is the voice's
+    /// own pace, 0.5 to 2.0 allowed. Said to each provider in its own terms —
+    /// Kokoro's `speed`, Edge's `rate` — over whatever `project.yaml` set.
+    /// `None` leaves the project's settings alone.
+    pub voice_speed: Option<f64>,
     /// Save the film's subtitles as a `.srt` beside it, for this run (D-214).
     ///
     /// Independent of [`Self::subtitles`]: the file is what an upload form
@@ -196,6 +206,8 @@ impl RenderProjectOptions {
             subtitle_theme: None,
             subtitle_placement: None,
             camera: None,
+            living: None,
+            voice_speed: None,
             subtitle_file: None,
             keep_cache: false,
             aspect: None,
@@ -1122,12 +1134,19 @@ fn prune(
 /// cache key is computed — so switching voices is a cache miss, as it must be,
 /// and switching back is a hit (D-043).
 fn apply_voice_override(project: &mut crate::import::Project, options: &RenderProjectOptions) {
-    if options.voice.is_none() && options.provider.is_none() && options.fallback_voice.is_none() {
+    if options.voice.is_none()
+        && options.provider.is_none()
+        && options.fallback_voice.is_none()
+        && options.voice_speed.is_none()
+    {
         return;
     }
     for scene in &mut project.scenes {
         if let spoonstill_core::AudioSource::Tts {
-            provider, voice, ..
+            provider,
+            voice,
+            settings,
+            ..
         } = &mut scene.spec.source
         {
             // D-092's precedence, for one scene, in the one place the render
@@ -1148,7 +1167,39 @@ fn apply_voice_override(project: &mut crate::import::Project, options: &RenderPr
             if let Some(chosen) = &options.provider {
                 *provider = spoonstill_core::project::ProviderId(chosen.clone());
             }
+            if let Some(speed) = options.voice_speed {
+                speed_setting(&mut settings.values, &provider.0, speed);
+            }
         }
+    }
+}
+
+/// [`speed_setting`] on its own, for an audition.
+#[must_use]
+pub fn speed_values(provider: &str, speed: f64) -> Vec<(String, String)> {
+    let mut values = Vec::new();
+    speed_setting(&mut values, provider, speed);
+    values
+}
+
+/// One speed, said the way `provider` takes it: Kokoro's `speed` is the
+/// multiple itself, Edge's `rate` is a percentage either side of its own
+/// pace. Replaces whatever either was set to; a provider with neither knob
+/// is left alone.
+fn speed_setting(values: &mut Vec<(String, String)>, provider: &str, speed: f64) {
+    let speed = speed.clamp(0.5, 2.0);
+    let (name, value) = match provider {
+        spoonstill_tts::kokoro::ID => ("speed", format!("{speed:.2}")),
+        spoonstill_tts::edge::ID => {
+            #[allow(clippy::cast_possible_truncation)]
+            let percent = ((speed - 1.0) * 100.0).round() as i32;
+            ("rate", format!("{percent:+}%"))
+        }
+        _ => return,
+    };
+    values.retain(|(key, _)| key != "speed" && key != "rate");
+    if (speed - 1.0).abs() > 1e-9 {
+        values.push((name.to_owned(), value));
     }
 }
 
@@ -1767,9 +1818,11 @@ fn plan_scene(
     );
     // D-221: with the cuts planned, only a punch cut punches. D-223: a
     // picture with a thought bubble moves to it.
+    let mut living: Option<LivingShot> = None;
     let transition = match cuts {
         Some(cuts) => {
             motion.shot = cuts.shots.get(index).copied();
+            living = cuts.living.get(index).cloned().flatten();
             let cut = cuts.for_scene(index, project, project_id, image_hashes, frames, output)?;
             motion.punch_in = cut.as_ref().is_some_and(|(cut, _)| cut.kind.punches());
             cut
@@ -1783,6 +1836,12 @@ fn plan_scene(
     // re-renders nothing.
     let burn = options.subtitles.unwrap_or(project.settings.subtitles);
     let subtitles = captions.clone().filter(|_| burn);
+    // Drawn only under a planned Recap shot; anywhere else the map is unused
+    // and must not key the segment.
+    let living = living.filter(|_| motion.shot.is_some());
+    let living_key = living
+        .as_ref()
+        .map(|l| format!("{}:{DEPTH_READER}:drawn-1", l.living.descriptor()));
     let key = segment_key(
         &content,
         audio.key,
@@ -1792,6 +1851,7 @@ fn plan_scene(
         encode,
         subtitles.as_ref(),
         transition.as_ref().map(|(_, key)| key.as_str()),
+        living_key.as_deref(),
     );
 
     Ok(Plan {
@@ -1813,6 +1873,7 @@ fn plan_scene(
             encode: encode.clone(),
             subtitles,
             transition: transition.map(|(cut, _)| cut),
+            living,
         },
         frames,
         captions: if wants_subtitle_file(project, options) {
@@ -1836,6 +1897,8 @@ struct Cuts {
     /// of interest, and at its thought bubble when it has one the finder is
     /// sure of (D-223, D-224).
     shots: Vec<Shot>,
+    /// Each scene's living picture, where its depth was read (D-225).
+    living: Vec<Option<LivingShot>>,
 }
 
 /// The cuts for this run: under the Recap camera only, since the plain camera
@@ -1899,6 +1962,47 @@ fn plan_cuts(
         })
         .collect();
     let shots = shot::plan(&inputs);
+    // D-225: the living pictures, where the kit could read a picture's depth.
+    let living: Vec<Option<LivingShot>> = if options.living.unwrap_or(true) {
+        let maps = depth_maps(project, image_hashes, tools, cancel, log);
+        maps.into_iter()
+            .zip(&shots)
+            .zip(&inputs)
+            .map(|((map, shot), input)| {
+                let path = map?;
+                let read = DepthMap::read(&path).ok()?;
+                let (fx, fy) = input.points[0];
+                Some(LivingShot {
+                    living: spoonstill_core::living::Living::plan(
+                        input.seed,
+                        shot,
+                        read.subject(fx, fy),
+                        input.seconds,
+                    ),
+                    depth: path,
+                })
+            })
+            .collect()
+    } else {
+        vec![None; shots.len()]
+    };
+    log.record(
+        &Event::info("render", "living pictures planned")
+            .with("scenes", shots.len().to_string())
+            .with(
+                "living",
+                living.iter().filter(|l| l.is_some()).count().to_string(),
+            )
+            .with(
+                "turned",
+                living
+                    .iter()
+                    .flatten()
+                    .filter(|l| l.living.rot != 0.0)
+                    .count()
+                    .to_string(),
+            ),
+    );
     log.record(
         &Event::info("render", "shots planned")
             .with("scenes", project.scenes.len().to_string())
@@ -1915,6 +2019,7 @@ fn plan_cuts(
         kinds: transition::plan(&said),
         occurrences: occurrences.to_vec(),
         shots,
+        living,
     })
 }
 
@@ -2032,6 +2137,93 @@ fn bubble_readings(
     readings
 }
 
+/// Where the depth maps are kept (D-225), beside the bubble readings and
+/// named the same way, by the picture's bytes.
+pub const DEPTH_CACHE_DIR: [&str; 2] = ["cache", "depth"];
+
+/// What the maps were made with: the model and the kit's processing. A
+/// different reader reads again rather than trusting these.
+const DEPTH_READER: &str = "dav2s-640-g12b14-1";
+
+/// Each scene's depth map (D-225), from the cache or from one call to the
+/// kit for every picture not read before. `None` for a scene whose picture
+/// was not read; its shot is a flat move. A failure is logged and costs the
+/// living pictures, never the render.
+fn depth_maps(
+    project: &Project,
+    image_hashes: &ImageHashes,
+    tools: &Tools,
+    cancel: &Cancel,
+    log: &dyn Diagnostics,
+) -> Vec<Option<PathBuf>> {
+    let mut folder = project.root.join(STATE_DIR);
+    for part in DEPTH_CACHE_DIR {
+        folder.push(part);
+    }
+    let saved = |content: &str| folder.join(format!("{content}-{DEPTH_READER}.bin"));
+    let contents: Vec<Option<String>> = project
+        .scenes
+        .iter()
+        .map(|scene| {
+            image_hashes
+                .of(&scene.image, spoonstill_media::scene::hash_file)
+                .ok()
+        })
+        .collect();
+    let mut wanted: Vec<(PathBuf, PathBuf, u32, u32)> = Vec::new();
+    for (scene, content) in project.scenes.iter().zip(&contents) {
+        let (Some(content), Some(geometry)) = (content, scene.geometry) else {
+            continue;
+        };
+        let path = saved(content);
+        if !path.is_file() && !wanted.iter().any(|(_, out, _, _)| *out == path) {
+            wanted.push((
+                scene.image.clone(),
+                path,
+                geometry.width(),
+                geometry.height(),
+            ));
+        }
+    }
+    if !wanted.is_empty() {
+        match spoonstill_tts::kokoro::Kit::from_env().filter(|kit| kit.sees_depth()) {
+            None => log.record(
+                &Event::info("render", "living pictures not drawn")
+                    .with(
+                        "detail",
+                        "the voices on this computer are not installed, or were installed \
+                         before the depth model; installing them again adds it",
+                    )
+                    .with("pictures", wanted.len().to_string()),
+            ),
+            Some(kit) => {
+                let started = std::time::Instant::now();
+                let ready = std::fs::create_dir_all(&folder).map_err(|e| e.to_string());
+                match ready.and_then(|()| {
+                    kit.depth(tools.ffmpeg(), &wanted, cancel)
+                        .map_err(|e| e.to_string())
+                }) {
+                    Ok(read) => log.record(
+                        &Event::info("render", "depth read")
+                            .with("pictures", read.to_string())
+                            .with("seconds", format!("{:.1}", started.elapsed().as_secs_f64())),
+                    ),
+                    Err(detail) => log.record(
+                        &Event::warn("render", "living pictures not drawn").with("detail", detail),
+                    ),
+                }
+            }
+        }
+    }
+    contents
+        .iter()
+        .map(|content| {
+            let path = saved(content.as_deref()?);
+            path.is_file().then_some(path)
+        })
+        .collect()
+}
+
 impl Cuts {
     /// Scene `index`'s cut and the text that keys it, or `None` for a scene
     /// that simply starts — including one whose cut needs a predecessor that
@@ -2081,9 +2273,14 @@ impl Cuts {
         motion.shot = self.shots.get(index - 1).copied();
         let (num, den) = geometry.sar();
         // Everything the held frame is drawn from: the still's bytes, how it
-        // measured, and its move.
+        // measured, and its move — and its living picture, when it had one
+        // (D-225), whose map is named by the picture's bytes.
+        let previous_living = self.living.get(index - 1).cloned().flatten();
+        let living_key = previous_living
+            .as_ref()
+            .map_or_else(String::new, |l| format!(":{}", l.living.descriptor()));
         let key = format!(
-            "{}:{frames}:{content}:{}x{}:{num}/{den}:{}:{:016x}",
+            "{}:{frames}:{content}:{}x{}:{num}/{den}:{}:{:016x}{living_key}",
             kind.as_str(),
             geometry.width(),
             geometry.height(),
@@ -2098,6 +2295,7 @@ impl Cuts {
                     image: before.image.clone(),
                     geometry,
                     motion,
+                    living: previous_living,
                 }),
             },
             key,
@@ -2714,6 +2912,7 @@ fn segment_key(
     encode: &EncodeSettings,
     subtitles: Option<&SubtitleSpec>,
     transition: Option<&str>,
+    living: Option<&str>,
 ) -> u64 {
     let geometry = format!("{}x{}@{}", output.width(), output.height(), output.fps());
     // D-162. A hardware encoder produces different bytes from the same inputs,
@@ -2762,6 +2961,13 @@ fn segment_key(
     if let Some(transition) = transition {
         fields.push(b"transition");
         fields.push(transition.as_bytes());
+    }
+    // D-225. Likewise only a living shot: its move, and the renderer that
+    // draws it. The map is named by the picture's bytes and the reader, both
+    // already in the key.
+    if let Some(living) = living {
+        fields.push(b"living");
+        fields.push(living.as_bytes());
     }
 
     // Length-prefixed, not separated: this list ends with an operator's own
@@ -2890,6 +3096,35 @@ impl<F: FnMut(FilmEvent) + Send> SerialEvents<F> {
 mod tests {
     use super::*;
     use spoonstill_core::{Anchor, Aspect, MotionKind};
+
+    #[test]
+    fn a_speed_is_said_in_each_providers_own_terms() {
+        let mut v = vec![
+            ("rate".to_owned(), "+5%".to_owned()),
+            ("pitch".to_owned(), "+2Hz".to_owned()),
+        ];
+        speed_setting(&mut v, "kokoro", 1.2);
+        assert_eq!(
+            v,
+            [
+                ("pitch".to_owned(), "+2Hz".to_owned()),
+                ("speed".to_owned(), "1.20".to_owned())
+            ]
+        );
+        speed_setting(&mut v, "edge", 0.85);
+        assert_eq!(
+            v,
+            [
+                ("pitch".to_owned(), "+2Hz".to_owned()),
+                ("rate".to_owned(), "-15%".to_owned())
+            ]
+        );
+        // The voice's own pace is no setting at all, so it keys as it always did.
+        speed_setting(&mut v, "edge", 1.0);
+        assert_eq!(v, [("pitch".to_owned(), "+2Hz".to_owned())]);
+        speed_setting(&mut v, "kokoro", 9.0);
+        assert_eq!(v[1], ("speed".to_owned(), "2.00".to_owned()));
+    }
 
     /// D-205: the warning must not promise an hour in the branch that waits
     /// three minutes. Measured on 2026-10-15 against the real service: a
@@ -3975,6 +4210,7 @@ mod tests {
             &encode,
             None,
             None,
+            None,
         );
 
         assert_ne!(
@@ -3987,7 +4223,8 @@ mod tests {
                 output(),
                 &encode,
                 None,
-                None
+                None,
+                None,
             ),
             "a different narration — the one input whose absence let a re-recorded \
              line reuse the old segment (D-107)"
@@ -4003,7 +4240,8 @@ mod tests {
                 output(),
                 &encode,
                 None,
-                None
+                None,
+                None,
             ),
             "the same scene must key the same, or nothing is ever reused"
         );
@@ -4018,7 +4256,8 @@ mod tests {
                 output(),
                 &encode,
                 None,
-                None
+                None,
+                None,
             ),
             "different image"
         );
@@ -4032,7 +4271,8 @@ mod tests {
                 output(),
                 &encode,
                 None,
-                None
+                None,
+                None,
             ),
             "one more frame"
         );
@@ -4046,7 +4286,8 @@ mod tests {
                 output(),
                 &encode,
                 None,
-                None
+                None,
+                None,
             ),
             "a different move"
         );
@@ -4060,7 +4301,8 @@ mod tests {
                 OutputSpec::new(Aspect::Portrait9x16, 1080, 30).unwrap(),
                 &encode,
                 None,
-                None
+                None,
+                None,
             ),
             "a different aspect"
         );
@@ -4078,7 +4320,8 @@ mod tests {
                     encoder: VideoEncoder::Software
                 },
                 None,
-                None
+                None,
+                None,
             ),
             "a different preset"
         );
@@ -4110,6 +4353,7 @@ mod tests {
                     crf: 18,
                     encoder,
                 },
+                None,
                 None,
                 None,
             )
@@ -4205,7 +4449,8 @@ mod tests {
                 out,
                 &encode,
                 None,
-                None
+                None,
+                None,
             ),
             0x342b_94f3_2103_9a02,
             "the segment cache key changed — every project on every disk \
@@ -4299,6 +4544,7 @@ mod tests {
                 &encode,
                 Some(spec),
                 None,
+                None,
             )
         };
         assert_ne!(
@@ -4320,6 +4566,7 @@ mod tests {
             MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center),
             output(),
             &EncodeSettings::default(),
+            None,
             None,
             None,
         );
@@ -4676,6 +4923,7 @@ mod tests {
                     encode: EncodeSettings::default(),
                     subtitles: None,
                     transition: None,
+                    living: None,
                 },
                 frames,
                 captions: Vec::new(),

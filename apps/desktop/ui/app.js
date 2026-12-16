@@ -91,6 +91,10 @@ let chosenSize = null;
 // (D-220). Null means "whatever `project.yaml` says", like everything above.
 let chosenProvider = null;
 let chosenCamera = null;
+// D-225, D-226: living pictures (on unless turned off) and how fast the lines
+// are read (1 is the voice's own pace). Overrides for the next render.
+let chosenLiving = true;
+let chosenSpeed = 1;
 // The cameras, fetched once, for the Output screen's chooser.
 let cameras = null;
 // The two lists the choosers are drawn from, fetched once. Every pixel
@@ -154,9 +158,87 @@ function tab(name) {
   for (const button of el("tabs").children) button.classList.toggle("on", button.dataset.tab === name);
   for (const pane of TABS) el("pane-" + pane).hidden = pane !== name;
   el("pane-chapter").hidden = true;
-  if (name === "voice") loadVoices();
+  if (name === "voice") {
+    loadVoices();
+    guard(offerKit(false));
+  }
   if (name === "subtitles") loadThemes();
   if (name === "render") drawSummary();
+}
+
+// ------------------------------------------------- voice source and speed
+
+function drawSource() {
+  const id = activeProvider();
+  for (const button of document.querySelectorAll("[data-provider]")) {
+    button.classList.toggle("on", button.dataset.provider === id);
+  }
+  drawSpeed();
+}
+
+function drawSpeed() {
+  el("voice-speed").value = String(chosenSpeed);
+  el("voice-speed-said").textContent = `${chosenSpeed.toFixed(2)}×`;
+}
+
+// D-226. The voices on this computer, offered in a dialog when they are
+// missing — or, under the Recap camera, when they lack the picture models
+// (thought bubbles, living pictures). Asked once a session unless the
+// operator chose "On this computer" themselves.
+let kitOffered = false;
+
+async function offerKit(chosen) {
+  if (!el("kit-dialog").hidden) return;
+  let kit;
+  try {
+    kit = await invoke("voice_kit");
+  } catch {
+    return;
+  }
+  const recap = (chosenCamera ?? project?.camera) === "recap";
+  if (kit.ready && (kit.complete || !recap)) return;
+  if (kitOffered && !chosen) return;
+  kitOffered = true;
+  el("kit-title").textContent = kit.ready
+    ? "Update the voices on this computer?"
+    : "Install the voices on this computer?";
+  el("kit-said").textContent = kit.ready
+    ? "They speak, but they were installed before the picture models. Updating adds them " +
+      "(about 190 MB, once): the camera then finds thought bubbles and the pictures move " +
+      "in depth, as in Recap Forge."
+    : "Kokoro's voices — Atlas, Kai, Nova and twelve more — run on this computer, " +
+      "with no account and no internet once installed. The same install lets the Recap " +
+      "camera find thought bubbles and move the pictures in depth. About 850 MB, once; a " +
+      "few minutes.";
+  el("kit-doing").textContent = "";
+  el("kit-install").disabled = false;
+  el("kit-install").textContent = kit.ready ? "Update" : "Install";
+  el("kit-later").disabled = false;
+  el("kit-dialog").hidden = false;
+}
+
+async function installKit() {
+  const button = el("kit-install");
+  button.disabled = true;
+  el("kit-later").disabled = true;
+  button.textContent = "Installing…";
+  el("kit-doing").classList.remove("bad");
+  el("kit-doing").textContent =
+    "Downloading and setting up. This can take a few minutes — leave this window open.";
+  try {
+    await invoke("install_tool", { tool: "kokoro" });
+    el("kit-dialog").hidden = true;
+    setStatus("The voices on this computer are installed.");
+    voicesLoaded = false;
+    if (!el("pane-voice").hidden) await loadVoices();
+  } catch (error) {
+    el("kit-doing").classList.add("bad");
+    el("kit-doing").textContent = String(error);
+    button.disabled = false;
+    button.textContent = "Try again";
+  } finally {
+    el("kit-later").disabled = false;
+  }
 }
 
 // --------------------------------------------------------------------- home
@@ -767,11 +849,19 @@ async function checkFfmpeg() {
 
 // ------------------------------------------------------------------- adding
 
-async function chooseMedia() {
+// D-226. One button per kind, each opening on just that kind of file.
+const KINDS = {
+  pictures: { title: "Choose pictures", name: "Pictures", extensions: MEDIA.slice(0, 8) },
+  text: { title: "Choose numbered text files (001.txt, 002.txt…)", name: "Text", extensions: ["txt"] },
+  audio: { title: "Choose numbered recordings (001.mp3, 002.mp3…)", name: "Recordings", extensions: MEDIA.slice(8, 16) },
+};
+
+async function chooseMedia(kind = "pictures") {
+  const what = KINDS[kind] ?? KINDS.pictures;
   const chosen = await dialog({
     multiple: true,
-    title: "Choose photos, recordings and scripts",
-    filters: [{ name: "Photos, recordings and scripts", extensions: MEDIA }],
+    title: what.title,
+    filters: [{ name: what.name, extensions: what.extensions }],
   });
   const files = Array.isArray(chosen) ? chosen : typeof chosen === "string" ? [chosen] : [];
   if (files.length > 0) await addMedia(files);
@@ -783,7 +873,9 @@ async function addMedia(files) {
   try {
     const report = await invoke("add_media", { root: project.root, files });
     let line = report.summary;
-    if (report.orphans > 0) line += " — add more photos to use the rest";
+    // D-226. Lines and recordings with no picture yet wait as scenes of their
+    // own; what to do about it is the button beside the one just pressed.
+    if (report.orphans > 0) line += " \u2014 Import pictures to give them one";
     // The first two and a count (D-217). Every refusal now names its scene, so
     // 280 recordings added a second time are 280 different sentences, and one
     // status line cannot hold them. `still add` prints them all.
@@ -811,6 +903,7 @@ function draw() {
 
   drawChips();
   drawRows();
+  drawFound();
   drawProblems();
   drawVoiceChoice();
   drawStatus();
@@ -1197,11 +1290,31 @@ async function arrange(command, args, said) {
   }
 }
 
+// D-226. Errors stay in view; a warning that needs nothing doing is folded
+// under one line, because 280 scenes' worth of "will be enlarged" is not a
+// thing to read every time the screen opens.
+let notesOpen = false;
+
 function drawProblems() {
   const list = el("problem-list");
+  const notes = el("note-list");
   list.innerHTML = "";
+  notes.innerHTML = "";
   el("problems").hidden = project.problems.length === 0;
-  for (const problem of project.problems) {
+  const loud = project.problems.filter((p) => p.severity === "error" || p.install);
+  const quiet = project.problems.filter((p) => !(p.severity === "error" || p.install));
+  const toggle = el("notes-toggle");
+  toggle.hidden = quiet.length === 0;
+  toggle.textContent = `${notesOpen ? "Hide" : "Show"} ${quiet.length} note${quiet.length === 1 ? "" : "s"}`;
+  notes.hidden = !notesOpen;
+  list.hidden = loud.length === 0;
+  for (const problem of quiet) {
+    const li = document.createElement("li");
+    li.className = "warn";
+    li.textContent = (problem.scene ? `scene ${problem.scene}: ` : "") + problem.message;
+    notes.appendChild(li);
+  }
+  for (const problem of loud) {
     const li = document.createElement("li");
     li.className = problem.severity === "error" ? "error" : "warn";
     const sev = document.createElement("span");
@@ -1227,6 +1340,34 @@ function drawProblems() {
       li.append(fix, said);
     }
     list.appendChild(li);
+  }
+}
+
+// D-226. Numbered lines or recordings in this project's own folders that
+// would fill scenes with nothing to say — the author's `txt 1-5/` beside the
+// pictures, which a render used to pass over in silence.
+function drawFound() {
+  const host = el("found");
+  host.replaceChildren();
+  const found = project.found ?? [];
+  host.hidden = found.length === 0 || rendering;
+  for (const folder of found) {
+    const row = document.createElement("div");
+    row.className = "found-row";
+    const said = document.createElement("span");
+    const what = folder.kind === "text"
+      ? `${folder.files.length} numbered text file${folder.files.length === 1 ? "" : "s"}`
+      : `${folder.files.length} numbered recording${folder.files.length === 1 ? "" : "s"}`;
+    said.textContent = `Found ${what} in “${folder.folder}” — ` +
+      (folder.kind === "text"
+        ? `${folder.open} scene${folder.open === 1 ? " has" : "s have"} nothing to say yet.`
+        : `${folder.open} scene${folder.open === 1 ? " has" : "s have"} no recording yet.`);
+    const use = document.createElement("button");
+    use.className = "primary small";
+    use.textContent = folder.kind === "text" ? "Use as the lines" : "Use as the narration";
+    use.addEventListener("click", () => guard(addMedia(folder.files)));
+    row.append(said, use);
+    host.appendChild(row);
   }
 }
 
@@ -1483,6 +1624,7 @@ async function loadVoices() {
   state.className = "state";
   state.textContent = `Asking ${providerName(activeProvider())} what they have…`;
   el("voice-provider").value = activeProvider();
+  drawSource();
 
   try {
     const status = await invoke("provider_status", { provider: activeProvider() });
@@ -1821,6 +1963,7 @@ async function preview(id) {
       provider: activeProvider(),
       voice,
       text: "",
+      speed: chosenSpeed === 1 ? null : chosenSpeed,
     });
     const player = el("player");
     player.src = convertFileSrc(path);
@@ -1925,12 +2068,16 @@ function drawCamera() {
   select.value = current;
   el("out-camera-note").textContent =
     cameras.find((choice) => choice.id === current)?.description ?? "";
+  // Living pictures belong to the Recap camera (D-225).
+  el("out-living-row").hidden = current !== "recap";
+  el("out-living").checked = chosenLiving;
 }
 
 function chooseCamera() {
   if (!project) return;
-  const camera = el("out-camera").value;
-  chosenCamera = camera === project.camera ? null : camera;
+  // Kept as chosen, even when it is the project's own: a window that opens
+  // every project on the Recap camera (D-226) must remember a plain one.
+  chosenCamera = el("out-camera").value;
   drawCamera();
   rememberChoices();
 }
@@ -2099,7 +2246,7 @@ function rememberChoices() {
       "choices:" + project.root,
       JSON.stringify({
         chosenVoice, outDir, outName, chosenSubtitles, chosenTheme,
-        chosenAspect, chosenSize, chosenProvider, chosenCamera,
+        chosenAspect, chosenSize, chosenProvider, chosenCamera, chosenLiving, chosenSpeed,
         subtitlePosition: el("subs-position").value,
         subtitleFile: el("subs-file").value === "srt",
       }),
@@ -2111,6 +2258,8 @@ function restoreChoices() {
   chosenVoice = null;
   chosenProvider = null;
   chosenCamera = null;
+  chosenLiving = true;
+  chosenSpeed = 1;
   chosenSubtitles = null;
   chosenTheme = null;
   chosenAspect = null;
@@ -2136,6 +2285,13 @@ function restoreChoices() {
     if (typeof saved.chosenSize === "string") chosenSize = saved.chosenSize;
     if (typeof saved.chosenProvider === "string") chosenProvider = saved.chosenProvider;
     if (typeof saved.chosenCamera === "string") chosenCamera = saved.chosenCamera;
+    // D-226. A project that never chose opens on the Recap camera — the
+    // reference's look — rather than the plain one it was made under.
+    else if (project.camera !== "recap") chosenCamera = "recap";
+    if (typeof saved.chosenLiving === "boolean") chosenLiving = saved.chosenLiving;
+    if (typeof saved.chosenSpeed === "number" && saved.chosenSpeed >= 0.5 && saved.chosenSpeed <= 2) {
+      chosenSpeed = saved.chosenSpeed;
+    }
   } catch { /* nothing remembered, or storage is unavailable */ }
   drawCamera();
   drawLook();
@@ -2146,8 +2302,35 @@ function restoreChoices() {
 
 // ------------------------------------------------------------------ render
 
+// D-226. Set when the operator has said yes to a film with no sound.
+let silentAgreed = false;
+
 async function render() {
   if (!project || rendering) return;
+  // A film where no scene has a recording or a line is almost never wanted:
+  // the author's first 280-scene film came out silent because its lines sat
+  // in a folder beside the pictures. Asked, not refused.
+  const speaking = project.scenes.some((scene) => scene.source !== "silent");
+  if (!speaking && project.scenes.length > 0 && !silentAgreed) {
+    const found = (project.found ?? []).find((f) => f.kind === "text") ??
+      (project.found ?? [])[0];
+    el("silent-said").textContent =
+      `None of the ${project.scenes.length} scenes has a line to read or a recording, ` +
+      "so the film would have no sound. Import numbered text (001.txt…) and the voice " +
+      "you chose reads it." + (found ? ` There are ${found.files.length} numbered files in “${found.folder}”.` : "");
+    const use = el("silent-use");
+    use.hidden = !found;
+    if (found) {
+      use.textContent = `Use “${found.folder}”`;
+      use.onclick = () => {
+        el("silent-dialog").hidden = true;
+        guard(addMedia(found.files));
+      };
+    }
+    el("silent-dialog").hidden = false;
+    return;
+  }
+  silentAgreed = false;
   // Both standing answers re-asked at the moment of use, not at the moment
   // they were last drawn: the fallback voice can be changed in Settings while
   // this project is open (D-166).
@@ -2179,6 +2362,7 @@ async function render() {
 
   const progress = new Channel();
   let done = 0;
+  let warned = 0;
   // Seconds the voice service has been turning this machine away, or null
   // (D-213). Drawn on the progress line itself, because a counter that stops
   // moving with nothing beside it reads as a frozen window — and on
@@ -2233,7 +2417,11 @@ async function render() {
       // Everything `still validate` would have said and this screen used to
       // discard — an enlarged photograph, a recording paired with nothing.
       // Before the pool, so it is not buried under five minutes of progress.
-      note(`warning: ${event.detail}`, true);
+      // D-226: one line for all of them, not each in full — they are the
+      // notes the Scenes screen already folds, and their text is there.
+      warned += 1;
+      const said = `${warned} note${warned === 1 ? "" : "s"} about this project \u2014 Show notes on Scenes reads ${warned === 1 ? "it" : "them"}.`;
+      note(said, false);
       return;
     }
     if (event.kind === "joining") {
@@ -2298,6 +2486,9 @@ async function render() {
         // D-220, the same override rule: null is "what project.yaml says".
         provider: chosenProvider,
         camera: chosenCamera,
+        // D-225, D-226.
+        living: chosenLiving,
+        voiceSpeed: chosenSpeed === 1 ? null : chosenSpeed,
       },
       onProgress: progress,
     });
@@ -3180,7 +3371,9 @@ el("activity-open").addEventListener("click", () => guard(openActivityLog(false)
 el("activity-reveal").addEventListener("click", () => guard(openActivityLog(true)));
 el("new-project").addEventListener("click", newProject);
 el("open-project").addEventListener("click", openProject);
-el("choose-media").addEventListener("click", chooseMedia);
+el("choose-media").addEventListener("click", () => guard(chooseMedia("pictures")));
+el("fill-text").addEventListener("click", () => guard(chooseMedia("text")));
+el("fill-audio").addEventListener("click", () => guard(chooseMedia("audio")));
 el("fill-chapter").addEventListener("click", () => guard(openChapter()));
 el("import-chapter").addEventListener("click", () => guard(openChapter()));
 el("chapter-file").addEventListener("click", () => guard(chooseChapter()));
@@ -3210,10 +3403,54 @@ el("chapter-text").addEventListener("keydown", (event) => {
     guard(cutChapter());
   }
 });
-el("add").addEventListener("click", chooseMedia);
+el("add-pictures").addEventListener("click", () => guard(chooseMedia("pictures")));
+el("add-text").addEventListener("click", () => guard(chooseMedia("text")));
+el("add-audio").addEventListener("click", () => guard(chooseMedia("audio")));
+el("notes-toggle").addEventListener("click", () => { notesOpen = !notesOpen; drawProblems(); });
 el("render").addEventListener("click", render);
 el("cancel").addEventListener("click", cancel);
-el("recheck").addEventListener("click", () => project && load(project.root, true));
+// D-226. The folder is checked again whenever the window comes back to the
+// front — files added in Finder show up without a Re-check button.
+let lastFocusCheck = 0;
+window.addEventListener("focus", () => {
+  if (!project || rendering || Date.now() - lastFocusCheck < 2000) return;
+  if (!el("kit-dialog").hidden || !el("silent-dialog").hidden) return;
+  lastFocusCheck = Date.now();
+  guard(load(project.root, true));
+});
+// Where the voices come from, as two buttons (D-226).
+for (const button of document.querySelectorAll("[data-provider]")) {
+  button.addEventListener("click", () => {
+    const id = button.dataset.provider;
+    el("voice-provider").value = id;
+    guard((async () => {
+      await chooseProvider(id);
+      drawSource();
+      if (id === "kokoro") await offerKit(true);
+    })());
+  });
+}
+el("voice-speed").addEventListener("input", onFrame(() => {
+  chosenSpeed = Math.round(Number(el("voice-speed").value) * 100) / 100;
+  drawSpeed();
+}));
+el("voice-speed").addEventListener("change", rememberChoices);
+el("out-living").addEventListener("change", () => {
+  chosenLiving = el("out-living").checked;
+  rememberChoices();
+});
+el("kit-later").addEventListener("click", () => { el("kit-dialog").hidden = true; });
+el("kit-install").addEventListener("click", () => guard(installKit()));
+el("silent-render").addEventListener("click", () => {
+  el("silent-dialog").hidden = true;
+  silentAgreed = true;
+  guard(render());
+});
+el("silent-text").addEventListener("click", () => {
+  el("silent-dialog").hidden = true;
+  tab("scenes");
+  guard(chooseMedia("text"));
+});
 el("search").addEventListener("input", onFrame(() => { drawRows(); drawStatus(); }));
 el("play").addEventListener("click", () => guard(invoke("open_film")));
 el("reveal").addEventListener("click", () => guard(invoke("reveal_project")));

@@ -38,6 +38,7 @@ fn request(kind: Transition, seconds: f64, name: &str) -> (SceneRequest, u32) {
             image: common::boxed_still(1600, 900, 1600, 900),
             geometry: SourceGeometry::new(1600, 900, 1, 1).expect("geometry"),
             motion: MotionSpec::new(MotionKind::ZoomOut, 0.1, Anchor::Center),
+            living: None,
         }),
     });
     (request, frames)

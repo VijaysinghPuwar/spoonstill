@@ -30,3 +30,12 @@ all = { level = "deny", priority = -1 }
 [profile.release]
 lto           = "thin"
 codegen-units = 1
+
+# The living-picture drawer (D-225) works per pixel in Rust: unoptimised, a
+# debug window drew one scene a minute on 2026-12-15 and its encoders sat idle.
+# Optimised in debug builds too, so a test window renders at a user's speed.
+[profile.dev.package.spoonstill-media]
+opt-level = 3
+
+[profile.dev.package.spoonstill-core]
+opt-level = 3

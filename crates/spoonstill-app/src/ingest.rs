@@ -2375,3 +2375,141 @@ mod tests {
         assert_eq!(fs::metadata(&destination).expect("stat").len(), SIZE);
     }
 }
+
+/// Numbered lines or recordings sitting in one of a project's own folders,
+/// not yet on its scenes (D-226).
+///
+/// The author kept a chapter as `image 1-5/`, `txt 1-5/` and `Audio 1-5/`
+/// inside the project folder, added the pictures, and rendered: 280 silent
+/// scenes, because nothing said the words were one folder away. The window
+/// now offers them, and [`add_media`] puts each on the scene its number
+/// names (D-217).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nearby {
+    /// The folder, inside the project.
+    pub folder: PathBuf,
+    /// `text` or `audio`.
+    pub kind: &'static str,
+    /// The numbered files, in order.
+    pub files: Vec<PathBuf>,
+}
+
+/// What [`nearby_media`] looks at in each folder, at most: a folder of
+/// pictures with a stray recording is not a folder of recordings.
+const NEARBY_LIMIT: usize = 5000;
+
+/// The project's own subfolders that hold numbered `.txt` lines or numbered
+/// recordings — `001.txt`, `17.mp3` — one level down. Folders spoonstill
+/// keeps for itself (`.spoonstill`, `removed`, anything hidden) are not
+/// looked in. A folder counts for a kind only when most of its files of any
+/// media kind are that kind, so `image 1-5/` with one stray `.txt` is not
+/// offered as lines.
+#[must_use]
+pub fn nearby_media(root: &Path) -> Vec<Nearby> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut folders: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter(|p| {
+            p.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|n| !n.starts_with('.') && !n.starts_with('_') && n != "removed")
+        })
+        .collect();
+    folders.sort_by_key(|p| natural_key(p));
+    let numbered = |path: &Path| {
+        path.file_stem()
+            .and_then(OsStr::to_str)
+            .is_some_and(|stem| !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit()))
+    };
+    let mut found = Vec::new();
+    for folder in folders {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        let (mut text, mut audio, mut media) = (Vec::new(), Vec::new(), 0usize);
+        for path in entries.flatten().map(|e| e.path()).take(NEARBY_LIMIT) {
+            if !path.is_file() {
+                continue;
+            }
+            let extension = path
+                .extension()
+                .and_then(OsStr::to_str)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if kind_of(&path).is_some() {
+                media += 1;
+            }
+            if !numbered(&path) {
+                continue;
+            }
+            if POSITIONAL_TEXT_EXTENSIONS.contains(&extension.as_str()) {
+                text.push(path);
+            } else if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+                audio.push(path);
+            }
+        }
+        for (kind, mut files) in [("text", text), ("audio", audio)] {
+            if files.is_empty() || files.len() * 2 < media {
+                continue;
+            }
+            files.sort_by_key(|p| natural_key(p));
+            found.push(Nearby {
+                folder: folder.clone(),
+                kind,
+                files,
+            });
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod nearby_tests {
+    use super::*;
+
+    #[test]
+    fn a_projects_own_folders_of_numbered_lines_and_recordings_are_found() {
+        let root = std::env::temp_dir().join(format!("spoonstill-nearby-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (dir, names) in [
+            (
+                "txt 1-5",
+                vec!["001.txt", "002.txt", "010.txt", "notes.txt"],
+            ),
+            ("Audio 1-5", vec!["1.mp3", "2.mp3"]),
+            ("image 1-5", vec!["1.jpg", "2.jpg", "3.jpg", "4.txt"]),
+            (".spoonstill", vec!["001.txt"]),
+            ("removed", vec!["005.txt"]),
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            for name in names {
+                fs::write(root.join(dir).join(name), b"x").unwrap();
+            }
+        }
+        let found = nearby_media(&root);
+        let said: Vec<(String, &str, usize)> = found
+            .iter()
+            .map(|n| {
+                (
+                    n.folder.file_name().unwrap().to_string_lossy().into_owned(),
+                    n.kind,
+                    n.files.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("Audio 1-5".to_owned(), "audio", 2),
+                ("txt 1-5".to_owned(), "text", 3),
+            ]
+        );
+        // In number order, so 010 comes after 002.
+        assert!(found[1].files[2].ends_with("010.txt"));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

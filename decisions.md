@@ -11412,3 +11412,116 @@ twenty upscaled stills through it.
   far parts of a still apart (Depth Anything V2, a 99 MB model). It is the one
   layer of the reference not reproduced.
 - **No tilt** of a degree on one shot in four: `zoompan` cannot rotate.
+
+### D-225 — Living pictures: Recap Forge's depth parallax, drawn in Rust · Accepted
+
+**Asked 2026-12-15**: *"i like here how they use motion of the image"* — of
+Recap Forge, the author's own tool. D-224 had ported its camera and named the
+one layer it left out: the "living pictures", where near and far parts of a
+still move apart as the camera moves.
+
+**Depth** is Depth Anything V2 Small (99 MB ONNX, the file Recap Forge uses,
+sha256 `d2b11a11…`), fetched by the voices-on-this-computer install with the
+others and run by the same helper. Each picture is read at 518², stretched
+between its 1st and 99.5th percentiles, dilated by an ellipse of 1.2% and
+blurred by 1.4% of a 640-wide map, as Recap Forge does; the dilation was
+rewritten to OpenCV's own row reach until the two agreed to 0.0. Against
+Recap Forge's `dp.estimate` on the Samir pictures: mean difference
+0.006–0.015 per pixel, the 64² grid 0.01. Maps are cached under
+`.spoonstill/cache/depth/` by content and reader version.
+
+**Motion**, Recap Forge's numbers (`spoonstill-core::living`): amplitude
+0.0085 of the width (0.6 of that under 1.4 s), sideways with the shot's pan,
+±0.35 up and down, focus 0.12 nearer than the subject, so the subject holds
+still and what is behind it moves; a breath of 0.0035; a tilt of 0.3–0.9° on
+one shot in four. Each pixel moves by −clip(depth − focus, ±0.55)·sway −
+breath·depth·(x − centre). One change: the sway and breath swell in and out
+with sin(π·p), so a shot's last frame does not depend on its length — the
+cut into the next scene is drawn from it, and that frame is in its cache key.
+
+**Drawn in Rust**, not by FFmpeg: no filter displaces by a map. `Drawer`
+enlarges the still once (FFmpeg, to raw yuv420p), works the map out on a grid
+every 4 px, interpolates it along each row and samples Y, U and V bilinearly
+through the camera's own crop — zoompan's crop, to the pixel: with no depth
+the drawn camera is zoompan's within 1.0 px over a whole shot. Frames go to
+FFmpeg on a pipe; the grade, vignette and cuts are the same chain as before.
+9.3 ms a 1080p frame on an M5. A failure to draw falls back to zoompan for
+that scene and says so in the log.
+
+**Measured**: a box in front of a far field slides against it by 0.55·sway
+within 1.5 px in every frame, and the far field stays put; flipping the sign
+of the offset fails that test. On ten Samir scenes the optical flow between
+living and flat renders is p10 0.0, median about 1, p90 2–8 px — a picture
+that breathes, not one that wobbles.
+
+#### What this is not
+
+- **No particles and no shake.** Recap Forge floats embers, snow and dust over
+  some shots and shakes on impacts. Left out: they are the part of that look
+  most likely to read as decoration over the picture (the rule in D-221).
+- **Not on the plain camera.** It belongs to the Recap camera.
+
+### D-226 — Text and pictures make a spoken film; the window says so, and offers the voices · Accepted
+
+**Reported 2026-12-15**, with screenshots of 0.1.29: a 280-scene chapter
+rendered with every scene silent. The pictures were in the project and the
+lines in a `txt 1-5/` folder beside them; the status line said *"0 photos,
+280 files with no photo — add more photos to use the rest"*. And: *"if the
+user only put image and txt then it should auto generate the audio as we
+selected from the voice and speed of the voice … there is no kokoro … it
+should be like pop up"*; *"make one button for import txt one for import
+image one for import audio"*; *"in one [scene] I do not see the full txt"*;
+too much text that needs nothing doing.
+
+**On current master the import itself was already right** (D-217): numbered
+text added after the pictures goes onto its scenes and is spoken. Reproduced
+with `still add` on a copy of the chapter — 21.45 s of voice on the first five
+scenes. What failed was everything around it: the author's 0.1.29 has no
+updater, the lines sat one folder away, nothing pointed at them, and a render
+of 280 silent scenes ran without a word.
+
+**What the window does now**
+
+- **Three buttons**, *Import pictures…*, *Import text…*, *Import audio…*, each
+  opening on its own kind of file; the empty project shows the same three.
+  *Import chapter* is *Split a chapter…*, set back, and *Re-check* is gone: the
+  folder is read again whenever the window comes to the front.
+- **Lines found beside the pictures** (`ingest::nearby_media`): a folder of
+  the project's own holding numbered `.txt` files or numbered recordings, more
+  than half its media, is offered on the Scenes screen — *Found 280 numbered
+  text files in "txt 1-5" — 280 scenes have nothing to say yet. [Use as the
+  lines]* — and never added unasked.
+- **A render where nothing speaks is asked about**, not run: *Every scene is
+  silent*, with *Use "txt 1-5"*, *Import text…* and *Render without sound*.
+- **The voices on this computer are offered in a dialog** when the Voice
+  screen opens on a computer without them, or when *On this computer* is
+  chosen; and, under the Recap camera, when an older kit lacks the picture
+  models. Install runs the same `install_tool` as before.
+- **Speed**, 0.75–1.5× beside the voice switch (`--speed`, 0.5–2, on the
+  command line), for the preview and the render; Kokoro is given `speed`,
+  Edge a `rate` in percent, and 1.0 writes nothing, so every cache key at the
+  voice's own pace is what it was. Kokoro's pauses between sentences now keep
+  time with it: measured on three Samir lines, 1.25× reads 1.24× faster and
+  1.1× reads 1.07× — the voice model rounds each sound to whole frames, which
+  eats part of a small change.
+- **Quieter**: one-line headers; notes that need nothing doing (an enlarged
+  still, a `.md` that is not a scene) fold under *Show 2 notes*, and the render
+  screen says how many there are in one line; narration wraps to three lines
+  in the grid, the whole line in its tooltip.
+- **The Recap camera is where a window opens a project** that has not chosen,
+  with *Living pictures* (D-225) ticked under it.
+
+**Tested as the author would, on a new Mac**: the window run with its home
+folder in a scratch directory — no kit, no recent projects — on a copy of the
+chapter laid out as theirs is. The banner offered `txt 1-5`; Render asked
+first; *Use "txt 1-5"* made 280 spoken scenes; the Voice screen opened the
+install dialog; Install fetched every model in about 80 s and closed itself;
+*On this computer (Kokoro)* listed 15 voices; the preview at 1.25× measured
+2.03 s against 2.48 s at 1.00×. Then all 280 scenes through the release build
+— Atlas at 1.1×, Recap camera, living pictures, karaoke — in 531 s from
+nothing spoken: 22 min 06 s, mean −22.7 dB, no silence of 2 s anywhere, 280 of
+280 shots living, 92 aimed at thought bubbles.
+
+**Found on the way**: a debug window drew one living scene a minute, its
+encoders idle behind the unoptimised drawer. `spoonstill-core` and
+`spoonstill-media` are now optimised in debug builds too.

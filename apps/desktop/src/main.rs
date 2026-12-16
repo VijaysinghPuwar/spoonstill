@@ -213,6 +213,22 @@ struct ProjectView {
     voice: String,
     /// The default provider.
     provider: String,
+    /// Numbered lines or recordings in the project's own folders that would
+    /// fill scenes that have none (D-226): offered, never added unasked.
+    found: Vec<FoundView>,
+}
+
+/// One folder of [`ProjectView::found`].
+#[derive(Debug, Clone, Serialize)]
+struct FoundView {
+    /// The folder's own name, for the sentence.
+    folder: String,
+    /// `text` or `audio`.
+    kind: &'static str,
+    /// The files, for `add_media`.
+    files: Vec<String>,
+    /// How many scenes have nothing of this kind and could take one.
+    open: usize,
 }
 
 /// One project the operator has opened before, as the home screen lists it.
@@ -1151,6 +1167,31 @@ async fn validate_project_inner(
             subtitle_placement: project.settings.subtitle_placement.as_str().to_owned(),
             subtitle_file: project.settings.subtitle_file,
             camera: project.settings.camera.as_str().to_owned(),
+            found: {
+                // A scene "has" text when it is spoken or recorded, and a
+                // recording only when recorded: lines can be replaced by the
+                // author's own voice, never the other way round.
+                let silent = project
+                    .scenes
+                    .iter()
+                    .filter(|s| s.spec.source.kind() == "silent")
+                    .count();
+                let unrecorded = project
+                    .scenes
+                    .iter()
+                    .filter(|s| s.spec.source.kind() != "file")
+                    .count();
+                spoonstill_app::nearby_media(&project.root)
+                    .into_iter()
+                    .map(|n| FoundView {
+                        folder: file_name(&n.folder),
+                        kind: n.kind,
+                        files: n.files.iter().map(|f| f.display().to_string()).collect(),
+                        open: if n.kind == "text" { silent } else { unrecorded },
+                    })
+                    .filter(|f| f.open > 0)
+                    .collect()
+            },
             has_errors: project.has_errors(),
             empty: project.scenes.is_empty()
                 && project.awaiting.is_empty()
@@ -1376,6 +1417,21 @@ fn edited_scene(scene: &spoonstill_app::ResolvedScene) -> EditedScene {
         seconds,
         caption: scene.spec.caption.clone().unwrap_or_default(),
     }
+}
+
+/// The voices-on-this-computer kit, for the window's install prompt (D-226):
+/// whether it speaks, and whether it also has the models the Recap camera
+/// uses — thought bubbles (D-223) and living pictures (D-225).
+#[derive(Debug, Clone, Serialize)]
+struct VoiceKitView {
+    ready: bool,
+    complete: bool,
+}
+
+#[tauri::command]
+fn voice_kit() -> VoiceKitView {
+    let (ready, complete) = spoonstill_app::tooling::voice_kit();
+    VoiceKitView { ready, complete }
 }
 
 /// Whether a voice service can be reached right now.
@@ -1995,10 +2051,11 @@ async fn preview_voice(
     provider: String,
     voice: String,
     text: String,
+    speed: Option<f64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
     let named = PathBuf::from(&root);
-    let outcome = preview_voice_inner(session, root, provider, voice, text, app).await;
+    let outcome = preview_voice_inner(session, root, provider, voice, text, speed, app).await;
     journalled("preview_voice", Some(&named), outcome)
 }
 
@@ -2008,6 +2065,7 @@ async fn preview_voice_inner(
     provider: String,
     voice: String,
     text: String,
+    speed: Option<f64>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
     // An audition writes into the named project's audio cache, so it is bound
@@ -2019,7 +2077,7 @@ async fn preview_voice_inner(
         } else {
             text.trim()
         };
-        spoonstill_app::audio::preview(std::path::Path::new(&root), &provider, &voice, line)
+        spoonstill_app::audio::preview(std::path::Path::new(&root), &provider, &voice, line, speed)
             .map_err(|e| e.to_string())
     })
     .await
@@ -2082,6 +2140,12 @@ struct RenderRequest {
     /// Move the camera this way, for this run only (D-220). `None` leaves the
     /// project's own.
     camera: Option<String>,
+    /// Living pictures under the Recap camera (D-225). `None` is on.
+    #[serde(default)]
+    living: Option<bool>,
+    /// How fast the lines are read, 0.5 to 2.0. `None` is the voice's own pace.
+    #[serde(default)]
+    voice_speed: Option<f64>,
 }
 
 /// The cameras, for the Output screen's chooser (D-220).
@@ -2266,6 +2330,8 @@ async fn render_project_inner(
         resolution,
         provider,
         camera,
+        living,
+        voice_speed,
     } = request;
 
     // Refused here like the theme below: a name the window should never have
@@ -2349,6 +2415,8 @@ async fn render_project_inner(
                 voice: voice.filter(|v| !v.is_empty()),
                 provider,
                 camera,
+                living,
+                voice_speed: voice_speed.filter(|s| s.is_finite() && (*s - 1.0).abs() > 1e-9),
                 out,
                 subtitles,
                 subtitle_theme,
@@ -2797,6 +2865,7 @@ fn main() {
             move_scene,
             subtitle_themes,
             cameras,
+            voice_kit,
             output_formats,
             subtitle_preview,
             render_project,

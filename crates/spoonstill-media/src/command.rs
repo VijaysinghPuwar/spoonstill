@@ -411,6 +411,13 @@ impl FfmpegChild {
         Ok(())
     }
 
+    /// Take the child's stdin, to feed it frames (D-225). Once taken,
+    /// [`FfmpegChild::quit`] cannot ask for a graceful stop; the feeder ends
+    /// the input instead, which FFmpeg finishes on just the same.
+    pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
     /// Force the child to stop. Nothing is finalized.
     ///
     /// # Errors

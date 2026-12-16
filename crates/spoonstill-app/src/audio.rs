@@ -332,6 +332,7 @@ pub fn preview(
     provider: &str,
     voice: &str,
     text: &str,
+    speed: Option<f64>,
 ) -> Result<ResolvedAudio, AudioError> {
     // The trim is the project's, read from its own settings, so that the
     // audition is trimmed exactly as the render would trim it. A project whose
@@ -352,7 +353,12 @@ pub fn preview(
         text: text.trim().to_owned(),
         provider: spoonstill_core::project::ProviderId(provider.to_owned()),
         voice: spoonstill_core::project::VoiceId(voice.to_owned()),
-        settings: spoonstill_core::project::TtsSettings::default(),
+        settings: spoonstill_core::project::TtsSettings {
+            // Heard at the pace the render will use.
+            values: speed
+                .map(|speed| crate::film::speed_values(provider, speed))
+                .unwrap_or_default(),
+        },
     };
 
     // The log is opened before the work, like a render's is (D-016): an

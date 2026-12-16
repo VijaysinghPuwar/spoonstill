@@ -928,12 +928,19 @@ button.small { padding: 3px 9px; font-size: 11px; }
 
 .source-cell { display: flex; align-items: center; min-width: 0; }
 
+/* D-226. Three lines, wrapped, rather than one cut at the first comma: the
+   author could not read their own scenes ("I do not see the full text"). The
+   whole line is in the tooltip and in the editor a click opens. */
 .narration {
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  white-space: normal;
+  line-height: 1.4;
   border: 1px solid transparent;
   border-radius: 5px;
   padding: 2px 6px;
@@ -1517,3 +1524,42 @@ body.moving-picture, body.moving-picture * { user-select: none; cursor: grabbing
 button.thumb-button img { pointer-events: none; -webkit-user-drag: none; }
 .drop-label.warn { background: var(--warn); color: var(--on-accent); }
 #status button.undo { padding: 0 4px; font-size: inherit; text-decoration: underline; }
+
+/* ---------------------------------------------------------------- D-226 */
+
+/* Second-rank actions: there, but not competing with the three imports. */
+button.quiet { background: transparent; border-color: transparent; color: var(--ink-2); }
+button.quiet:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+button.linkish {
+  background: none; border: none; padding: 4px 0; color: var(--ink-3);
+  font-size: 12px; text-decoration: underline; text-underline-offset: 2px;
+}
+button.linkish:hover:not(:disabled) { background: none; color: var(--ink); }
+.problems.notes li { color: var(--ink-3); font-size: 12px; }
+
+/* Numbered lines or recordings found beside the pictures. */
+.found {
+  flex: none;
+  padding: 8px 16px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--line);
+}
+.found-row { display: flex; align-items: center; gap: 12px; padding: 3px 0; font-size: 13px; }
+.found-row span { flex: 1; }
+
+/* Two buttons that are one choice. */
+.seg { display: inline-flex; }
+.seg button { border-radius: 0; margin-left: -1px; }
+.seg button:first-child { border-radius: var(--radius) 0 0 var(--radius); margin-left: 0; }
+.seg button:last-child { border-radius: 0 var(--radius) var(--radius) 0; }
+.seg button.on,
+.seg button.on:hover:not(:disabled) {
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600;
+}
+
+.speed { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
+.speed input { width: 96px; accent-color: var(--accent); }
+.speed span { min-width: 3.4em; }
+
+label.check { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
+label.check[hidden] { display: none; }
