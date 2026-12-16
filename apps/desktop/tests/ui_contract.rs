@@ -1444,3 +1444,59 @@ fn the_update_dialog_waits_for_a_render_to_end() {
         "an update found during a render is never offered when it ends"
     );
 }
+
+#[test]
+fn pre_render_preparation_progress_is_drawn_on_the_render_screen() {
+    let js = code_only(&read("app.js"));
+    assert!(
+        js.contains("event.kind === \"preparing\""),
+        "app.js ignores `preparing` progress events, so cold Recap vision and \
+         depth passes look frozen at 0 of N"
+    );
+}
+
+#[test]
+fn the_subtitle_preview_canvas_is_not_pinned_to_landscape_in_css() {
+    let css = css_code_only(&read("styles.css"));
+    let at = css.find("#theme-canvas {").expect("#theme-canvas rule");
+    let body = &css[at..css.len().min(at + 260)];
+    assert!(
+        !body.contains("aspect-ratio: 16 / 9"),
+        "#theme-canvas hardcodes 16:9 in CSS, which stretches 9:16 Short and \
+         1:1 square previews sideways: {body}"
+    );
+    let html = read("index.html");
+    assert!(
+        html.contains("class=\"preview-frame\""),
+        "#theme-canvas must sit inside a block wrapper rather than directly as \
+         a column flex item, or WebKit clamps its height without scaling its width"
+    );
+    let js = code_only(&read("app.js"));
+    assert!(
+        js.contains("canvas.style.aspectRatio ="),
+        "drawPreview must set canvas.style.aspectRatio from the frame's width \
+         and height so WebKit scales width proportionally under max-height"
+    );
+}
+
+#[test]
+fn the_subtitle_voice_and_project_lists_are_operable_from_the_keyboard() {
+    let html = read("index.html");
+    assert!(
+        html.contains("id=\"theme-rows\" role=\"listbox\""),
+        "#theme-rows is missing listbox semantics"
+    );
+    let js = code_only(&read("app.js"));
+    assert!(
+        js.contains("function bindActivate("),
+        "custom list row triggers lack Enter/Space keyboard activation"
+    );
+    assert!(
+        js.contains("ArrowDown") && js.contains("ArrowUp"),
+        "the subtitle theme chooser lacks arrow-key stepping"
+    );
+    assert!(
+        js.contains("function auxDialogKeys("),
+        "secondary modal dialogs lack Escape and Tab focus trapping"
+    );
+}

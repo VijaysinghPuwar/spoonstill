@@ -473,7 +473,7 @@
       </div>
 
       <div class="subs-body">
-        <ul class="voices themes" id="theme-rows"></ul>
+        <ul class="voices themes" id="theme-rows" role="listbox" aria-label="Subtitle looks"></ul>
 
         <div class="preview-side">
           <!--
@@ -482,7 +482,9 @@
             chooser that imitates the renderer can be wrong about the only
             thing it is for, which is legibility.
           -->
-          <canvas id="theme-canvas" width="640" height="360"></canvas>
+          <div class="preview-frame">
+            <canvas id="theme-canvas" width="640" height="360"></canvas>
+          </div>
           <div class="preview-tools">
             <select id="subs-position" class="select">
               <option value="bottom">Along the bottom</option>
@@ -663,7 +665,7 @@
        are missing the picture models — the window asks instead of leaving a
        line of grey text on the Voice screen. -->
   <div id="kit-dialog" class="modal" hidden>
-    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="kit-title" tabindex="-1">
+    <div id="kit-box" class="modal-box" role="dialog" aria-modal="true" aria-labelledby="kit-title" tabindex="-1">
       <h2 id="kit-title">Install the voices on this computer?</h2>
       <p id="kit-said" class="sub"></p>
       <p id="kit-doing" class="whisper left"></p>
@@ -676,7 +678,7 @@
 
   <!-- D-226. A render where no scene has anything to say. -->
   <div id="silent-dialog" class="modal" hidden>
-    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="silent-title" tabindex="-1">
+    <div id="silent-box" class="modal-box" role="dialog" aria-modal="true" aria-labelledby="silent-title" tabindex="-1">
       <h2 id="silent-title">Every scene is silent</h2>
       <p id="silent-said" class="sub"></p>
       <div class="modal-actions">

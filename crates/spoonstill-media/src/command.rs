@@ -205,6 +205,28 @@ impl FfmpegCommand {
     /// reported with the exact path tried, because a missing bundled binary and
     /// a missing `PATH` entry need different fixes.
     pub fn spawn(&self) -> Result<FfmpegChild, MediaError> {
+        self.spawn_inner(false).map(|(child, _)| child)
+    }
+
+    /// Spawn the child and stream its stdout one UTF-8 line at a time, while
+    /// still retaining stderr on its own thread. Used by the local voice kit
+    /// both to report live picture-reading progress and to talk to a warm
+    /// render-scoped worker over stdin/stdout without leaving orphan processes.
+    ///
+    /// # Errors
+    ///
+    /// As [`FfmpegCommand::spawn`].
+    pub fn spawn_lines(&self) -> Result<(FfmpegChild, Receiver<String>), MediaError> {
+        let (child, rx) = self.spawn_inner(true)?;
+        // `spawn_inner(true)` always builds the line channel.
+        let (_, fallback) = channel();
+        Ok((child, rx.unwrap_or(fallback)))
+    }
+
+    fn spawn_inner(
+        &self,
+        stream_lines: bool,
+    ) -> Result<(FfmpegChild, Option<Receiver<String>>), MediaError> {
         let display = self.display();
         let mut command = Command::new(&self.program);
         if self.progress {
@@ -238,11 +260,17 @@ impl FfmpegCommand {
         // frame fills stderr in seconds.
         let stderr = child.stderr.take().map(spawn_stderr_reader);
         let (progress_tx, progress_rx) = channel();
+        let mut lines_rx = None;
 
-        // stdout is either machine-readable progress or the tool's actual
-        // answer — `ffprobe` writes its JSON there. Both are drained on a
-        // thread; neither is ever left unread.
+        // stdout is machine-readable progress, line-streamed output, or the
+        // tool's whole answer — `ffprobe` writes its JSON there. Every form is
+        // drained on a thread; none is ever left unread.
         let (progress_thread, stdout) = match child.stdout.take() {
+            Some(stdout) if stream_lines => {
+                let (line_tx, rx) = channel();
+                lines_rx = Some(rx);
+                (Some(spawn_line_reader(stdout, line_tx)), None)
+            }
             Some(stdout) if self.progress => {
                 (Some(spawn_progress_reader(stdout, progress_tx)), None)
             }
@@ -250,15 +278,18 @@ impl FfmpegCommand {
             None => (None, None),
         };
 
-        Ok(FfmpegChild {
-            child,
-            program: program_name(&self.program),
-            display,
-            stderr,
-            stdout,
-            progress_rx,
-            progress_thread,
-        })
+        Ok((
+            FfmpegChild {
+                child,
+                program: program_name(&self.program),
+                display,
+                stderr,
+                stdout,
+                progress_rx,
+                progress_thread,
+            },
+            lines_rx,
+        ))
     }
 }
 
@@ -681,6 +712,18 @@ fn spawn_stdout_reader(stdout: std::process::ChildStdout) -> JoinHandle<Vec<u8>>
         let mut reader = BufReader::new(stdout);
         let _ = reader.read_to_end(&mut buffer);
         buffer
+    })
+}
+
+fn spawn_line_reader(stdout: std::process::ChildStdout, tx: Sender<String>) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                // Keep draining until EOF if the child is still writing, so it
+                // never blocks on a full pipe before exiting.
+            }
+        }
     })
 }
 

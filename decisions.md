@@ -11525,3 +11525,135 @@ nothing spoken: 22 min 06 s, mean −22.7 dB, no silence of 2 s anywhere, 280 of
 **Found on the way**: a debug window drew one living scene a minute, its
 encoders idle behind the unoptimised drawer. `spoonstill-core` and
 `spoonstill-media` are now optimised in debug builds too.
+
+### D-227 — Faster cold renders, visual scene mood in the Recap camera, and four OFL genre subtitle looks · Accepted
+
+**Asked 2026-12-15**, over the 280-scene Samir chapter and the Recap Forge
+reference: speed up cold Recap renders without weakening any profile or cache
+invariant, use CLIP to read the mood of each picture rather than only its
+thought bubbles, finish porting Recap Forge's clean genre subtitle looks under
+open licences, and tighten the desktop window's feedback and keyboard support
+without decorative clutter.
+
+#### Speed, measured before and after on the 10-core Apple M5
+
+Profiled on the 280-scene Samir chapter (1080p, 30 fps, Atlas at 1.1×, Recap
+camera, living pictures, karaoke, VideoToolbox):
+
+| Stage (280 scenes, cold) | Before (D-226) | After | Speedup |
+|---|---:|---:|---:|
+| CLIP reading (34 bubble windows + visual mood) | ~98.0 s | **59.8 s** | **1.64×** |
+| Depth Anything V2 maps | ~73.0 s | **37.4 s** | **1.95×** |
+| Main render (280 Kokoro + 280 Whisper + 280 living segments + join) | 531.0 s | **437.9 s** | **1.21×** |
+| **Total cold end-to-end wall time** | **~702.0 s** | **536.2 s** | **1.31× (−165.8 s)** |
+
+Every optimization was proved equivalent before keeping it:
+
+- **Living-picture frame drawer (`8.42 ms → 6.23 ms/frame` at 1080p, `1.35×`)**:
+  reused `Scratch` displacement and frame buffers across every frame of a shot
+  (zero heap allocations per frame), stepped luma and chroma coordinates in 4-px
+  and 2-px blocks, added a fast interior `2×2` bilinear path that skips edge
+  clamping inside the canvas, and sampled `U` and `V` together from shared
+  weights (`sample_uv`). `the_fast_frame_drawer_matches_the_pixel_by_pixel_reference`
+  asserts **byte-for-byte identity** against the original per-pixel reference on
+  a tilted, breathing parallax frame.
+- **Persistent render-scoped Kokoro and Whisper workers**: a 280-scene word-timed
+  render spawned `kokoro.py` 560 times (280 `speak` + 280 `words`), paying
+  Python startup (~700 ms), Kokoro ONNX session init (232 ms), and Whisper ONNX
+  session init (107 ms) on every scene. `warm_for_render()` now holds one long-lived
+  `worker speak` process and one `worker words` process over TSV stdin/stdout
+  pipes (`FfmpegCommand::spawn_lines`, the single process boundary in
+  `spoonstill-media::command`) for the duration of a render and reaps both on
+  drop or cancellation. Also fixed a concurrent cache race where parallel
+  Python helpers shared `py.partial-{os.getppid()}` in the audio cache.
+- **Sharded CLIP and Depth passes + 2-thread I/O prefetch + separable morphological
+  row scan**: `bubbles` and `depth` shard cold batches across up to 4 worker
+  processes (`threads_per_worker = cores / workers`), overlap JPEG decode and
+  resize on a 2-thread `ThreadPoolExecutor`, and replace the inner Python row
+  loop in `dilate_disc` with slice maxima (`4.59 ms → 0.92 ms` per depth map,
+  `0.0` pixel difference).
+- **Eliminated 560 redundant `ffprobe` spawns per 280-scene render**: `SceneRequest`
+  now accepts the already-validated `source_geometry` from project import and the
+  `narration_duration` just measured by the audio pool, skipping two `ffprobe`
+  spawns per scene while keeping the mandatory post-encode `segment::validate`
+  assertion intact.
+- **Measured and rejected**: `CoreMLExecutionProvider` on Apple M5 fragmented
+  both quantized ONNX graphs into 50–106 CPU/CoreML partitions (`271.4 ms` vs
+  `175.3 ms` CPU on CLIP-34; `8.36 s` compile warmup + `262.4 ms` vs `165.6 ms`
+  CPU on Depth). Changing CLIP's 34-window batch tensor shape was also rejected:
+  `DynamicQuantizeLinear` computes per-batch activation scales, so changing the
+  batch size drifted scene 025's window agreement across 0.25. Keeping the exact
+  34-window batch and scoring 1–3 full-height views separately for visual mood
+  preserved every D-223 thought-bubble hit while still cutting total cold CLIP
+  time from ~98 s to 59.8 s.
+
+#### Visual + text scene energy in the Recap camera
+
+`kokoro.py` now embeds all 45 precomputed CLIP ViT-B/32 float16 scene vectors
+(action/impact, calm scenery, dark mood, and LitRPG system HUD panels) and
+classifies each picture's visual mood as `normal`, `impact`, `calm`, or
+`system` (`BUBBLE_FINDER = "clip-b32q-w34-sal-mood-3"`). `spoonstill-core::bubble::scene_energy`
+combines visual mood with lightweight narration cues (`!`, impact verbs, quiet
+pacing, bracketed `[System]` prompts) to steer three existing Recap decisions:
+
+- **Camera moves (`shot::plan`)**: `Impact` boosts `Push` with `Ease::OutCubic`
+  and cuts `Drift`; `Calm` boosts `Drift` and `Pull` (`InOutSine`); `System`
+  favours steady `Push` and `Drift` over wide pans so status text stays readable.
+- **Cuts (`transition::plan_with_energy`)**: `Impact` boosts `Punch` and `Whip`
+  while cutting `Dissolve`; `Calm` boosts `Dissolve` (`FadeToBlack` on time-jump
+  lines still takes precedence).
+- **Living pictures (`Living::plan_with_energy`)**: `Impact` sets foreground
+  breathing to `0.0` so action panels punch cleanly without idle float; `Calm`
+  keeps gentle breathing.
+- **Deliberately kept out**: floating particles, camera shake, white flashes,
+  glitch/RGB-split cuts, and bundled sound effects — for D-221 and D-225's
+  reason: they decorate over the artwork rather than editing it.
+
+On the 280-scene Samir chapter, combined `SceneEnergy` classified 25 `impact`,
+43 `calm`, 2 `system`, and 210 `normal` scenes (91 aimed at thought bubbles, 77
+with gentle `<1°` tilt). The rendered 22-minute film (`39,572` frames,
+`1319.088 s` against `1319.067 s` expected) measured **−22.8 LUFS** on both
+left (`c0`) and right (`c1`) channels (`LRA 3.5 LU`) with **zero** unintended
+2 s silences.
+
+#### Four SIL OFL genre subtitle looks (`15 → 19` themes)
+
+Bundled four SIL Open Font License 1.1 display faces (`246 KB` total) in front
+of Inter and Noto Sans Devanagari (`shaped: true`), with verbatim OFL notices
+in `assets/fonts/` and `THIRD-PARTY-NOTICES.md`:
+
+- **`stranger`** (`Fraunces-BlackSoft.ttf`) — heavy serif capitals in warm ivory
+  with a crimson edge and +0.02 em tracking. Cue-timed, up to two lines.
+- **`storybook`** (`Fraunces-SemiBoldSoft.ttf`) — warm cream serif with an
+  espresso outline; word-timed, lighting the spoken word in gold (`1.06×`).
+- **`cinematic`** (`BebasNeue.ttf`) — tall condensed capitals with +0.06 em
+  tracking and proportional word spacing (`space_of`); word-timed, lighting the
+  spoken word in crimson (`1.08×`).
+- **`system`** (`Orbitron.ttf`) — geometric tech capitals with +0.06 em tracking
+  inside a translucent navy status plate (`Backdrop::Fitted`) with an
+  antialiased cyan inset border and ambient cyan shadow, for LitRPG and manhwa
+  system windows.
+
+Letter tracking is applied only inside unshaped runs, so Devanagari fallback
+conjuncts and matras stay intact, and the 15 existing themes keep `tracking: 0.0`
+so all pinned Latin golden hashes remain byte-identical. Recap Forge's `wick`
+(3-row diagonal staircase) was deliberately excluded: stacked diagonal words
+occlude character faces across the lower third of 16:9 panels and crowd 9:16
+frames.
+
+#### Desktop window
+
+- **Pre-render progress (`ProgressView::Preparing`)**: cold CLIP and Depth passes
+  now stream live counts and a progress bar onto the Render screen instead of
+  leaving the window at `0 of N` for ninety seconds.
+- **True-aspect subtitle preview**: `#theme-canvas` now sits inside a plain
+  `.preview-frame` block and sets `canvas.style.aspectRatio` from the rendered
+  frame's dimensions rather than pinning `16 / 9` in CSS or letting WebKit
+  Flexbox clamp `max-height` without scaling width — verified in WKWebView at
+  `360×640` (`229.5×407.5` CSS px, `0.5632` vs exact `9/16 = 0.5625`).
+- **Word-timed badges and keyboard navigation**: word-timed looks carry a
+  `Word by word` mark in the 19-theme list; `#theme-rows` implements `listbox` /
+  `option` semantics with `ArrowUp` / `ArrowDown` stepping and focus retention
+  across DOM redraws; project and voice list items activate on `Enter` / `Space`;
+  and `kit-dialog` and `silent-dialog` trap `Tab` focus and close on `Escape`,
+  returning focus to the control that opened them.

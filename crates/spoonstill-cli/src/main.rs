@@ -1715,6 +1715,17 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
             // and `still render` used to print none of it (F-13).
             eprintln!("  warning: {detail}");
         }
+        FilmEvent::Preparing { what, done, total } => {
+            if done == 0 {
+                println!(
+                    "  {} ({total} picture{})…",
+                    what.to_ascii_lowercase(),
+                    if total == 1 { "" } else { "s" }
+                );
+            } else if done == total || (total >= 20 && done % 25 == 0) {
+                println!("  {} [{done}/{total}]", what.to_ascii_lowercase());
+            }
+        }
         FilmEvent::Audio {
             id,
             kind,

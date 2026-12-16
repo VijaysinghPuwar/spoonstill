@@ -11,13 +11,12 @@
 //! the nine pushes and pulls of the reference they predict the measured
 //! window to within 0.01 of the picture.
 //!
-//! What is not here: Recap Forge tilts one shot in four by under a degree,
-//! which `zoompan` cannot do; and its energy reading of each line (impact,
-//! calm), which shades the choice and is not ported.
-//!
 //! Pure. Keys are fractions: `t` of the shot, `z` of the cover-fit frame
-//! (1 is the whole picture), `cx`/`cy` of the picture.
+//! (1 is the whole picture), `cx`/`cy` of the picture. Each scene's visual and
+//! spoken [`SceneEnergy`] shades the move weights and easing just as Recap
+//! Forge's `plan_camera` does.
 
+use crate::bubble::SceneEnergy;
 use crate::hash::fnv1a_fields;
 
 /// One key of a move.
@@ -131,6 +130,8 @@ pub struct ShotInput {
     pub points: [(f64, f64); 2],
     /// A trusted thought bubble, where it is (D-223).
     pub bubble: Option<(f64, f64)>,
+    /// Combined visual + spoken energy of the scene.
+    pub energy: SceneEnergy,
     /// A stable seed for the scene.
     pub seed: u64,
 }
@@ -188,6 +189,32 @@ fn plan_one(scene: &ShotInput, previous: Option<ShotKind>) -> Shot {
     if dur > 5.5 {
         options.push((ShotKind::Reveal, 2.5));
     }
+    let set = |opts: &mut Vec<(ShotKind, f64)>, wanted: ShotKind, f: fn(f64) -> f64| {
+        for (k, w) in opts.iter_mut() {
+            if *k == wanted {
+                *w = f(*w);
+            }
+        }
+    };
+    match scene.energy {
+        SceneEnergy::Impact => {
+            set(&mut options, ShotKind::Push, |w| w + 3.0);
+            set(&mut options, ShotKind::Drift, |_| 0.3);
+            set(&mut options, ShotKind::Pull, |_| 1.0);
+        }
+        SceneEnergy::Calm => {
+            set(&mut options, ShotKind::Drift, |w| w + 2.0);
+            set(&mut options, ShotKind::Pull, |w| w + 1.5);
+            set(&mut options, ShotKind::Push, |_| 1.5);
+        }
+        SceneEnergy::System => {
+            set(&mut options, ShotKind::Push, |w| w + 1.5);
+            set(&mut options, ShotKind::Drift, |w| w + 1.5);
+            set(&mut options, ShotKind::Pan, |_| 1.0);
+            set(&mut options, ShotKind::Tilt, |_| 0.5);
+        }
+        SceneEnergy::Normal => {}
+    }
     if dur < 2.2 {
         options.retain(|(k, _)| !matches!(k, ShotKind::Travel | ShotKind::Reveal));
     }
@@ -225,6 +252,9 @@ fn plan_one(scene: &ShotInput, previous: Option<ShotKind>) -> Shot {
     let mut ease = Ease::InOutSine;
     let (keys, count) = match kind {
         ShotKind::Push => {
+            if scene.energy == SceneEnergy::Impact {
+                ease = Ease::OutCubic;
+            }
             let z0 = 1.0 + 0.02 * rng.next();
             let z1 = 1.0 + zr + 0.04;
             (
@@ -350,6 +380,7 @@ mod tests {
             seconds,
             points: [(0.71, 0.45), (0.31, 0.43)],
             bubble,
+            energy: SceneEnergy::Normal,
             seed,
         }
     }
@@ -468,5 +499,48 @@ mod tests {
         );
         assert_eq!(estimated_seconds(None), 4.0);
         assert_eq!(estimated_seconds(Some("   ")), 4.0);
+    }
+
+    #[test]
+    fn impact_pushes_harder_with_out_cubic_and_calm_drifts_or_pulls() {
+        let with_energy = |energy: SceneEnergy| {
+            plan(
+                &(0..300)
+                    .map(|i| ShotInput {
+                        energy,
+                        ..input(i, 4.0, None)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let impact = with_energy(SceneEnergy::Impact);
+        let calm = with_energy(SceneEnergy::Calm);
+
+        let impact_pushes = impact.iter().filter(|s| s.kind == ShotKind::Push).count();
+        let calm_pushes = calm.iter().filter(|s| s.kind == ShotKind::Push).count();
+        assert!(
+            impact_pushes > calm_pushes + 40,
+            "impact pushes ({impact_pushes}) should clearly exceed calm pushes ({calm_pushes})"
+        );
+        assert!(
+            impact
+                .iter()
+                .filter(|s| s.kind == ShotKind::Push)
+                .all(|s| s.ease == Ease::OutCubic),
+            "every impact push snaps in with OutCubic"
+        );
+
+        let calm_gentle = calm
+            .iter()
+            .filter(|s| matches!(s.kind, ShotKind::Drift | ShotKind::Pull))
+            .count();
+        let impact_gentle = impact
+            .iter()
+            .filter(|s| matches!(s.kind, ShotKind::Drift | ShotKind::Pull))
+            .count();
+        assert!(
+            calm_gentle > impact_gentle + 60,
+            "calm drift+pull ({calm_gentle}) should clearly exceed impact ({impact_gentle})"
+        );
     }
 }

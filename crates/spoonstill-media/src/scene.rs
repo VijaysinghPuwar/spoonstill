@@ -111,6 +111,13 @@ pub struct SceneRequest {
     /// planned Recap shot, the frames are drawn by spoonstill instead of by
     /// `zoompan`; `None` leaves the graph exactly what it was.
     pub living: Option<LivingShot>,
+    /// Pre-measured source geometry, when the caller has already probed the
+    /// still during project validation. `None` probes the still here.
+    pub source_geometry: Option<SourceGeometry>,
+    /// Pre-measured normalized narration duration in seconds, when the caller
+    /// just resolved and measured the audio artifact. `None` probes the audio
+    /// file here.
+    pub narration_duration: Option<f64>,
 }
 
 /// How a scene is cut into (D-221).
@@ -156,6 +163,8 @@ impl SceneRequest {
             subtitles: None,
             transition: None,
             living: None,
+            source_geometry: None,
+            narration_duration: None,
         }
     }
 }
@@ -647,19 +656,29 @@ fn render_scene_inner(
 ) -> Result<RenderedScene, MediaError> {
     // 1. Measure. Audio duration is authoritative and it is measured on the
     //    normalized artifact, never estimated and never read from a header
-    //    (D-021). Both probes are time-bounded from the first call.
-    let image_probe = probe::probe(tools, &request.image, DEFAULT_PROBE_TIMEOUT)?;
-    let source = image_probe.source_geometry()?;
+    //    (D-021). When the project pipeline has already probed the still and
+    //    the normalized audio artifact, reusing those measurements saves two
+    //    `ffprobe` process spawns per scene; standalone calls still probe
+    //    with the same bounded timeout.
+    let source = match request.source_geometry {
+        Some(geometry) => geometry,
+        None => probe::probe(tools, &request.image, DEFAULT_PROBE_TIMEOUT)?.source_geometry()?,
+    };
 
-    let audio_probe = probe::probe(tools, &request.audio, DEFAULT_PROBE_TIMEOUT)?;
-    let narration = audio_probe
-        .audio_duration()
-        .ok_or_else(|| MediaError::UnusableInput {
-            path: request.audio.clone(),
-            detail: "carries no usable audio duration — an empty, truncated, or \
-                     non-audio file cannot drive a scene (D-021)"
-                .into(),
-        })?;
+    let narration = match request.narration_duration {
+        Some(seconds) if seconds.is_finite() && seconds > 0.0 => seconds,
+        _ => {
+            let audio_probe = probe::probe(tools, &request.audio, DEFAULT_PROBE_TIMEOUT)?;
+            audio_probe
+                .audio_duration()
+                .ok_or_else(|| MediaError::UnusableInput {
+                    path: request.audio.clone(),
+                    detail: "carries no usable audio duration — an empty, truncated, or \
+                             non-audio file cannot drive a scene (D-021)"
+                        .into(),
+                })?
+        }
+    };
 
     let fps = request.output.fps();
     let frames = timing::frames_for_duration(narration, fps);

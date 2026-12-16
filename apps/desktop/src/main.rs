@@ -785,6 +785,12 @@ enum ProgressView {
     Warned {
         detail: String,
     },
+    /// Uncached pictures are being read for camera or 3D depth before encoding.
+    Preparing {
+        what: String,
+        done: usize,
+        total: usize,
+    },
     /// Waiting on the voice service for this many seconds, or no longer
     /// waiting (D-213).
     VoiceWaiting {
@@ -2157,6 +2163,7 @@ fn cameras() -> Vec<ThemeView> {
             id: camera.as_str().to_owned(),
             description: camera.description().to_owned(),
             default: camera == spoonstill_core::Camera::default(),
+            word_timed: false,
         })
         .collect()
 }
@@ -2170,6 +2177,7 @@ fn subtitle_themes() -> Vec<ThemeView> {
             id: choice.id.to_owned(),
             description: choice.description.to_owned(),
             default: choice.default,
+            word_timed: choice.word_timed,
         })
         .collect()
 }
@@ -2286,10 +2294,12 @@ async fn subtitle_preview(
 
 /// One theme in the window's list.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ThemeView {
     id: String,
     description: String,
     default: bool,
+    word_timed: bool,
 }
 
 /// Render the whole project, reporting each scene as it lands.
@@ -2711,6 +2721,11 @@ fn view_of(event: FilmEvent) -> ProgressView {
             fits: pressure.fits,
         },
         FilmEvent::Warned { detail } => ProgressView::Warned { detail },
+        FilmEvent::Preparing { what, done, total } => ProgressView::Preparing {
+            what: what.to_owned(),
+            done,
+            total,
+        },
         FilmEvent::Audio {
             index,
             id,

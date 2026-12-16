@@ -375,7 +375,7 @@ Off unless you ask, because text burned into pixels cannot be taken out again
 without re-rendering.
 
 ```bash
-still subtitles                                     # fifteen looks, and what each is for
+still subtitles                                     # nineteen looks, and what each is for
 still render ~/holiday --out ~/film.mp4 --subtitles boxed
 still render ~/holiday --out ~/film.mp4 --subtitle-position top
 still render ~/holiday --out ~/film.mp4 --no-subtitles
@@ -399,9 +399,14 @@ still render ~/holiday --out ~/film.mp4 --subtitles recap --srt   # and film.srt
 | `reveal` | One line that builds word by word as it is said; the newest word is yellow. |
 | `wordbox` | White capitals; the word being said sits on a bright purple box. CapCut look. |
 | `storyglow` | White capitals with a dark-blue edge and a soft blue glow, one line. Story recaps. |
+| `stranger` | Heavy serif capitals in warm ivory with a crimson edge. Dark fantasy and thriller. |
+| `storybook` | Warm serif in cream with an espresso edge; the spoken word lights in gold. |
+| `cinematic` | Tall condensed capitals with wide tracking; the spoken word lights in crimson. |
+| `system` | Squared tech capitals on a navy HUD plate with a cyan border. LitRPG system panels. |
 
-The last five are **timed by the word** ([D-220](decisions.md),
-[D-222](decisions.md)), cut and drawn with Recap Forge's own numbers. When
+Seven of them (`karaoke`, `pop`, `reveal`, `wordbox`, `storyglow`, `storybook`,
+`cinematic`) are **timed by the word** ([D-220](decisions.md),
+[D-222](decisions.md), [D-227](decisions.md)), cut and drawn with Recap Forge's own numbers. When
 the voices on this computer are installed, each word lights on the frame it is
 said — heard, not guessed; without them it is placed by the pauses, usually
 within a tenth of a second, and the render says so.
@@ -509,7 +514,9 @@ that says time has passed **dips to black**. The film opens out of black. Every
 shot moves the way Recap Forge's camera does — a push, pull, pan, tilt, travel,
 reveal or drift aimed at the picture's points of interest, measured against the
 author's reference film shot by shot ([D-224](decisions.md)) — under its grade
-and its vignette. In a picture with a **thought bubble**, a push zooms into it
+and its vignette, with the image model and the line's own energy steering
+action panels toward crisp pushes and punches and quieter scenes toward drifts
+and dissolves ([D-227](decisions.md)). In a picture with a **thought bubble**, a push zooms into it
 and a travel slides across to it ([D-223](decisions.md)) — found by the same
 image model Recap Forge uses, which the voices-on-this-computer install
 fetches, and only where it is sure. Each
@@ -520,7 +527,7 @@ a re-render still reuses them. The plain camera is unchanged, to the byte.
 camera: Recap Forge's depth parallax. Depth Anything V2 reads how far away each
 part of the picture is, and as the camera moves, near parts slide a little
 against far ones, with a slow breath and, on one shot in four, a tilt under a
-degree. Each frame is drawn in Rust (about 9 ms at 1080p) and piped to FFmpeg;
+degree. Each frame is drawn in Rust (about 6 ms at 1080p) and piped to FFmpeg;
 the depth maps are cached. `--living off`, or the box under *Camera*, turns it
 off.
 
@@ -721,7 +728,7 @@ makes sense.
 | `still render DIR` | Render the whole project to one film. The main command — flags below. |
 | `still render-scene` | Render one `--image` + `--audio` pair to one segment. Useful for trying a `--motion` or a `--preset`. |
 | `still voices [FILTER]` | List a provider's voices. `--install` fetches the provider's tooling first. `--use VOICE` makes one the fallback for every project on this machine, `--forget` clears it. |
-| `still subtitles` | The ten themes and what each is for. |
+| `still subtitles` | The nineteen themes and what each is for. |
 | `still resolutions` | Every size in every shape, with pixel dimensions. Alias: `formats`. |
 | `still doctor` | Every external program this needs, plus the hardware encoders this machine can actually run and which one renders use. `--install` fetches what is missing; `--graphics on\|off` chooses the graphics card or the processor. |
 | `still licences` | The licences of everything built into the binary. Alias: `licenses`. |
@@ -825,7 +832,7 @@ encode:
 
 subtitles:
   enabled: false        # burned into the picture when true
-  theme: classic        # any of the fifteen in `still subtitles` — karaoke, pop, reveal…
+  theme: classic        # any of the nineteen in `still subtitles` — karaoke, storybook, cinematic, system…
   position: bottom      # or top
   srt: false            # also save the lines as film.srt beside the film
 ```
@@ -976,11 +983,11 @@ before it is called a test**.
 
 | | |
 |---|---|
-| Rust | **~67,000 lines** across 6 crates + a Tauri app · edition 2024, pinned to 1.94 |
-| UI | ~5,900 lines of hand-written HTML/CSS/JS — no framework, no build step |
-| Tests | **980 `#[test]` functions** — 58 unit-test modules, 23 integration suites |
+| Rust | **~69,100 lines** across 6 crates + a Tauri app · edition 2024, pinned to 1.94 |
+| UI | ~6,100 lines of hand-written HTML/CSS/JS — no framework, no build step |
+| Tests | **992 `#[test]` functions** — 58 unit-test modules, 23 integration suites |
 | Exit gates | **39** shell gates that render real media and assert real properties |
-| Decisions | **193 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
+| Decisions | **194 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
 | Direct dependencies | **13 third-party crates** at runtime (plus one build-time, one dev-only) — and `spoonstill-core` has **none** |
 | `unsafe` | forbidden at the workspace root |
 | CI jobs per push | 8 — advisories, macOS, Windows, both installers executed, the update executed on both systems, and the gates |
@@ -1182,7 +1189,7 @@ Read in this order; later files never override earlier ones.
 
 | File | What it is |
 |---|---|
-| [`decisions.md`](decisions.md) | **Single source of truth.** 193 numbered decisions, each with the evidence that produced it. |
+| [`decisions.md`](decisions.md) | **Single source of truth.** 194 numbered decisions, each with the evidence that produced it. |
 | [`plan.md`](plan.md) | Milestones M0–M5, each with entry conditions, deliverables, and exit gates that are runnable commands. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks measured on real hardware, with reproduction commands. Evidence, not policy. |
 | [`PROCESS.md`](PROCESS.md) | How the work is actually done — reproduce, fix, prove the test fails without the fix. |
@@ -1200,7 +1207,8 @@ the author. The reference checkouts under `plan/` are **not** part of this
 repository.
 
 **Third-party material is a separate question, and it is answered.** Three
-weights of Inter, three weights of Noto Sans Devanagari and one of Montserrat
+weights of Inter, three weights of Noto Sans Devanagari, one of Montserrat,
+two of Fraunces, one of Bebas Neue and one of Orbitron
 are compiled into the binary to draw subtitles, under the SIL Open Font License — which asks that each
 copy carry its notice. Every release archive contains
 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md), the window bundles it, and

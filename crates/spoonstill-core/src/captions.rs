@@ -3,10 +3,11 @@
 //! This module owns three separable things, and keeping them separate is the
 //! point:
 //!
-//! - **[`SubtitleTheme`]** — the six looks an operator can choose between, each
-//!   resolving to a [`ThemeStyle`] of plain numbers and colours. Every length
-//!   is a *fraction* of the output frame, never a pixel, so one theme means the
-//!   same thing at 720p and at 4K and in all three of D-070's aspects.
+//! - **[`SubtitleTheme`]** — the nineteen looks an operator can choose between,
+//!   each resolving to a [`ThemeStyle`] of plain numbers and colours. Every
+//!   length is a *fraction* of the output frame, never a pixel, so one theme
+//!   means the same thing at 720p and at 4K and in all three of D-070's
+//!   aspects.
 //! - **[`timed`]** and **[`cues`]** — one scene's caption text, cut into timed
 //!   pieces — and **[`srt`]**, the same pieces as a subtitle file.
 //! - **[`SubtitleSpec`]** — what the cache key hashes, so that changing a theme
@@ -116,6 +117,19 @@ pub enum Weight {
     /// geometric caption recap channels use. Inter Bold behind it draws what
     /// Montserrat has no glyph for, so no character is lost by choosing it.
     Heavy,
+    /// Fraunces SemiBold Soft: warm old-style display serif for fantasy and
+    /// storybook narration, with Inter SemiBold and Noto Sans Devanagari behind
+    /// it.
+    Serif,
+    /// Fraunces Black Soft: heavy high-contrast serif for title-card horror and
+    /// dark-fantasy lines, with Inter Bold and Noto Sans Devanagari behind it.
+    SerifBlack,
+    /// Bebas Neue Regular: tall condensed display capitals for trailer and
+    /// action lines, with Inter Bold and Noto Sans Devanagari behind it.
+    Condensed,
+    /// Orbitron Bold: geometric squared display capitals for LitRPG and sci-fi
+    /// status windows, with Inter SemiBold and Noto Sans Devanagari behind it.
+    Tech,
 }
 
 impl Weight {
@@ -127,6 +141,10 @@ impl Weight {
             Weight::SemiBold => "semibold",
             Weight::Bold => "bold",
             Weight::Heavy => "heavy",
+            Weight::Serif => "serif",
+            Weight::SerifBlack => "serif-black",
+            Weight::Condensed => "condensed",
+            Weight::Tech => "tech",
         }
     }
 }
@@ -199,12 +217,12 @@ impl fmt::Display for Placement {
     }
 }
 
-/// The six looks.
+/// The nineteen caption looks.
 ///
-/// Six because they span the actual decisions rather than the actual colours:
-/// outlined or boxed, dark or light, quiet or loud. An operator picking between
-/// them is choosing how much the caption is allowed to cover the photograph,
-/// which is the only question the theme really asks.
+/// They span the actual editorial decisions rather than arbitrary colours:
+/// outlined or boxed, dark or light, quiet or loud, line-timed or word-timed.
+/// An operator picking between them is choosing how much the caption is allowed
+/// to cover the picture and how closely it follows the voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubtitleTheme {
     /// White text with a hard black edge and a soft drop shadow, no box. The
@@ -241,8 +259,8 @@ pub enum SubtitleTheme {
     Pill,
     /// Heavy white capitals with a thick black edge, three words at a time,
     /// and the word being said drawn yellow and a sixth bigger (D-220). The
-    /// short-form recap look; the one theme timed by the word rather than by
-    /// the cue. See [`SubtitleTheme::highlight`].
+    /// short-form recap look; timed by the word rather than by the cue. See
+    /// [`SubtitleTheme::highlight`].
     Karaoke,
     /// One to three big words at a time, the group popping in from a little
     /// too large, the word being said in yellow. Recap Forge's "Clean · Word
@@ -257,13 +275,25 @@ pub enum SubtitleTheme {
     /// One line of white capitals with a dark-blue edge and a soft blue glow.
     /// Recap Forge's "Story Glow", after the story-recap channels (D-222).
     StoryGlow,
+    /// Heavy Fraunces serif capitals in warm ivory with a deep crimson outline
+    /// and dark drop shadow. Dark fantasy, thriller, and horror recaps.
+    Stranger,
+    /// Warm Fraunces serif in cream with a deep espresso outline; timed by the
+    /// word, lighting the spoken word in warm gold. Fantasy and period dramas.
+    Storybook,
+    /// Tall condensed Bebas Neue capitals with wide letter tracking; timed by
+    /// the word, lighting the spoken word in crimson. Action and trailer cuts.
+    Cinematic,
+    /// Geometric Orbitron capitals inside a translucent navy status plate with
+    /// a crisp cyan border and ambient glow. LitRPG and manhwa system windows.
+    System,
 }
 
 impl SubtitleTheme {
     /// Every theme, in the order a chooser should offer them.
     ///
     /// [`SubtitleTheme::Classic`] is first because it is the default.
-    pub const ALL: [SubtitleTheme; 15] = [
+    pub const ALL: [SubtitleTheme; 19] = [
         SubtitleTheme::Classic,
         SubtitleTheme::Boxed,
         SubtitleTheme::Band,
@@ -279,6 +309,10 @@ impl SubtitleTheme {
         SubtitleTheme::Reveal,
         SubtitleTheme::WordBox,
         SubtitleTheme::StoryGlow,
+        SubtitleTheme::Stranger,
+        SubtitleTheme::Storybook,
+        SubtitleTheme::Cinematic,
+        SubtitleTheme::System,
     ];
 
     /// The name in `project.yaml`, on the command line, and in the cache key.
@@ -300,6 +334,10 @@ impl SubtitleTheme {
             SubtitleTheme::Reveal => "reveal",
             SubtitleTheme::WordBox => "wordbox",
             SubtitleTheme::StoryGlow => "storyglow",
+            SubtitleTheme::Stranger => "stranger",
+            SubtitleTheme::Storybook => "storybook",
+            SubtitleTheme::Cinematic => "cinematic",
+            SubtitleTheme::System => "system",
         }
     }
 
@@ -349,6 +387,18 @@ impl SubtitleTheme {
             SubtitleTheme::StoryGlow => {
                 "White capitals with a dark-blue edge and a soft blue glow, one line. Story recaps."
             }
+            SubtitleTheme::Stranger => {
+                "Heavy serif capitals in warm ivory with a crimson edge. Dark fantasy and thriller."
+            }
+            SubtitleTheme::Storybook => {
+                "Warm serif in cream with an espresso edge; the spoken word lights in gold."
+            }
+            SubtitleTheme::Cinematic => {
+                "Tall condensed capitals with wide tracking; the spoken word lights in crimson."
+            }
+            SubtitleTheme::System => {
+                "Squared tech capitals on a navy HUD plate with a cyan border. LitRPG system panels."
+            }
         }
     }
 
@@ -388,6 +438,8 @@ impl SubtitleTheme {
                 weight: Weight::SemiBold,
                 size: 0.050,
                 line_spacing: 1.22,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(0, 0, 0, 235),
                 outline_width: 0.115,
@@ -396,6 +448,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.075,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.0,
                 radius: 0.0,
@@ -408,6 +462,8 @@ impl SubtitleTheme {
                 weight: Weight::SemiBold,
                 size: 0.046,
                 line_spacing: 1.24,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -416,6 +472,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.0,
                 backdrop: Backdrop::Fitted,
                 backdrop_fill: Rgba::new(0, 0, 0, 172),
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.62,
                 padding_y: 0.34,
                 radius: 0.30,
@@ -428,6 +486,8 @@ impl SubtitleTheme {
                 weight: Weight::Regular,
                 size: 0.044,
                 line_spacing: 1.26,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 250),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -436,6 +496,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.0,
                 backdrop: Backdrop::Band,
                 backdrop_fill: Rgba::new(0, 0, 0, 205),
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.62,
                 radius: 0.0,
@@ -450,6 +512,8 @@ impl SubtitleTheme {
                 weight: Weight::SemiBold,
                 size: 0.043,
                 line_spacing: 1.28,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(24, 23, 21, 255),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -460,6 +524,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.22,
                 backdrop: Backdrop::Fitted,
                 backdrop_fill: Rgba::new(249, 247, 243, 242),
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.72,
                 padding_y: 0.42,
                 radius: 0.26,
@@ -472,6 +538,8 @@ impl SubtitleTheme {
                 weight: Weight::Bold,
                 size: 0.058,
                 line_spacing: 1.18,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 214, 10, 255),
                 outline: Rgba::new(0, 0, 0, 255),
                 outline_width: 0.165,
@@ -480,6 +548,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.06,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.0,
                 radius: 0.0,
@@ -492,6 +562,8 @@ impl SubtitleTheme {
                 weight: Weight::Regular,
                 size: 0.037,
                 line_spacing: 1.30,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 238),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -500,6 +572,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.16,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.0,
                 radius: 0.0,
@@ -516,6 +590,8 @@ impl SubtitleTheme {
                 weight: Weight::Heavy,
                 size: 0.058,
                 line_spacing: 1.15,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(144, 0, 16, 255),
                 outline_width: 0.055,
@@ -524,6 +600,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.035,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.0,
                 radius: 0.0,
@@ -539,6 +617,8 @@ impl SubtitleTheme {
                 weight: Weight::Heavy,
                 size: 0.066,
                 line_spacing: 1.12,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(0, 0, 0, 255),
                 outline_width: 0.14,
@@ -548,6 +628,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.0,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.0,
                 radius: 0.0,
@@ -560,6 +642,8 @@ impl SubtitleTheme {
                 weight: Weight::Heavy,
                 size: 0.058,
                 line_spacing: 1.16,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 255),
                 // A thin edge in the glow's own colour is what keeps white
                 // letters readable over a pale sky; the halo alone is not.
@@ -570,6 +654,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.16,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.0,
                 radius: 0.0,
@@ -582,6 +668,8 @@ impl SubtitleTheme {
                 weight: Weight::Heavy,
                 size: 0.052,
                 line_spacing: 1.18,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(20, 20, 24, 255),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -590,6 +678,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.16,
                 backdrop: Backdrop::Fitted,
                 backdrop_fill: Rgba::new(255, 255, 255, 245),
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.55,
                 padding_y: 0.26,
                 radius: 0.5,
@@ -606,6 +696,8 @@ impl SubtitleTheme {
                 weight: Weight::Heavy,
                 size: 0.068,
                 line_spacing: 1.12,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(0, 0, 0, 255),
                 outline_width: 0.14,
@@ -614,6 +706,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.06,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.0,
                 radius: 0.0,
@@ -631,6 +725,8 @@ impl SubtitleTheme {
                 weight: Weight::Heavy,
                 size: 0.086,
                 line_spacing: 1.1,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(0, 0, 0, 255),
                 outline_width: 0.04,
@@ -639,6 +735,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.09,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.0,
                 radius: 0.0,
@@ -653,6 +751,8 @@ impl SubtitleTheme {
                 weight: Weight::Heavy,
                 size: 0.060,
                 line_spacing: 1.1,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(0, 0, 0, 255),
                 outline_width: 0.04,
@@ -661,6 +761,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.09,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.0,
                 radius: 0.0,
@@ -675,6 +777,8 @@ impl SubtitleTheme {
                 weight: Weight::Heavy,
                 size: 0.062,
                 line_spacing: 1.12,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -683,6 +787,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.06,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.18,
                 padding_y: 0.08,
                 radius: 0.22,
@@ -695,6 +801,8 @@ impl SubtitleTheme {
                 weight: Weight::Heavy,
                 size: 0.052,
                 line_spacing: 1.12,
+                tracking: 0.0,
+                uppercase: false,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(10, 28, 92, 255),
                 outline_width: 0.06,
@@ -703,6 +811,8 @@ impl SubtitleTheme {
                 shadow_blur: 0.18,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
                 padding_x: 0.0,
                 padding_y: 0.0,
                 radius: 0.0,
@@ -710,6 +820,102 @@ impl SubtitleTheme {
                 max_width: 0.92,
                 max_lines: 1,
                 max_chars: 32,
+            },
+            SubtitleTheme::Stranger => ThemeStyle {
+                weight: Weight::SerifBlack,
+                size: 0.054,
+                line_spacing: 1.16,
+                tracking: 0.02,
+                uppercase: true,
+                fill: Rgba::new(255, 241, 226, 255),
+                outline: Rgba::new(178, 14, 28, 255),
+                outline_width: 0.075,
+                shadow: Rgba::new(0, 0, 0, 200),
+                shadow_offset: 0.055,
+                shadow_blur: 0.06,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.080,
+                max_width: 0.82,
+                max_lines: 2,
+                max_chars: 38,
+            },
+            SubtitleTheme::Storybook => ThemeStyle {
+                weight: Weight::Serif,
+                size: 0.056,
+                line_spacing: 1.18,
+                tracking: 0.0,
+                uppercase: false,
+                fill: Rgba::new(255, 246, 232, 255),
+                outline: Rgba::new(42, 24, 12, 255),
+                outline_width: 0.085,
+                shadow: Rgba::new(0, 0, 0, 185),
+                shadow_offset: 0.055,
+                shadow_blur: 0.07,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.080,
+                max_width: 0.88,
+                max_lines: 1,
+                max_chars: 34,
+            },
+            SubtitleTheme::Cinematic => ThemeStyle {
+                weight: Weight::Condensed,
+                size: 0.070,
+                line_spacing: 1.14,
+                tracking: 0.06,
+                uppercase: true,
+                fill: Rgba::new(245, 245, 245, 255),
+                outline: Rgba::new(0, 0, 0, 240),
+                outline_width: 0.065,
+                shadow: Rgba::new(0, 0, 0, 200),
+                shadow_offset: 0.06,
+                shadow_blur: 0.08,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.085,
+                max_width: 0.88,
+                max_lines: 1,
+                max_chars: 24,
+            },
+            SubtitleTheme::System => ThemeStyle {
+                weight: Weight::Tech,
+                size: 0.043,
+                line_spacing: 1.28,
+                tracking: 0.06,
+                uppercase: true,
+                fill: Rgba::new(218, 246, 255, 255),
+                outline: Rgba::NONE,
+                outline_width: 0.0,
+                shadow: Rgba::new(0, 190, 255, 165),
+                shadow_offset: 0.0,
+                shadow_blur: 0.16,
+                backdrop: Backdrop::Fitted,
+                backdrop_fill: Rgba::new(6, 22, 48, 218),
+                backdrop_border: Rgba::new(0, 210, 255, 235),
+                backdrop_border_width: 0.048,
+                padding_x: 0.68,
+                padding_y: 0.40,
+                radius: 0.24,
+                margin: 0.075,
+                max_width: 0.84,
+                max_lines: 2,
+                max_chars: 46,
             },
         }
     }
@@ -780,6 +986,30 @@ impl SubtitleTheme {
                 capitals: true,
                 pop_seconds: 0.0,
                 pop_from: 1.0,
+                bounce: false,
+                reveal: false,
+                boxed: None,
+            }),
+            SubtitleTheme::Storybook => Some(Highlight {
+                fill: Rgba::new(255, 214, 10, 255),
+                grow: 1.06,
+                words: 6,
+                chars: 34,
+                capitals: false,
+                pop_seconds: 0.10,
+                pop_from: 1.08,
+                bounce: false,
+                reveal: false,
+                boxed: None,
+            }),
+            SubtitleTheme::Cinematic => Some(Highlight {
+                fill: Rgba::new(255, 62, 62, 255),
+                grow: 1.08,
+                words: 4,
+                chars: 24,
+                capitals: true,
+                pop_seconds: 0.10,
+                pop_from: 1.10,
                 bounce: false,
                 reveal: false,
                 boxed: None,
@@ -887,6 +1117,11 @@ pub struct ThemeStyle {
     pub size: f64,
     /// Baseline-to-baseline distance, as a multiple of the type size.
     pub line_spacing: f64,
+    /// Extra horizontal space between adjacent unshaped glyphs, as a fraction
+    /// of the type size. `0.0` leaves the font's own advance and kerning.
+    pub tracking: f64,
+    /// Whether cue-timed text is drawn in uppercase.
+    pub uppercase: bool,
     /// The letterforms themselves.
     pub fill: Rgba,
     /// The hard edge around them. [`Rgba::NONE`] for no outline.
@@ -903,6 +1138,10 @@ pub struct ThemeStyle {
     pub backdrop: Backdrop,
     /// The backdrop's colour.
     pub backdrop_fill: Rgba,
+    /// An inset border around a [`Backdrop::Fitted`] plate, or [`Rgba::NONE`].
+    pub backdrop_border: Rgba,
+    /// Border thickness around a fitted plate, as a fraction of type size.
+    pub backdrop_border_width: f64,
     /// Backdrop padding left and right, as a fraction of type size.
     pub padding_x: f64,
     /// Backdrop padding above and below, as a fraction of type size.

@@ -17,6 +17,7 @@
 //!
 //! Pure. Fractions throughout: a shift is a fraction of the frame's width.
 
+use crate::bubble::SceneEnergy;
 use crate::hash::fnv1a_fields;
 use crate::shot::{Ease, Key, Shot};
 
@@ -98,6 +99,19 @@ impl Living {
     /// interest (0 far, 1 near); `seconds` is the shot's estimated length.
     #[must_use]
     pub fn plan(seed: u64, shot: &Shot, subject: f64, seconds: f64) -> Living {
+        Self::plan_with_energy(seed, shot, subject, seconds, SceneEnergy::Normal)
+    }
+
+    /// [`Living::plan`], suppressing the floaty foreground breath on an
+    /// [`SceneEnergy::Impact`] shot just as Recap Forge's `plan_living` does.
+    #[must_use]
+    pub fn plan_with_energy(
+        seed: u64,
+        shot: &Shot,
+        subject: f64,
+        seconds: f64,
+        energy: SceneEnergy,
+    ) -> Living {
         let mut rng = Draws { seed, n: 0 };
         let keys = shot.keys();
         let pan = keys[keys.len() - 1].cx - keys[0].cx;
@@ -127,7 +141,11 @@ impl Living {
             dy,
             focus: round_to((subject - 0.12).max(0.0), 3),
             phase,
-            breath: BREATH,
+            breath: if energy == SceneEnergy::Impact {
+                0.0
+            } else {
+                BREATH
+            },
             rot: if turns { way * by } else { 0.0 },
         }
     }
@@ -399,5 +417,17 @@ mod tests {
         let (z, ..) = camera(&three, 0.3);
         assert!((z - 1.3).abs() < 1e-12);
         assert_eq!(clamp(1.1, 0.99, 0.0), (1.0 - 0.5 / 1.1, 0.5 / 1.1));
+    }
+
+    #[test]
+    fn impact_suppresses_breathing_without_altering_the_seeded_sweep() {
+        let s = shot(ShotKind::Push, (0.5, 0.5), (0.62, 0.44));
+        let normal = Living::plan_with_energy(42, &s, 0.65, 4.0, SceneEnergy::Normal);
+        let impact = Living::plan_with_energy(42, &s, 0.65, 4.0, SceneEnergy::Impact);
+        assert_eq!(normal.breath, BREATH);
+        assert_eq!(impact.breath, 0.0);
+        assert_eq!(normal.dx, impact.dx);
+        assert_eq!(normal.dy, impact.dy);
+        assert_eq!(normal.rot, impact.rot);
     }
 }

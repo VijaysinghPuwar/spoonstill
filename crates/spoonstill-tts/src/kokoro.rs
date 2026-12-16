@@ -278,7 +278,8 @@ impl Kit {
             path: self.root.clone(),
             source,
         })?;
-        let partial = path.with_extension(format!("py.partial-{}", std::process::id()));
+        let partial =
+            path.with_extension(format!("py.partial-{}-{}", std::process::id(), sequence()));
         std::fs::write(&partial, HELPER)
             .and_then(|()| std::fs::rename(&partial, &path))
             .map_err(|source| {
@@ -332,6 +333,150 @@ impl Kit {
         }
     }
 
+    /// Run one helper command in a slot while streaming per-item `{"step": 1}`
+    /// lines from its stdout so long picture/depth passes report live progress.
+    fn run_streaming(
+        &self,
+        args: &[&std::ffi::OsStr],
+        limit: Duration,
+        cancel: &Cancel,
+        on_step: &(dyn Fn() + Sync),
+    ) -> Result<Finished, TtsError> {
+        let helper = self.helper()?;
+        let Some(_slot) = Slots::shared().take(cancel) else {
+            return Err(TtsError::Cancelled {
+                provider: ID.to_owned(),
+            });
+        };
+        let mut command = FfmpegCommand::new(self.python());
+        command.arg("-I").arg(&helper).args(args);
+        let (mut child, rx) = command
+            .spawn_lines()
+            .map_err(|e| TtsError::Process(Box::new(e)))?;
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            while let Ok(line) = rx.try_recv() {
+                if line.contains("\"step\"") {
+                    on_step();
+                }
+            }
+            if cancel.is_requested() {
+                let _ = child.cancel(Duration::ZERO);
+                return Err(TtsError::Cancelled {
+                    provider: ID.to_owned(),
+                });
+            }
+            match child.try_status() {
+                Ok(Some(_)) => {
+                    let finished = child.wait().map_err(|e| TtsError::Process(Box::new(e)))?;
+                    while let Ok(line) = rx.try_recv() {
+                        if line.contains("\"step\"") {
+                            on_step();
+                        }
+                    }
+                    return Ok(finished);
+                }
+                Ok(None) => {}
+                Err(source) => {
+                    let shown = child.display().to_owned();
+                    let _ = child.cancel(Duration::ZERO);
+                    return Err(TtsError::Process(Box::new(MediaError::Spawn {
+                        command: shown,
+                        source,
+                    })));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let shown = child.display().to_owned();
+                let _ = child.cancel(Duration::ZERO);
+                return Err(TtsError::Process(Box::new(MediaError::Timeout {
+                    command: shown,
+                    waited: limit,
+                })));
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(line) => {
+                    if line.contains("\"step\"") {
+                        on_step();
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// Run a tab-separated request on a render-scoped warm worker when an
+    /// active [`WarmGuard`] exists, returning `None` when no render pool is
+    /// active or when a path cannot be sent over TSV.
+    fn run_warm(
+        &self,
+        request_tsv: &str,
+        limit: Duration,
+        cancel: &Cancel,
+    ) -> Option<Result<Result<String, String>, TtsError>> {
+        let pool = WarmPool::shared();
+        if !pool.is_active() {
+            return None;
+        }
+        let helper = match self.helper() {
+            Ok(path) => path,
+            Err(error) => return Some(Err(error)),
+        };
+        let Some(_slot) = Slots::shared().take(cancel) else {
+            return Some(Err(TtsError::Cancelled {
+                provider: ID.to_owned(),
+            }));
+        };
+        let threads = Slots::threads();
+        let mut worker =
+            match pool.checkout(&self.root, &self.python(), &helper, &self.models(), threads) {
+                Ok(worker) => worker,
+                Err(error) => return Some(Err(error)),
+            };
+        let command = worker.command.clone();
+        if worker.send_line(request_tsv).is_err() {
+            // Worker died mid-pipe; drop it and fall back to a fresh one-shot run.
+            return None;
+        }
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            if cancel.is_requested() {
+                drop(worker);
+                return Some(Err(TtsError::Cancelled {
+                    provider: ID.to_owned(),
+                }));
+            }
+            if std::time::Instant::now() >= deadline {
+                drop(worker);
+                return Some(Err(TtsError::Process(Box::new(MediaError::Timeout {
+                    command,
+                    waited: limit,
+                }))));
+            }
+            match worker.recv_timeout(Duration::from_millis(20)) {
+                Ok(line) => {
+                    if line == "ok" || line.starts_with("ok\t") {
+                        pool.checkin(worker);
+                        return Some(Ok(Ok(command)));
+                    }
+                    if let Some(detail) = line.strip_prefix("err\t") {
+                        let msg = detail.trim().to_owned();
+                        pool.checkin(worker);
+                        return Some(Ok(Err(msg)));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    drop(worker);
+                    return None;
+                }
+            }
+        }
+    }
+
     /// Whether thought bubbles can be looked for (D-223): the kit is
     /// installed and holds the image model.
     #[must_use]
@@ -356,6 +501,22 @@ impl Kit {
         pictures: &[(PathBuf, u32, u32)],
         cancel: &Cancel,
     ) -> Result<Vec<Reading>, TtsError> {
+        self.bubbles_with_progress(ffmpeg, pictures, cancel, &|_, _| {})
+    }
+
+    /// [`Kit::bubbles`], sharded across the machine's helper slots and
+    /// calling `on_progress(done, total)` as each picture finishes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Kit::bubbles`].
+    pub fn bubbles_with_progress(
+        &self,
+        ffmpeg: &Path,
+        pictures: &[(PathBuf, u32, u32)],
+        cancel: &Cancel,
+        on_progress: &(dyn Fn(usize, usize) + Sync),
+    ) -> Result<Vec<Reading>, TtsError> {
         if pictures.is_empty() {
             return Ok(Vec::new());
         }
@@ -367,87 +528,123 @@ impl Kit {
                     .to_owned(),
             });
         }
-        let stem = std::env::temp_dir().join(format!(
-            "spoonstill-bubbles-{}-{}",
-            std::process::id(),
-            sequence()
-        ));
-        let list = stem.with_extension("txt");
-        let answer = stem.with_extension("tsv");
-        let cleanup = || {
-            let _ = std::fs::remove_file(&list);
-            let _ = std::fs::remove_file(&answer);
-        };
-        // One picture a line. A path the line format cannot carry is not
-        // sent, and reads as a picture with nothing found in it.
+        let _ = self.helper()?;
+        let total = pictures.len();
+        let workers = (total / 8).clamp(1, Slots::count());
+        let chunk_size = total.div_ceil(workers);
+        let threads = (Slots::cores() / workers).clamp(1, 8).to_string();
+        let done = std::sync::atomic::AtomicUsize::new(0);
         let sendable = |path: &Path| {
             let text = path.to_string_lossy();
             !text.contains('\t') && !text.contains('\n')
         };
-        let lines: String = pictures
-            .iter()
-            .filter(|(path, _, _)| sendable(path))
-            .map(|(path, w, h)| format!("{}\t{w}\t{h}\n", path.display()))
-            .collect();
-        std::fs::write(&list, lines).map_err(|source| TtsError::Io {
-            path: list.clone(),
-            source,
-        })?;
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get().min(8))
-            .to_string();
-        let models = self.models();
-        let result = self.run(
-            &[
-                "bubbles".as_ref(),
-                models.as_os_str(),
-                threads.as_ref(),
-                ffmpeg.as_os_str(),
-                list.as_os_str(),
-                answer.as_os_str(),
-            ],
-            Duration::from_secs(120)
-                + Duration::from_secs(3) * u32::try_from(pictures.len()).unwrap_or(u32::MAX),
-            cancel,
-        );
-        let finished = match result {
-            Ok(finished) => finished,
-            Err(error) => {
-                cleanup();
-                return Err(error);
-            }
-        };
-        if !finished.status.success() {
-            cleanup();
-            return Err(TtsError::Unavailable {
-                provider: ID.to_owned(),
-                detail: format!(
-                    "the thought-bubble finder failed: {}",
-                    last_line(&finished.stderr)
-                ),
+
+        let shard_results: Vec<Result<std::collections::HashMap<String, Reading>, TtsError>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in pictures.chunks(chunk_size) {
+                    let threads = threads.as_str();
+                    let done = &done;
+                    handles.push(scope.spawn(move || {
+                        let stem = std::env::temp_dir().join(format!(
+                            "spoonstill-bubbles-{}-{}",
+                            std::process::id(),
+                            sequence()
+                        ));
+                        let list = stem.with_extension("txt");
+                        let answer = stem.with_extension("tsv");
+                        let cleanup = || {
+                            let _ = std::fs::remove_file(&list);
+                            let _ = std::fs::remove_file(&answer);
+                        };
+                        let lines: String = chunk
+                            .iter()
+                            .filter(|(path, _, _)| sendable(path))
+                            .map(|(path, w, h)| format!("{}\t{w}\t{h}\n", path.display()))
+                            .collect();
+                        std::fs::write(&list, lines).map_err(|source| TtsError::Io {
+                            path: list.clone(),
+                            source,
+                        })?;
+                        let models = self.models();
+                        let limit = Duration::from_secs(120)
+                            + Duration::from_secs(3)
+                                * u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                        let result = self.run_streaming(
+                            &[
+                                "bubbles".as_ref(),
+                                models.as_os_str(),
+                                threads.as_ref(),
+                                ffmpeg.as_os_str(),
+                                list.as_os_str(),
+                                answer.as_os_str(),
+                            ],
+                            limit,
+                            cancel,
+                            &|| {
+                                let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                on_progress(n.min(total), total);
+                            },
+                        );
+                        let finished = match result {
+                            Ok(finished) => finished,
+                            Err(error) => {
+                                cleanup();
+                                return Err(error);
+                            }
+                        };
+                        if !finished.status.success() {
+                            cleanup();
+                            return Err(TtsError::Unavailable {
+                                provider: ID.to_owned(),
+                                detail: format!(
+                                    "the thought-bubble finder failed: {}",
+                                    last_line(&finished.stderr)
+                                ),
+                            });
+                        }
+                        let read = std::fs::read_to_string(&answer);
+                        cleanup();
+                        let tsv = read.map_err(|source| TtsError::Io {
+                            path: answer.clone(),
+                            source,
+                        })?;
+                        let mut found = std::collections::HashMap::new();
+                        for line in tsv.lines().filter(|l| !l.trim().is_empty()) {
+                            let fields: Vec<&str> = line.split('\t').collect();
+                            let reading = fields.split_first().and_then(|(path, rest)| {
+                                Some(((*path).to_owned(), Reading::parse(rest)?))
+                            });
+                            let Some((path, reading)) = reading else {
+                                return Err(TtsError::Unavailable {
+                                    provider: ID.to_owned(),
+                                    detail: "the thought-bubble finder answered in a form this \
+                                             build cannot read"
+                                        .to_owned(),
+                                });
+                            };
+                            found.insert(path, reading);
+                        }
+                        Ok(found)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(TtsError::Unavailable {
+                                provider: ID.to_owned(),
+                                detail: "a picture-reading thread panicked".to_owned(),
+                            })
+                        })
+                    })
+                    .collect()
             });
-        }
-        let read = std::fs::read_to_string(&answer);
-        cleanup();
-        let tsv = read.map_err(|source| TtsError::Io {
-            path: answer.clone(),
-            source,
-        })?;
+
         let mut found: std::collections::HashMap<String, Reading> =
             std::collections::HashMap::new();
-        for line in tsv.lines().filter(|l| !l.trim().is_empty()) {
-            let fields: Vec<&str> = line.split('\t').collect();
-            let reading = fields
-                .split_first()
-                .and_then(|(path, rest)| Some(((*path).to_owned(), Reading::parse(rest)?)));
-            let Some((path, reading)) = reading else {
-                return Err(TtsError::Unavailable {
-                    provider: ID.to_owned(),
-                    detail: "the thought-bubble finder answered in a form this build cannot read"
-                        .to_owned(),
-                });
-            };
-            found.insert(path, reading);
+        for res in shard_results {
+            found.extend(res?);
         }
         let unread = Reading {
             presence: -1.0,
@@ -455,6 +652,7 @@ impl Kit {
             y: 0.5,
             apart: f64::INFINITY,
             points: [(0.5, 0.5), (0.5, 0.5)],
+            mood: spoonstill_core::bubble::VisualMood::Normal,
         };
         Ok(pictures
             .iter()
@@ -491,6 +689,22 @@ impl Kit {
         pictures: &[(PathBuf, PathBuf, u32, u32)],
         cancel: &Cancel,
     ) -> Result<usize, TtsError> {
+        self.depth_with_progress(ffmpeg, pictures, cancel, &|_, _| {})
+    }
+
+    /// [`Kit::depth`], sharded across the machine's helper slots and calling
+    /// `on_progress(done, total)` as each depth map finishes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Kit::depth`].
+    pub fn depth_with_progress(
+        &self,
+        ffmpeg: &Path,
+        pictures: &[(PathBuf, PathBuf, u32, u32)],
+        cancel: &Cancel,
+        on_progress: &(dyn Fn(usize, usize) + Sync),
+    ) -> Result<usize, TtsError> {
         if pictures.is_empty() {
             return Ok(0);
         }
@@ -502,47 +716,86 @@ impl Kit {
                     .to_owned(),
             });
         }
-        let list = std::env::temp_dir().join(format!(
-            "spoonstill-depth-{}-{}.txt",
-            std::process::id(),
-            sequence()
-        ));
+        let _ = self.helper()?;
+        let total = pictures.len();
+        let workers = (total / 8).clamp(1, Slots::count());
+        let chunk_size = total.div_ceil(workers);
+        let threads = (Slots::cores() / workers).clamp(1, 8).to_string();
+        let done = std::sync::atomic::AtomicUsize::new(0);
         let sendable = |path: &Path| {
             let text = path.to_string_lossy();
             !text.contains('\t') && !text.contains('\n')
         };
-        let lines: String = pictures
-            .iter()
-            .filter(|(path, out, _, _)| sendable(path) && sendable(out))
-            .map(|(path, out, w, h)| format!("{}\t{}\t{w}\t{h}\n", path.display(), out.display()))
-            .collect();
-        std::fs::write(&list, lines).map_err(|source| TtsError::Io {
-            path: list.clone(),
-            source,
-        })?;
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get().min(8))
-            .to_string();
-        let models = self.models();
-        let result = self.run(
-            &[
-                "depth".as_ref(),
-                models.as_os_str(),
-                threads.as_ref(),
-                ffmpeg.as_os_str(),
-                list.as_os_str(),
-            ],
-            Duration::from_secs(120)
-                + Duration::from_secs(3) * u32::try_from(pictures.len()).unwrap_or(u32::MAX),
-            cancel,
-        );
-        let _ = std::fs::remove_file(&list);
-        let finished = result?;
-        if !finished.status.success() {
-            return Err(TtsError::Unavailable {
-                provider: ID.to_owned(),
-                detail: format!("the depth reader failed: {}", last_line(&finished.stderr)),
-            });
+
+        let shard_results: Vec<Result<(), TtsError>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in pictures.chunks(chunk_size) {
+                let threads = threads.as_str();
+                let done = &done;
+                handles.push(scope.spawn(move || {
+                    let list = std::env::temp_dir().join(format!(
+                        "spoonstill-depth-{}-{}.txt",
+                        std::process::id(),
+                        sequence()
+                    ));
+                    let lines: String = chunk
+                        .iter()
+                        .filter(|(path, out, _, _)| sendable(path) && sendable(out))
+                        .map(|(path, out, w, h)| {
+                            format!("{}\t{}\t{w}\t{h}\n", path.display(), out.display())
+                        })
+                        .collect();
+                    std::fs::write(&list, lines).map_err(|source| TtsError::Io {
+                        path: list.clone(),
+                        source,
+                    })?;
+                    let models = self.models();
+                    let limit = Duration::from_secs(120)
+                        + Duration::from_secs(3) * u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                    let result = self.run_streaming(
+                        &[
+                            "depth".as_ref(),
+                            models.as_os_str(),
+                            threads.as_ref(),
+                            ffmpeg.as_os_str(),
+                            list.as_os_str(),
+                        ],
+                        limit,
+                        cancel,
+                        &|| {
+                            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            on_progress(n.min(total), total);
+                        },
+                    );
+                    let _ = std::fs::remove_file(&list);
+                    let finished = result?;
+                    if !finished.status.success() {
+                        return Err(TtsError::Unavailable {
+                            provider: ID.to_owned(),
+                            detail: format!(
+                                "the depth reader failed: {}",
+                                last_line(&finished.stderr)
+                            ),
+                        });
+                    }
+                    Ok(())
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(TtsError::Unavailable {
+                            provider: ID.to_owned(),
+                            detail: "a depth-reading thread panicked".to_owned(),
+                        })
+                    })
+                })
+                .collect()
+        });
+
+        for res in shard_results {
+            res?;
         }
         Ok(pictures
             .iter()
@@ -584,34 +837,67 @@ impl Kit {
             path: script.clone(),
             source,
         })?;
-        let models = self.models();
-        let threads = Slots::threads().to_string();
-        let result = self.run(
-            &[
-                "align".as_ref(),
-                models.as_os_str(),
-                threads.as_ref(),
-                audio.as_os_str(),
-                script.as_os_str(),
-                answer.as_os_str(),
-            ],
-            Duration::from_secs(120) + Duration::from_millis(40 * text.len() as u64),
-            cancel,
-        );
-        let finished = match result {
-            Ok(finished) => finished,
-            Err(error) => {
+        let limit = Duration::from_secs(120) + Duration::from_millis(40 * text.len() as u64);
+        let can_send = |p: &Path| {
+            let s = p.to_string_lossy();
+            !s.contains('\t') && !s.contains('\n') && !s.contains('\r')
+        };
+        let used_warm = if can_send(audio) && can_send(&script) && can_send(&answer) {
+            let req = format!(
+                "align\t{}\t{}\t{}",
+                audio.display(),
+                script.display(),
+                answer.display()
+            );
+            self.run_warm(&req, limit, cancel)
+        } else {
+            None
+        };
+        match used_warm {
+            Some(Ok(Ok(_command))) => {}
+            Some(Ok(Err(detail))) => {
+                cleanup();
+                return Err(TtsError::NoAudio {
+                    provider: ID.to_owned(),
+                    text: opening(text),
+                    detail: format!("word timing failed: {detail}"),
+                });
+            }
+            Some(Err(error)) => {
                 cleanup();
                 return Err(error);
             }
-        };
-        if !finished.status.success() {
-            cleanup();
-            return Err(TtsError::NoAudio {
-                provider: ID.to_owned(),
-                text: opening(text),
-                detail: format!("word timing failed: {}", last_line(&finished.stderr)),
-            });
+            None => {
+                let models = self.models();
+                let threads = Slots::threads().to_string();
+                let result = self.run(
+                    &[
+                        "align".as_ref(),
+                        models.as_os_str(),
+                        threads.as_ref(),
+                        audio.as_os_str(),
+                        script.as_os_str(),
+                        answer.as_os_str(),
+                    ],
+                    limit,
+                    cancel,
+                );
+                let finished = match result {
+                    Ok(finished) => finished,
+                    Err(error) => {
+                        cleanup();
+                        return Err(error);
+                    }
+                };
+                if !finished.status.success() {
+                    cleanup();
+                    return Err(TtsError::NoAudio {
+                        provider: ID.to_owned(),
+                        text: opening(text),
+                        detail: format!("word timing failed: {}", last_line(&finished.stderr)),
+                    });
+                }
+            }
         }
         let read = std::fs::read_to_string(&answer);
         cleanup();
@@ -913,6 +1199,178 @@ impl Slots {
     }
 }
 
+/// Keep a small pool of warm Python workers alive for the duration of one
+/// project render so Kokoro and Whisper load once per slot instead of once per
+/// scene. When the last [`WarmGuard`] drops — normal finish, error, cancel, or
+/// panic — every worker's stdin is closed and every child is reaped immediately.
+pub struct WarmGuard(());
+
+/// Activate the render-scoped warm voicekit worker pool until the returned
+/// guard drops.
+#[must_use]
+pub fn warm_for_render() -> WarmGuard {
+    WarmPool::shared().enter();
+    WarmGuard(())
+}
+
+impl Drop for WarmGuard {
+    fn drop(&mut self) {
+        WarmPool::shared().leave();
+    }
+}
+
+struct PipeWorker {
+    root: PathBuf,
+    threads: usize,
+    command: String,
+    child: Option<spoonstill_media::command::FfmpegChild>,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl PipeWorker {
+    fn is_alive(&mut self) -> bool {
+        self.stdin.is_some()
+            && self
+                .child
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_status(), Ok(None)))
+    }
+
+    fn send_line(&mut self, line: &str) -> std::io::Result<()> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "worker stdin closed",
+            ));
+        };
+        std::io::Write::write_all(stdin, line.as_bytes())?;
+        std::io::Write::write_all(stdin, b"\n")?;
+        std::io::Write::flush(stdin)
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<String, std::sync::mpsc::RecvTimeoutError> {
+        self.lines.recv_timeout(timeout)
+    }
+}
+
+impl Drop for PipeWorker {
+    fn drop(&mut self) {
+        // Closing stdin makes the Python loop hit EOF immediately; `cancel`
+        // then waits briefly and reaps the child so no orphan ever remains.
+        drop(self.stdin.take());
+        if let Some(child) = self.child.take() {
+            let _ = child.cancel(Duration::from_millis(50));
+        }
+    }
+}
+
+struct WarmPool {
+    active: std::sync::atomic::AtomicUsize,
+    idle: Mutex<Vec<PipeWorker>>,
+}
+
+impl WarmPool {
+    fn shared() -> &'static WarmPool {
+        static POOL: OnceLock<WarmPool> = OnceLock::new();
+        POOL.get_or_init(|| WarmPool {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            idle: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    fn enter(&self) {
+        self.active
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn leave(&self) {
+        if self
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            let drained: Vec<PipeWorker> = {
+                let mut idle = self
+                    .idle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *idle)
+            };
+            drop(drained);
+        }
+    }
+
+    fn checkout(
+        &self,
+        root: &Path,
+        python: &Path,
+        helper: &Path,
+        models: &Path,
+        threads: usize,
+    ) -> Result<PipeWorker, TtsError> {
+        {
+            let mut idle = self
+                .idle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut pos = None;
+            for (idx, w) in idle.iter_mut().enumerate() {
+                if w.root == root && w.threads == threads && w.is_alive() {
+                    pos = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = pos {
+                return Ok(idle.swap_remove(idx));
+            }
+        }
+        let mut command = FfmpegCommand::new(python);
+        command
+            .arg("-I")
+            .arg(helper)
+            .arg("worker")
+            .arg(models)
+            .arg(threads.to_string());
+        let shown = command.display();
+        let (mut child, lines) = command
+            .spawn_lines()
+            .map_err(|e| TtsError::Process(Box::new(e)))?;
+        let Some(stdin) = child.take_stdin() else {
+            let _ = child.cancel(Duration::ZERO);
+            return Err(TtsError::Unavailable {
+                provider: ID.to_owned(),
+                detail: "could not open stdin to the local voice worker".to_owned(),
+            });
+        };
+        Ok(PipeWorker {
+            root: root.to_path_buf(),
+            threads,
+            command: shown,
+            child: Some(child),
+            stdin: Some(stdin),
+            lines,
+        })
+    }
+
+    fn checkin(&self, worker: PipeWorker) {
+        if !self.is_active() {
+            return;
+        }
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_active() {
+            idle.push(worker);
+        }
+    }
+}
+
 /// The voice a line is spoken in, by its canonical name, or the sentence
 /// saying why it cannot be.
 fn voice_for(requested: &str, text: &str) -> Result<&'static str, String> {
@@ -1081,41 +1539,85 @@ impl Provider for Kokoro {
             path: script.clone(),
             source,
         })?;
-        let models = kit.models();
-        let threads = Slots::threads().to_string();
         let speed_text = format!("{speed:.3}");
-        // A minute to start, and a second for every ten characters: Kokoro on
-        // one thread speaks at about real time, ten characters a second of it.
         let limit = Duration::from_secs(60)
             + Duration::from_millis(100 * request.text.chars().count() as u64);
         let mut how = String::new();
-        let outcome = kit.run(
-            &[
-                "speak".as_ref(),
-                models.as_os_str(),
-                threads.as_ref(),
-                voice.as_ref(),
-                speed_text.as_ref(),
-                script.as_os_str(),
-                destination.as_os_str(),
-            ],
-            limit,
-            cancel,
-        );
-        let _ = std::fs::remove_file(&script);
-        let finished = outcome.inspect_err(|_| {
-            let _ = std::fs::remove_file(destination);
-        })?;
-        how.push_str(&finished.command);
-        let bytes = std::fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
-        if !finished.status.success() || bytes <= 44 {
-            let _ = std::fs::remove_file(destination);
-            return Err(TtsError::NoAudio {
-                provider: ID.to_owned(),
-                text: opening(request.text),
-                detail: last_line(&finished.stderr),
-            });
+        let can_send = |p: &Path| {
+            let s = p.to_string_lossy();
+            !s.contains('\t') && !s.contains('\n') && !s.contains('\r')
+        };
+        let used_warm = if can_send(&script) && can_send(destination) {
+            let req = format!(
+                "speak\t{voice}\t{speed_text}\t{}\t{}",
+                script.display(),
+                destination.display()
+            );
+            kit.run_warm(&req, limit, cancel)
+        } else {
+            None
+        };
+        match used_warm {
+            Some(Ok(Ok(command))) => {
+                let _ = std::fs::remove_file(&script);
+                how.push_str(&command);
+                let bytes = std::fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
+                if bytes <= 44 {
+                    let _ = std::fs::remove_file(destination);
+                    return Err(TtsError::NoAudio {
+                        provider: ID.to_owned(),
+                        text: opening(request.text),
+                        detail: "no output".to_owned(),
+                    });
+                }
+            }
+            Some(Ok(Err(detail))) => {
+                let _ = std::fs::remove_file(&script);
+                let _ = std::fs::remove_file(destination);
+                return Err(TtsError::NoAudio {
+                    provider: ID.to_owned(),
+                    text: opening(request.text),
+                    detail,
+                });
+            }
+            Some(Err(error)) => {
+                let _ = std::fs::remove_file(&script);
+                let _ = std::fs::remove_file(destination);
+                return Err(error);
+            }
+            None => {
+                let models = kit.models();
+                let threads = Slots::threads().to_string();
+                let outcome = kit.run(
+                    &[
+                        "speak".as_ref(),
+                        models.as_os_str(),
+                        threads.as_ref(),
+                        voice.as_ref(),
+                        speed_text.as_ref(),
+                        script.as_os_str(),
+                        destination.as_os_str(),
+                    ],
+                    limit,
+                    cancel,
+                );
+                let _ = std::fs::remove_file(&script);
+                let finished = outcome.inspect_err(|_| {
+                    let _ = std::fs::remove_file(destination);
+                })?;
+                how.push_str(&finished.command);
+                let bytes = std::fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
+                if !finished.status.success() || bytes <= 44 {
+                    let _ = std::fs::remove_file(destination);
+                    return Err(TtsError::NoAudio {
+                        provider: ID.to_owned(),
+                        text: opening(request.text),
+                        detail: last_line(&finished.stderr),
+                    });
+                }
+            }
         }
+        let bytes = std::fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
         // The text went in a file, so the command line names no word of it
         // (D-016) and is safe to log as it is.
         Ok(Spoken {
@@ -1248,5 +1750,21 @@ mod tests {
     fn slots_and_threads_share_the_machine_out() {
         assert!((1..=4).contains(&Slots::count()));
         assert!((1..=2).contains(&Slots::threads()));
+    }
+
+    #[test]
+    fn warm_workers_stay_loaded_during_a_render_and_reap_on_drop() {
+        let pool = WarmPool::shared();
+        assert!(!pool.is_active());
+        {
+            let _outer = warm_for_render();
+            assert!(pool.is_active());
+            {
+                let _inner = warm_for_render();
+                assert!(pool.is_active());
+            }
+            assert!(pool.is_active(), "nested guards keep the pool active");
+        }
+        assert!(!pool.is_active(), "dropping the last guard shuts the pool");
     }
 }

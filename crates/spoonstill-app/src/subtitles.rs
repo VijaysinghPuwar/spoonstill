@@ -24,6 +24,8 @@ pub struct ThemeChoice {
     pub description: &'static str,
     /// Whether this is the one a project gets without asking.
     pub default: bool,
+    /// Whether cues follow each spoken word rather than whole lines.
+    pub word_timed: bool,
 }
 
 /// Every theme, in the order a chooser should offer them.
@@ -35,6 +37,7 @@ pub fn themes() -> Vec<ThemeChoice> {
             id: theme.as_str(),
             description: theme.description(),
             default: theme == DEFAULT_THEME,
+            word_timed: theme.highlight().is_some(),
         })
         .collect()
 }
@@ -136,6 +139,7 @@ mod tests {
 
     #[test]
     fn every_offered_theme_previews() {
+        let mut seen: Vec<(&str, Vec<u8>)> = Vec::new();
         for choice in themes() {
             let preview = preview(SAMPLE, choice.id, "bottom", 270, "")
                 .unwrap_or_else(|e| panic!("{}: {e}", choice.id));
@@ -146,6 +150,14 @@ mod tests {
                 "{}: the preview must be an opaque frame",
                 choice.id
             );
+            for (other_id, other_rgba) in &seen {
+                assert_ne!(
+                    &preview.rgba, other_rgba,
+                    "{} and {} preview identically",
+                    choice.id, other_id
+                );
+            }
+            seen.push((choice.id, preview.rgba));
         }
     }
 

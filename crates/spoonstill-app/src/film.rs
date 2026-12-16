@@ -258,6 +258,16 @@ pub enum FilmEvent {
         /// The problem, already phrased for an operator.
         detail: String,
     },
+    /// Uncached pictures are being analysed before the pool starts (CLIP for
+    /// camera and thought bubbles, Depth Anything V2 for living pictures).
+    Preparing {
+        /// What is being read, in plain words.
+        what: &'static str,
+        /// Pictures finished so far (`0` when starting).
+        done: usize,
+        /// Pictures to read in this step.
+        total: usize,
+    },
     /// One scene's narration is resolved.
     Audio {
         /// Position in render order.
@@ -1566,6 +1576,7 @@ fn resolve_and_render(
     // — if the scenes needing speech come late — forty minutes of rendering
     // thrown away to learn something one `--version` call knew at the start.
     check_voice_service(project, &cache, log)?;
+    let _warm_voicekit = spoonstill_tts::kokoro::warm_for_render();
 
     let project_id = project_id(&project.root);
     let occurrences = occurrences_of(project);
@@ -1580,6 +1591,7 @@ fn resolve_and_render(
         tools,
         cancel,
         log,
+        on_event,
     );
     // Scenes whose narration needs no voice service go first (D-199): a
     // recording, silence, or a line already in the speech cache. Otherwise a
@@ -1874,6 +1886,8 @@ fn plan_scene(
             subtitles,
             transition: transition.map(|(cut, _)| cut),
             living,
+            source_geometry: scene.geometry,
+            narration_duration: Some(narration),
         },
         frames,
         captions: if wants_subtitle_file(project, options) {
@@ -1913,7 +1927,9 @@ fn plan_cuts(
     tools: &Tools,
     cancel: &Cancel,
     log: &dyn Diagnostics,
+    on_event: &(dyn Fn(FilmEvent) + Sync),
 ) -> Option<Cuts> {
+    use spoonstill_core::bubble::{SceneEnergy, VisualMood, scene_energy};
     if options.camera.unwrap_or(project.settings.camera) != Camera::Recap {
         return None;
     }
@@ -1937,34 +1953,39 @@ fn plan_cuts(
             (scene.spec.caption.clone().unwrap_or_default(), seed)
         })
         .collect();
-    let said: Vec<(&str, u64)> = scenes
-        .iter()
-        .map(|(text, seed)| (text.as_str(), *seed))
-        .collect();
-    let readings = bubble_readings(project, image_hashes, tools, cancel, log);
+    let readings = bubble_readings(project, image_hashes, tools, cancel, log, on_event);
     let inputs: Vec<ShotInput> = readings
         .iter()
         .zip(&scenes)
-        .map(|(reading, (text, seed))| ShotInput {
-            seconds: shot::estimated_seconds(Some(text)),
-            // A picture that was not read has no points of interest; its
-            // shot looks a little left or right of the middle, by its seed,
-            // rather than straight at it.
-            points: reading.map_or_else(
-                || {
-                    let side = if (seed >> 17) & 1 == 0 { 0.38 } else { 0.62 };
-                    [(side, 0.45), (1.0 - side, 0.45)]
-                },
-                |r| r.points,
-            ),
-            bubble: reading.and_then(|r| r.bubble()),
-            seed: *seed,
+        .map(|(reading, (text, seed))| {
+            let visual = reading.map_or(VisualMood::Normal, |r| r.mood);
+            ShotInput {
+                seconds: shot::estimated_seconds(Some(text)),
+                // A picture that was not read has no points of interest; its
+                // shot looks a little left or right of the middle, by its seed,
+                // rather than straight at it.
+                points: reading.map_or_else(
+                    || {
+                        let side = if (seed >> 17) & 1 == 0 { 0.38 } else { 0.62 };
+                        [(side, 0.45), (1.0 - side, 0.45)]
+                    },
+                    |r| r.points,
+                ),
+                bubble: reading.and_then(|r| r.bubble()),
+                energy: scene_energy(text, visual),
+                seed: *seed,
+            }
         })
+        .collect();
+    let said_with_energy: Vec<(&str, SceneEnergy, u64)> = scenes
+        .iter()
+        .zip(&inputs)
+        .map(|((text, seed), input)| (text.as_str(), input.energy, *seed))
         .collect();
     let shots = shot::plan(&inputs);
     // D-225: the living pictures, where the kit could read a picture's depth.
     let living: Vec<Option<LivingShot>> = if options.living.unwrap_or(true) {
-        let maps = depth_maps(project, image_hashes, tools, cancel, log);
+        let maps = depth_maps(project, image_hashes, tools, cancel, log, on_event);
         maps.into_iter()
             .zip(&shots)
             .zip(&inputs)
@@ -1973,11 +1994,12 @@ fn plan_cuts(
                 let read = DepthMap::read(&path).ok()?;
                 let (fx, fy) = input.points[0];
                 Some(LivingShot {
-                    living: spoonstill_core::living::Living::plan(
+                    living: spoonstill_core::living::Living::plan_with_energy(
                         input.seed,
                         shot,
                         read.subject(fx, fy),
                         input.seconds,
+                        input.energy,
                     ),
                     depth: path,
                 })
@@ -2003,6 +2025,13 @@ fn plan_cuts(
                     .to_string(),
             ),
     );
+    let count_energy = |wanted: SceneEnergy| {
+        inputs
+            .iter()
+            .filter(|input| input.energy == wanted)
+            .count()
+            .to_string()
+    };
     log.record(
         &Event::info("render", "shots planned")
             .with("scenes", project.scenes.len().to_string())
@@ -2013,10 +2042,13 @@ fn plan_cuts(
             .with(
                 "to_bubbles",
                 shots.iter().filter(|s| s.bubble).count().to_string(),
-            ),
+            )
+            .with("impact", count_energy(SceneEnergy::Impact))
+            .with("calm", count_energy(SceneEnergy::Calm))
+            .with("system", count_energy(SceneEnergy::System)),
     );
     Some(Cuts {
-        kinds: transition::plan(&said),
+        kinds: transition::plan_with_energy(&said_with_energy),
         occurrences: occurrences.to_vec(),
         shots,
         living,
@@ -2028,21 +2060,23 @@ fn plan_cuts(
 /// read once whatever scene it is in and however often the film is rendered.
 pub const BUBBLE_CACHE_DIR: [&str; 2] = ["cache", "bubbles"];
 
-/// What the readings were made with: the model and the window layout. A
-/// different finder reads again rather than trusting these.
-const BUBBLE_FINDER: &str = "clip-b32q-w34-sal-2";
+/// What the readings were made with: the model, the window layout, and the
+/// whole-picture visual mood classifier. A different finder reads again rather
+/// than trusting these.
+const BUBBLE_FINDER: &str = "clip-b32q-w34-sal-mood-3";
 
-/// Each scene's thought-bubble reading (D-223), from the cache or from one
-/// call to the kit for every picture not read before. `None` for a scene
-/// whose picture was not read — no kit, no image model, no measured size —
-/// which keeps its ordinary move. A failure is logged and costs the bubble
-/// moves, never the render.
+/// Each scene's thought-bubble reading (D-223) and visual mood, from the cache
+/// or from sharded calls to the kit for every picture not read before. `None`
+/// for a scene whose picture was not read — no kit, no image model, no
+/// measured size — which keeps its ordinary move. A failure is logged and
+/// costs the bubble moves, never the render.
 fn bubble_readings(
     project: &Project,
     image_hashes: &ImageHashes,
     tools: &Tools,
     cancel: &Cancel,
     log: &dyn Diagnostics,
+    on_event: &(dyn Fn(FilmEvent) + Sync),
 ) -> Vec<Option<spoonstill_core::bubble::Reading>> {
     use spoonstill_core::bubble::Reading;
     let mut folder = project.root.join(STATE_DIR);
@@ -2099,7 +2133,15 @@ fn bubble_readings(
         return readings;
     };
     let started = std::time::Instant::now();
-    let fresh = match kit.bubbles(tools.ffmpeg(), &wanted, cancel) {
+    let what = "Reading pictures for camera";
+    on_event(FilmEvent::Preparing {
+        what,
+        done: 0,
+        total: wanted.len(),
+    });
+    let fresh = match kit.bubbles_with_progress(tools.ffmpeg(), &wanted, cancel, &|done, total| {
+        on_event(FilmEvent::Preparing { what, done, total });
+    }) {
         Ok(fresh) => fresh,
         Err(error) => {
             log.record(
@@ -2155,6 +2197,7 @@ fn depth_maps(
     tools: &Tools,
     cancel: &Cancel,
     log: &dyn Diagnostics,
+    on_event: &(dyn Fn(FilmEvent) + Sync),
 ) -> Vec<Option<PathBuf>> {
     let mut folder = project.root.join(STATE_DIR);
     for part in DEPTH_CACHE_DIR {
@@ -2198,10 +2241,18 @@ fn depth_maps(
             ),
             Some(kit) => {
                 let started = std::time::Instant::now();
+                let what = "Measuring depth for living pictures";
+                on_event(FilmEvent::Preparing {
+                    what,
+                    done: 0,
+                    total: wanted.len(),
+                });
                 let ready = std::fs::create_dir_all(&folder).map_err(|e| e.to_string());
                 match ready.and_then(|()| {
-                    kit.depth(tools.ffmpeg(), &wanted, cancel)
-                        .map_err(|e| e.to_string())
+                    kit.depth_with_progress(tools.ffmpeg(), &wanted, cancel, &|done, total| {
+                        on_event(FilmEvent::Preparing { what, done, total });
+                    })
+                    .map_err(|e| e.to_string())
                 }) {
                     Ok(read) => log.record(
                         &Event::info("render", "depth read")
@@ -4911,20 +4962,15 @@ mod tests {
         use spoonstill_media::probe::{ProbeResult, Stream, StreamKind};
 
         fn plan_of(frames: u32) -> Plan {
+            let mut request = SceneRequest::new(
+                PathBuf::from("001.jpg"),
+                PathBuf::from("001.wav"),
+                PathBuf::from("seg.mp4"),
+                output(),
+            );
+            request.project_id = "p".to_owned();
             Plan {
-                request: SceneRequest {
-                    image: PathBuf::from("001.jpg"),
-                    audio: PathBuf::from("001.wav"),
-                    out: PathBuf::from("seg.mp4"),
-                    output: output(),
-                    motion: None,
-                    project_id: "p".to_owned(),
-                    scene_index: 0,
-                    encode: EncodeSettings::default(),
-                    subtitles: None,
-                    transition: None,
-                    living: None,
-                },
+                request,
                 frames,
                 captions: Vec::new(),
             }

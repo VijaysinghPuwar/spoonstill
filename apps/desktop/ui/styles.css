@@ -1129,6 +1129,7 @@ button.small { padding: 3px 9px; font-size: 11px; }
 
 .progress { height: 4px; background: var(--line); border-radius: 3px; overflow: hidden; margin-bottom: 10px; }
 .bar { height: 100%; width: 0; background: var(--accent); transition: width 0.2s; }
+.bar.preparing { background: var(--accent-line); }
 
 /* The film's order, not the workers'. Every scene is present from the start
    and its row updates in place, so a pool that finishes 003 before 002 cannot
@@ -1395,13 +1396,20 @@ button.small { padding: 3px 9px; font-size: 11px; }
   overflow-y: auto;
 }
 
-/* The frame is 16:9 and must never overflow its column — it is a picture, and
-   a picture that pushes the window wider is the D-101 defect in another form. */
+/* The canvas sits inside a plain block rather than directly as a column flex
+   item — in WebKit Flexbox, `max-height` on a `<canvas>` flex item clamps its
+   main-axis height without scaling its cross-axis width — and keeps whatever
+   shape Rust drew (`640x360`, `360x640`, `360x360`) without `aspect-ratio: 16/9`. */
+.preview-frame {
+  display: block;
+}
+
 #theme-canvas {
-  width: 100%;
+  width: auto;
   height: auto;
   max-width: 100%;
-  aspect-ratio: 16 / 9;
+  max-height: 50vh;
+  margin: 0 auto;
   border-radius: 8px;
   border: 1px solid var(--line);
   background: var(--grid);
@@ -1422,7 +1430,7 @@ button.small { padding: 3px 9px; font-size: 11px; }
   .subs-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; overflow-y: auto; }
   .subs-body > .voices { border-right: 0; border-bottom: 1px solid var(--line); }
   .preview-side { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
-  #theme-canvas { flex: 1 1 300px; width: auto; max-width: 420px; }
+  .preview-frame { flex: 1 1 300px; max-width: 420px; }
   .preview-tools { flex: 1 1 240px; }
 }
 

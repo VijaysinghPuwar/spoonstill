@@ -24,6 +24,7 @@
 //! Pure. The FFmpeg text is built here, like the camera's, so what a segment
 //! is asked to draw is fixed by its inputs and pinned by tests.
 
+use crate::bubble::SceneEnergy;
 use crate::hash::fnv1a_fields;
 
 /// Which way a whip travels. Left means the pictures move towards the left
@@ -265,9 +266,21 @@ fn words(text: &str) -> Vec<String> {
 /// says time has passed dips to black or dissolves.
 #[must_use]
 pub fn plan(scenes: &[(&str, u64)]) -> Vec<Transition> {
+    let neutral: Vec<(&str, SceneEnergy, u64)> = scenes
+        .iter()
+        .map(|(text, seed)| (*text, SceneEnergy::Normal, *seed))
+        .collect();
+    plan_with_energy(&neutral)
+}
+
+/// [`plan`], also shaded by each scene's visual and spoken [`SceneEnergy`]:
+/// action impacts favour hard punches and whips over cross-fades, calm scenes
+/// favour dissolves over whips, and system panels avoid unprompted whip blurs.
+#[must_use]
+pub fn plan_with_energy(scenes: &[(&str, SceneEnergy, u64)]) -> Vec<Transition> {
     let mut history: Vec<Kind> = Vec::new();
     let mut planned = Vec::with_capacity(scenes.len());
-    for (index, (text, seed)) in scenes.iter().enumerate() {
+    for (index, (text, energy, seed)) in scenes.iter().enumerate() {
         if index == 0 {
             planned.push(Transition::FadeIn);
             continue;
@@ -284,12 +297,35 @@ pub fn plan(scenes: &[(&str, u64)]) -> Vec<Transition> {
                 }
             }
         };
-        if has(&TIME) || TIME_PHRASES.iter().any(|p| lower.contains(p)) {
+        let time_skip = has(&TIME) || TIME_PHRASES.iter().any(|p| lower.contains(p));
+        let moving = has(&MOTION);
+        if time_skip {
             set(Kind::DipBlack, &|_| 8.0);
             set(Kind::Dissolve, &|w| w * 2.0);
         }
-        if has(&MOTION) {
+        if moving {
             set(Kind::Whip, &|w| w * 2.5);
+        }
+        if !time_skip {
+            match energy {
+                SceneEnergy::Impact => {
+                    set(Kind::Punch, &|w| w * 1.4);
+                    set(Kind::Whip, &|w| w * 1.6);
+                    set(Kind::Dissolve, &|w| w * 0.35);
+                }
+                SceneEnergy::Calm => {
+                    set(Kind::Dissolve, &|w| w * 1.8);
+                    if !moving {
+                        set(Kind::Whip, &|w| w * 0.5);
+                    }
+                }
+                SceneEnergy::System => {
+                    if !moving {
+                        set(Kind::Whip, &|w| w * 0.4);
+                    }
+                }
+                SceneEnergy::Normal => {}
+            }
         }
         let last = history.last().copied();
         let punches = history
@@ -478,6 +514,41 @@ mod tests {
         assert_eq!(
             held_frame(2, "scale=1:1", 8, 30, "old"),
             "[2:v]scale=1:1,loop=loop=8:size=1:start=0,setpts=N/(30*TB)[old];"
+        );
+    }
+
+    #[test]
+    fn visual_energy_steers_cuts_between_hard_impacts_and_soft_dissolves() {
+        let run = |energy: SceneEnergy| {
+            let scenes: Vec<(&str, SceneEnergy, u64)> = (0..400u64)
+                .map(|i| ("A quiet line.", energy, i.wrapping_mul(1_000_003) ^ 0x5A5A))
+                .collect();
+            plan_with_energy(&scenes)
+        };
+        let impact = run(SceneEnergy::Impact);
+        let calm = run(SceneEnergy::Calm);
+
+        let impact_dissolves = impact
+            .iter()
+            .filter(|t| **t == Transition::Dissolve)
+            .count();
+        let calm_dissolves = calm.iter().filter(|t| **t == Transition::Dissolve).count();
+        assert!(
+            calm_dissolves > impact_dissolves * 3,
+            "calm dissolves ({calm_dissolves}) should far exceed impact dissolves ({impact_dissolves})"
+        );
+
+        let impact_whips = impact
+            .iter()
+            .filter(|t| matches!(t, Transition::Whip(_)))
+            .count();
+        let calm_whips = calm
+            .iter()
+            .filter(|t| matches!(t, Transition::Whip(_)))
+            .count();
+        assert!(
+            impact_whips > calm_whips * 2,
+            "impact whips ({impact_whips}) should clearly exceed calm whips ({calm_whips})"
         );
     }
 }

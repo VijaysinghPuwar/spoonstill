@@ -79,6 +79,15 @@ const DEVA_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSansDevanagari-Bold
 /// `.notdef` box, and [`undrawable`] stays true for every theme at once.
 const HEAVY: &[u8] = include_bytes!("../assets/fonts/Montserrat-ExtraBold.ttf");
 
+/// Genre display faces — Fraunces (SemiBold Soft and Black Soft), Bebas Neue,
+/// and Orbitron — all SIL Open Font License 1.1, each placed in front of Inter
+/// and Noto Sans Devanagari so every character Inter or Noto can draw stays
+/// covered.
+const FRAUNCES_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Fraunces-SemiBoldSoft.ttf");
+const FRAUNCES_BLACK: &[u8] = include_bytes!("../assets/fonts/Fraunces-BlackSoft.ttf");
+const BEBAS_NEUE: &[u8] = include_bytes!("../assets/fonts/BebasNeue.ttf");
+const ORBITRON: &[u8] = include_bytes!("../assets/fonts/Orbitron.ttf");
+
 /// Smallest the type may be shrunk to when a cue will not fit in
 /// [`ThemeStyle::max_lines`], as a fraction of the theme's own size.
 ///
@@ -528,28 +537,65 @@ impl Face {
 /// change, so each stack is parsed at most once.
 fn faces(weight: Weight) -> &'static [Face] {
     use std::sync::OnceLock;
-    static FACES: [OnceLock<Vec<Face>>; 4] = [
+    static FACES: [OnceLock<Vec<Face>>; 8] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
     ];
 
-    let (slot, latin, devanagari) = match weight {
-        Weight::Regular => (&FACES[0], REGULAR, DEVA_REGULAR),
-        Weight::SemiBold => (&FACES[1], SEMIBOLD, DEVA_SEMIBOLD),
-        Weight::Bold => (&FACES[2], BOLD, DEVA_BOLD),
-        Weight::Heavy => {
-            return FACES[3].get_or_init(|| {
-                vec![
-                    Face::parse(HEAVY, false),
-                    Face::parse(BOLD, false),
-                    Face::parse(DEVA_BOLD, true),
-                ]
-            });
+    match weight {
+        Weight::Regular => FACES[0]
+            .get_or_init(|| vec![Face::parse(REGULAR, false), Face::parse(DEVA_REGULAR, true)]),
+        Weight::SemiBold => FACES[1].get_or_init(|| {
+            vec![
+                Face::parse(SEMIBOLD, false),
+                Face::parse(DEVA_SEMIBOLD, true),
+            ]
+        }),
+        Weight::Bold => {
+            FACES[2].get_or_init(|| vec![Face::parse(BOLD, false), Face::parse(DEVA_BOLD, true)])
         }
-    };
-    slot.get_or_init(|| vec![Face::parse(latin, false), Face::parse(devanagari, true)])
+        Weight::Heavy => FACES[3].get_or_init(|| {
+            vec![
+                Face::parse(HEAVY, false),
+                Face::parse(BOLD, false),
+                Face::parse(DEVA_BOLD, true),
+            ]
+        }),
+        Weight::Serif => FACES[4].get_or_init(|| {
+            vec![
+                Face::parse(FRAUNCES_SEMIBOLD, false),
+                Face::parse(SEMIBOLD, false),
+                Face::parse(DEVA_SEMIBOLD, true),
+            ]
+        }),
+        Weight::SerifBlack => FACES[5].get_or_init(|| {
+            vec![
+                Face::parse(FRAUNCES_BLACK, false),
+                Face::parse(BOLD, false),
+                Face::parse(DEVA_BOLD, true),
+            ]
+        }),
+        Weight::Condensed => FACES[6].get_or_init(|| {
+            vec![
+                Face::parse(BEBAS_NEUE, false),
+                Face::parse(BOLD, false),
+                Face::parse(DEVA_BOLD, true),
+            ]
+        }),
+        Weight::Tech => FACES[7].get_or_init(|| {
+            vec![
+                Face::parse(ORBITRON, false),
+                Face::parse(SEMIBOLD, false),
+                Face::parse(DEVA_SEMIBOLD, true),
+            ]
+        }),
+    }
 }
 
 /// Every character in `text` that no bundled face can draw (D-157).
@@ -609,6 +655,8 @@ type ShapedRuns =
 /// Keyed by `(char, px)` because the shrink loop changes `px`.
 struct Fonts {
     faces: &'static [Face],
+    /// Extra tracking between adjacent unshaped glyphs, as a share of `px`.
+    tracking: f32,
     advance: std::cell::RefCell<std::collections::HashMap<(usize, char, u32), f32>>,
     kern: std::cell::RefCell<std::collections::HashMap<(usize, char, char, u32), f32>>,
     /// Shaped runs, keyed by face and text. Not by size — see [`Placed`].
@@ -622,9 +670,23 @@ struct Run {
 }
 
 impl Fonts {
+    #[cfg(test)]
     fn for_weight(weight: Weight) -> Fonts {
+        Self::with_tracking(weight, 0.0)
+    }
+
+    fn for_style(style: &ThemeStyle) -> Fonts {
+        Self::with_tracking(style.weight, style.tracking as f32)
+    }
+
+    fn with_tracking(weight: Weight, tracking: f32) -> Fonts {
         Fonts {
             faces: faces(weight),
+            tracking: if tracking.is_finite() && tracking > 0.0 {
+                tracking
+            } else {
+                0.0
+            },
             advance: std::cell::RefCell::new(std::collections::HashMap::new()),
             kern: std::cell::RefCell::new(std::collections::HashMap::new()),
             shaped: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -735,11 +797,19 @@ impl Fonts {
                 .map(|g| g.x_advance * scale)
                 .sum();
         }
+        let step = if self.tracking > 0.0 {
+            self.tracking * px
+        } else {
+            0.0
+        };
         let mut width = 0.0;
         let mut previous: Option<char> = None;
         for ch in text.chars() {
             if let Some(p) = previous {
                 width += self.kern_between(run.face, p, ch, px);
+                if step > 0.0 {
+                    width += step;
+                }
             }
             width += self.advance_of(run.face, ch, px);
             previous = Some(ch);
@@ -870,9 +940,16 @@ pub fn render_cue(
     output: OutputSpec,
 ) -> CaptionImage {
     let style = theme.style();
+    let upper;
+    let text = if style.uppercase {
+        upper = text.to_uppercase();
+        &upper
+    } else {
+        text
+    };
     let frame_w = output.width();
     let frame_h = output.height();
-    let fonts = Fonts::for_weight(style.weight);
+    let fonts = Fonts::for_style(&style);
 
     let limit = (style.max_width * f64::from(frame_w)) as f32;
 
@@ -1015,7 +1092,7 @@ pub fn render_words(
     // newest word; a boxed one sets the word being said on a box.
     let reveal = highlight.is_some_and(|h| h.reveal);
     let boxed = highlight.and_then(|h| h.boxed);
-    let fonts = Fonts::for_weight(style.weight);
+    let fonts = Fonts::for_style(&style);
     let frame_w = f64::from(output.width());
     let frame_h = f64::from(output.height());
     let scale = if scale.is_finite() {
@@ -1025,10 +1102,18 @@ pub fn render_words(
     };
 
     let measure = |word: &str, px: f64| f64::from(fonts.measure(word, px as f32));
+    let space_of = |px: f64| -> f64 {
+        let raw = measure(" ", px);
+        if fonts.tracking > 0.0 {
+            raw.max(0.38 * px) + 2.0 * f64::from(fonts.tracking) * px
+        } else {
+            raw
+        }
+    };
     #[allow(clippy::cast_precision_loss)]
     let gaps = words.len().saturating_sub(1) as f64;
     let plain_width = |px: f64| -> f64 {
-        words.iter().map(|w| measure(w, px)).sum::<f64>() + measure(" ", px) * gaps
+        words.iter().map(|w| measure(w, px)).sum::<f64>() + space_of(px) * gaps
     };
     // Fitted once for the cue, with its widest word lit, so lighting another
     // never makes the rest shrink.
@@ -1073,7 +1158,7 @@ pub fn render_words(
         .enumerate()
         .map(|(i, w)| measure(w, size_of(i)))
         .sum::<f64>()
-        + measure(" ", px) * gaps;
+        + space_of(px) * gaps;
     let canvas_w = text_w.ceil().max(1.0) as usize + 2 * bleed + shadow_off;
     let canvas_h = f64::from(ascent + descent).ceil().max(1.0) as usize + 2 * bleed + shadow_off;
     let baseline = bleed as f32 + ascent;
@@ -1084,7 +1169,7 @@ pub fn render_words(
     let mut all = Mask::new(canvas_w, canvas_h);
     let mut plain = Mask::new(canvas_w, canvas_h);
     let mut lit = Mask::new(canvas_w, canvas_h);
-    let space = measure(" ", px) as f32;
+    let space = space_of(px) as f32;
     let mut pen = bleed as f32;
     // Where the word being said was drawn, for its box: left edge, width, size.
     let mut said: Option<(f32, f32, f32)> = None;
@@ -1207,9 +1292,18 @@ fn lay(fonts: &Fonts, glyphs: &mut Mask, line: &str, px: f32, mut pen: f32, base
             continue;
         }
 
+        let step = if fonts.tracking > 0.0 {
+            fonts.tracking * px
+        } else {
+            0.0
+        };
+        let mut in_run = false;
         for ch in text.chars() {
             if let Some(p) = previous {
                 pen += fonts.kern_between(run.face, p, ch, px);
+                if in_run && step > 0.0 {
+                    pen += step;
+                }
             }
             let (m, bitmap) = face.outlines.rasterize(ch, px);
             // fontdue hands back a bitmap positioned by `xmin` from the pen
@@ -1220,6 +1314,7 @@ fn lay(fonts: &Fonts, glyphs: &mut Mask, line: &str, px: f32, mut pen: f32, base
             blit(glyphs, &m, &bitmap, gx, gy);
             pen += m.advance_width;
             previous = Some(ch);
+            in_run = true;
         }
     }
 }
@@ -1327,6 +1422,32 @@ fn draw(
     }
     if let Some(plate) = &plate {
         plate.paint(&mut canvas, style.backdrop_fill);
+        let border_px = (style.backdrop_border_width * f64::from(px))
+            .round()
+            .max(0.0) as f32;
+        if style.backdrop == Backdrop::Fitted
+            && style.backdrop_border.is_visible()
+            && border_px >= 1.0
+        {
+            let inner_w = (box_w as f32 - 2.0 * border_px).max(0.0);
+            let inner_h = (box_h as f32 - 2.0 * border_px).max(0.0);
+            let inner = rounded_rect(
+                canvas_w,
+                canvas_h,
+                box_x as f32 + border_px,
+                box_y as f32 + border_px,
+                inner_w,
+                inner_h,
+                (radius - border_px).max(0.0),
+            );
+            let mut ring = Mask::new(canvas_w, canvas_h);
+            for (dst, (&outer_a, &inner_a)) in
+                ring.a.iter_mut().zip(plate.a.iter().zip(inner.a.iter()))
+            {
+                *dst = outer_a.saturating_sub(inner_a);
+            }
+            ring.paint(&mut canvas, style.backdrop_border);
+        }
     }
     if style.outline.is_visible() && outline_r > 0 {
         glyphs.dilate(outline_r).paint(&mut canvas, style.outline);
@@ -2336,7 +2457,7 @@ mod tests {
         // OFL names separately from the licence body. A second family was
         // added by D-157, and the point of the loop is that a third cannot be
         // added without its licence following it.
-        let families: [(&str, &str, &[&str]); 3] = [
+        let families: [(&str, &str, &[&str]); 6] = [
             (
                 "LICENSE-Inter.txt",
                 "Copyright 2020 The Inter Project Authors",
@@ -2355,6 +2476,21 @@ mod tests {
                 "LICENSE-Montserrat.txt",
                 "Copyright 2024 The Montserrat.Git Project Authors",
                 &["Montserrat-ExtraBold.ttf"],
+            ),
+            (
+                "LICENSE-Fraunces.txt",
+                "Copyright 2018 The Fraunces Project Authors",
+                &["Fraunces-SemiBoldSoft.ttf", "Fraunces-BlackSoft.ttf"],
+            ),
+            (
+                "LICENSE-BebasNeue.txt",
+                "Copyright © 2010 by Dharma Type.",
+                &["BebasNeue.ttf"],
+            ),
+            (
+                "LICENSE-Orbitron.txt",
+                "Copyright 2018 The Orbitron Project Authors",
+                &["Orbitron.ttf"],
             ),
         ];
         for (licence, copyright, weights) in families {
@@ -2377,5 +2513,123 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn new_genre_themes_draw_in_their_faces_and_fall_back_cleanly() {
+        let inter = Fonts::for_weight(Weight::SemiBold);
+        for (theme, expected_weight) in [
+            (SubtitleTheme::Stranger, Weight::SerifBlack),
+            (SubtitleTheme::Storybook, Weight::Serif),
+            (SubtitleTheme::Cinematic, Weight::Condensed),
+            (SubtitleTheme::System, Weight::Tech),
+        ] {
+            assert_eq!(theme.style().weight, expected_weight, "{theme}");
+            let fonts = Fonts::for_weight(expected_weight);
+            assert_eq!(
+                fonts.face_for('A'),
+                0,
+                "{theme}: Latin capitals use primary face"
+            );
+            for ch in (0x20u32..0x3000).filter_map(char::from_u32) {
+                if !inter.faces[0].has(ch) {
+                    continue;
+                }
+                let face = fonts.face_for(ch);
+                assert!(
+                    fonts.faces[face].has(ch),
+                    "{theme}: {ch:?} is Inter's and fell to a box"
+                );
+            }
+            assert!(
+                fonts.faces[fonts.face_for('न')].has('न'),
+                "{theme}: Devanagari fell to a box"
+            );
+            let image = render_cue(
+                "System Alert — λόγος — नमस्ते",
+                theme,
+                Placement::Bottom,
+                out(),
+            );
+            assert!(
+                image.canvas.bytes().chunks_exact(4).any(|p| p[3] > 0),
+                "{theme} drew nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn tracking_widens_unshaped_runs_without_breaking_shaped_devanagari() {
+        let plain = Fonts::with_tracking(Weight::Tech, 0.0);
+        let tracked = Fonts::with_tracking(Weight::Tech, 0.12);
+        let latin_plain = plain.measure("SYSTEM ONLINE", 48.0);
+        let latin_tracked = tracked.measure("SYSTEM ONLINE", 48.0);
+        assert!(
+            latin_tracked > latin_plain + 50.0,
+            "tracking did not widen Latin capitals: {latin_tracked} vs {latin_plain}"
+        );
+        // Shaped Devanagari words must never have tracking inserted between
+        // conjuncts or matras, which would break the headline bar.
+        let hindi_plain = plain.measure("नमस्ते", 48.0);
+        let hindi_tracked = tracked.measure("नमस्ते", 48.0);
+        assert!(
+            (hindi_tracked - hindi_plain).abs() < 1e-4,
+            "tracking altered shaped Devanagari width: {hindi_tracked} vs {hindi_plain}"
+        );
+
+        // Word-timed cues with tracking (`Cinematic`) must widen inter-word
+        // spaces alongside inter-letter spaces so words do not run together.
+        let one = render_words(
+            &["THEBLASTWAVE".to_owned()],
+            None,
+            1.0,
+            SubtitleTheme::Cinematic,
+            Placement::Bottom,
+            out(),
+        );
+        let three = render_words(
+            &["THE".to_owned(), "BLAST".to_owned(), "WAVE".to_owned()],
+            None,
+            1.0,
+            SubtitleTheme::Cinematic,
+            Placement::Bottom,
+            out(),
+        );
+        assert!(
+            three.canvas.width() > one.canvas.width() + 65,
+            "tracked word gaps collapsed into inter-letter spacing: {} vs {}",
+            three.canvas.width(),
+            one.canvas.width()
+        );
+    }
+
+    #[test]
+    fn the_system_theme_draws_a_cyan_border_around_its_plate() {
+        let image = render_cue(
+            "Level up: strength awakened.",
+            SubtitleTheme::System,
+            Placement::Bottom,
+            out(),
+        );
+        let cyan_border = image
+            .canvas
+            .bytes()
+            .chunks_exact(4)
+            .filter(|p| p[3] > 200 && p[0] < 40 && p[1] > 180 && p[2] > 230)
+            .count();
+        let navy_plate = image
+            .canvas
+            .bytes()
+            .chunks_exact(4)
+            .filter(|p| p[3] > 180 && p[0] < 30 && p[1] < 50 && p[2] > 35 && p[2] < 100)
+            .count();
+        assert!(
+            cyan_border > 800,
+            "System HUD cyan border missing: only {cyan_border} pixels"
+        );
+        assert!(
+            navy_plate > 4000,
+            "System HUD navy plate missing: only {navy_plate} pixels"
+        );
     }
 }

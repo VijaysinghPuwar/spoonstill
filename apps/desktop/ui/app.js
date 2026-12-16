@@ -138,6 +138,27 @@ function show(which) {
 
 function setStatus(text) { el("status").textContent = text || ""; }
 
+// Native <button>-matching keyboard activation for non-button controls inside
+// list rows that also carry a separate action button (`Forget`, `▶`).
+function bindActivate(node, run) {
+  node.setAttribute("role", "button");
+  node.tabIndex = 0;
+  node.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      run();
+    } else if (event.key === " ") {
+      event.preventDefault();
+    }
+  });
+  node.addEventListener("keyup", (event) => {
+    if (event.key === " ") {
+      event.preventDefault();
+      run();
+    }
+  });
+}
+
 // The provider the Voice screen shows and the next render speaks with: this
 // window's choice, else the project's own (D-220).
 function activeProvider() {
@@ -186,6 +207,57 @@ function drawSpeed() {
 // (thought bubbles, living pictures). Asked once a session unless the
 // operator chose "On this computer" themselves.
 let kitOffered = false;
+let kitDialogReturn = null;
+let silentDialogReturn = null;
+
+function closeKitDialog() {
+  if (!el("kit-dialog").hidden && el("kit-later").disabled) return;
+  el("kit-dialog").hidden = true;
+  kitDialogReturn?.focus?.();
+  kitDialogReturn = null;
+}
+
+function closeSilentDialog() {
+  el("silent-dialog").hidden = true;
+  silentDialogReturn?.focus?.();
+  silentDialogReturn = null;
+}
+
+function auxDialogKeys(event) {
+  for (const [dialogId, closeFn] of [
+    ["kit-dialog", closeKitDialog],
+    ["silent-dialog", closeSilentDialog],
+  ]) {
+    const dialog = el(dialogId);
+    if (dialog.hidden) continue;
+    event.stopPropagation();
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeFn();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const stops = [...dialog.querySelectorAll("button")].filter((b) => !b.hidden && !b.disabled);
+    if (stops.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = stops[0];
+    const last = stops[stops.length - 1];
+    const at = document.activeElement;
+    if (!stops.includes(at)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    } else if (event.shiftKey && at === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && at === last) {
+      event.preventDefault();
+      first.focus();
+    }
+    return;
+  }
+}
 
 async function offerKit(chosen) {
   if (!el("kit-dialog").hidden) return;
@@ -214,7 +286,9 @@ async function offerKit(chosen) {
   el("kit-install").disabled = false;
   el("kit-install").textContent = kit.ready ? "Update" : "Install";
   el("kit-later").disabled = false;
+  kitDialogReturn = document.activeElement;
   el("kit-dialog").hidden = false;
+  el("kit-box").focus();
 }
 
 async function installKit() {
@@ -227,7 +301,8 @@ async function installKit() {
     "Downloading and setting up. This can take a few minutes — leave this window open.";
   try {
     await invoke("install_tool", { tool: "kokoro" });
-    el("kit-dialog").hidden = true;
+    el("kit-later").disabled = false;
+    closeKitDialog();
     setStatus("The voices on this computer are installed.");
     voicesLoaded = false;
     if (!el("pane-voice").hidden) await loadVoices();
@@ -270,7 +345,10 @@ async function loadHome() {
     li.children[3].title = "Take this off the list. The folder is not touched.";
     li.title = entry.path;
 
-    if (entry.exists) li.addEventListener("click", () => load(entry.path));
+    if (entry.exists) {
+      li.addEventListener("click", () => load(entry.path));
+      bindActivate(li.children[0], () => load(entry.path));
+    }
     li.children[3].addEventListener("click", async (event) => {
       event.stopPropagation();
       try {
@@ -1783,11 +1861,13 @@ function drawVoices() {
     li.classList.toggle("named", named);
     if (named) li.children[5].textContent = "";
     li.children[6].title = "Hear this voice";
-    li.setAttribute("aria-selected", String(isCurrent));
+    li.children[6].setAttribute("aria-label", `Hear ${voiceName(voice)}`);
     li.title = isCurrent
       ? (voiceState?.detail ?? "")
       : `Use ${voiceName(voice)} for the next render`;
 
+    li.children[0].dataset.voiceId = voice.id;
+    bindActivate(li.children[0], () => chooseVoice(voice.id, true));
     li.addEventListener("click", () => chooseVoice(voice.id));
     li.children[6].addEventListener("click", (event) => {
       event.stopPropagation();
@@ -1801,12 +1881,15 @@ function drawVoices() {
   if (marked) marked.scrollIntoView({ block: "nearest" });
 }
 
-async function chooseVoice(id) {
+async function chooseVoice(id, fromKeyboard = false) {
   chosenVoice = id || null;
   rememberChoices();
   await refreshVoice();
   drawVoiceChoice();
   drawVoices();
+  if (fromKeyboard && id) {
+    el("voice-rows").querySelector(`[data-voice-id="${CSS.escape(id)}"]`)?.focus();
+  }
   // The voice is one of the things that can block Render, so choosing one has
   // to release it — and clearing one has to put it back (D-167).
   updateRender();
@@ -2323,11 +2406,13 @@ async function render() {
     if (found) {
       use.textContent = `Use “${found.folder}”`;
       use.onclick = () => {
-        el("silent-dialog").hidden = true;
+        closeSilentDialog();
         guard(addMedia(found.files));
       };
     }
+    silentDialogReturn = document.activeElement;
     el("silent-dialog").hidden = false;
+    el("silent-box").focus();
     return;
   }
   silentAgreed = false;
@@ -2351,6 +2436,7 @@ async function render() {
   el("reveal-2").hidden = true;
   buildLive();
   el("live-note").textContent = "";
+  el("bar").classList.remove("preparing");
   el("bar").style.width = "0";
   // Named the way the rail names it, not by its id (D-220).
   el("r-voice").textContent = voiceState
@@ -2424,8 +2510,22 @@ async function render() {
       note(said, false);
       return;
     }
+    if (event.kind === "preparing") {
+      const what = String(event.what || "preparing");
+      const label = what.charAt(0).toUpperCase() + what.slice(1);
+      if (event.done === 0) note(what);
+      if (done === 0 && event.total > 0) {
+        el("bar").classList.add("preparing");
+        el("bar").style.width = `${Math.min(100, (event.done / event.total) * 100)}%`;
+      }
+      el("progress-line").textContent = event.total > 0
+        ? `${label} \u2014 ${event.done} of ${event.total}`
+        : `${label}\u2026`;
+      return;
+    }
     if (event.kind === "joining") {
       note(`joining ${event.segments} scenes`);
+      el("bar").classList.remove("preparing");
       el("progress-line").textContent = "Joining…";
       return;
     }
@@ -2440,6 +2540,7 @@ async function render() {
         frames: event.frames,
         reused: event.reused,
       });
+      el("bar").classList.remove("preparing");
       el("bar").style.width = `${(done / project.scenes.length) * 100}%`;
       drawLine();
     } else if (event.kind === "failed") {
@@ -2492,6 +2593,7 @@ async function render() {
       },
       onProgress: progress,
     });
+    el("bar").classList.remove("preparing");
     el("bar").style.width = "100%";
     el("progress-line").textContent =
       `Done — ${film.scenes} scenes, ${film.duration.toFixed(1)}s, ` +
@@ -2506,6 +2608,7 @@ async function render() {
     el("reveal-2").hidden = false;
     setStatus(film.path);
   } catch (error) {
+    el("bar").classList.remove("preparing");
     el("progress-line").textContent = String(error);
     note(String(error), true);
     setStatus("Stopped. The film file was not written.");
@@ -3397,6 +3500,7 @@ el("update-install").addEventListener("click", () => guard(installAppUpdate()));
 el("update-later").addEventListener("click", () => guard(laterAppUpdate()));
 el("update-get").addEventListener("click", () => guard(invoke("open_releases")));
 document.addEventListener("keydown", updateDialogKeys, true);
+document.addEventListener("keydown", auxDialogKeys, true);
 el("chapter-text").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
     event.preventDefault();
@@ -3439,15 +3543,15 @@ el("out-living").addEventListener("change", () => {
   chosenLiving = el("out-living").checked;
   rememberChoices();
 });
-el("kit-later").addEventListener("click", () => { el("kit-dialog").hidden = true; });
+el("kit-later").addEventListener("click", closeKitDialog);
 el("kit-install").addEventListener("click", () => guard(installKit()));
 el("silent-render").addEventListener("click", () => {
-  el("silent-dialog").hidden = true;
+  closeSilentDialog();
   silentAgreed = true;
   guard(render());
 });
 el("silent-text").addEventListener("click", () => {
-  el("silent-dialog").hidden = true;
+  closeSilentDialog();
   tab("scenes");
   guard(chooseMedia("text"));
 });
@@ -3510,7 +3614,7 @@ const subtitlesOn = () =>
 const effectiveTheme = () =>
   chosenTheme || (project && project.subtitle_theme) || "classic";
 
-function drawThemes() {
+function drawThemes(focusOption) {
   if (!project) return;
   const on = subtitlesOn();
   const current = effectiveTheme();
@@ -3532,7 +3636,37 @@ function drawThemes() {
   const mine = chosenSubtitles !== null || chosenTheme !== null;
   el("subs-tag").textContent = mine ? "Your choice, this run" : "From project.yaml";
 
-  el("theme-rows").innerHTML = "";
+  const list = el("theme-rows");
+  list.innerHTML = "";
+  const optionIds = [null, ...themes.map((t) => t.id)];
+
+  const wireThemeRow = (row, id, index, selected) => {
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(selected));
+    row.tabIndex = 0;
+    row.dataset.themeOption = id ?? "";
+    row.addEventListener("click", () => chooseTheme(id));
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        chooseTheme(id, true);
+      } else if (event.key === " ") {
+        event.preventDefault();
+      } else if (event.key === "ArrowDown" && index + 1 < optionIds.length) {
+        event.preventDefault();
+        chooseTheme(optionIds[index + 1], true);
+      } else if (event.key === "ArrowUp" && index > 0) {
+        event.preventDefault();
+        chooseTheme(optionIds[index - 1], true);
+      }
+    });
+    row.addEventListener("keyup", (event) => {
+      if (event.key === " ") {
+        event.preventDefault();
+        chooseTheme(id, true);
+      }
+    });
+  };
 
   // "No subtitles" is a row in the same list, not a switch beside it. Off is a
   // real choice — and on this screen it is the *usual* one, since D-106 makes
@@ -3545,22 +3679,35 @@ function drawThemes() {
   none.querySelector(".t-desc").textContent =
     "Leave the picture alone. Nothing is burned in, and the film is the film you would get without this screen.";
   none.querySelector(".t-mark").textContent = on ? "" : "\u2713 Selected";
-  none.addEventListener("click", () => chooseTheme(null));
-  el("theme-rows").append(none);
+    wireThemeRow(none, null, 0, !on);
+  list.append(none);
 
-  for (const theme of themes) {
+  themes.forEach((theme, idx) => {
+    const selected = on && theme.id === current;
     const row = document.createElement("li");
-    row.className = on && theme.id === current ? "on" : "";
+    row.className = selected ? "on" : "";
     row.innerHTML = `<div class="t-name"></div><div class="t-desc"></div><span class="t-mark"></span>`;
     row.querySelector(".t-name").textContent = theme.id;
     row.querySelector(".t-desc").textContent = theme.description;
     // D-091 again: the row says which state it is in, rather than leaving a
-    // highlight to imply it — including the state where a theme is chosen but
-    // subtitles are switched off, which a highlight alone cannot express.
-    row.querySelector(".t-mark").textContent =
-      on && theme.id === current ? "\u2713 Selected" : theme.default ? "Default" : "";
-    row.addEventListener("click", () => chooseTheme(theme.id));
-    el("theme-rows").append(row);
+    // highlight to imply it — and marks the word-timed looks so an operator
+    // scanning nineteen themes sees which ones follow each spoken word.
+    row.querySelector(".t-mark").textContent = selected
+      ? "\u2713 Selected"
+      : theme.default
+        ? "Default"
+        : theme.wordTimed
+          ? "Word by word"
+          : "";
+    wireThemeRow(row, theme.id, idx + 1, selected);
+    list.append(row);
+  });
+
+  if (focusOption !== undefined) {
+    const key = focusOption ?? "";
+    const target = list.querySelector(`[data-theme-option="${CSS.escape(key)}"]`);
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "nearest" });
   }
   drawPreview();
 }
@@ -3575,7 +3722,7 @@ function chooseTheme(id) {
     chosenSubtitles = true;
     chosenTheme = id;
   }
-  drawThemes();
+  drawThemes(id);
   rememberChoices();
   updateRender();
 }
@@ -3624,6 +3771,7 @@ async function drawPreview() {
   const height = head.getUint32(4, true);
   canvas.width = width;
   canvas.height = height;
+  canvas.style.aspectRatio = `${width} / ${height}`;
 
   const pixels = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + 8, width * height * 4);
   canvas.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
