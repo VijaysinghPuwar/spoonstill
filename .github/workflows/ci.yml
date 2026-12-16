@@ -66,8 +66,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Every test binary runs, whatever the one before it did (D-229). A
+      # failure used to end the run there, so one red test hid every suite
+      # sorted after it: on Windows nothing from `karaoke` onwards ran for two
+      # releases' worth of commits, and nobody knew what else was broken.
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       # The window's script must *start*, not only parse (D-194). A handler
       # wired to a function an edit had removed shipped a window that opened
@@ -128,8 +132,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Every test binary runs, whatever the one before it did (D-229). A
+      # failure used to end the run there, so one red test hid every suite
+      # sorted after it: on Windows nothing from `karaoke` onwards ran for two
+      # releases' worth of commits, and nobody knew what else was broken.
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   # --- The installers, actually executed ------------------------------------
   #

@@ -1215,8 +1215,22 @@ gate_overlap_inner() {
 
   # Six scenes went in and six came out: an overlap that dropped one would
   # otherwise pass the ordering check above.
-  grep -q '6 scenes, 360 frames' "$WORK/overlap.log" || {
-    cat "$WORK/overlap.log"; echo "the film is not six two-second scenes"; return 1; }
+  #
+  # Counted against the scenes' own frames, not against a number written here
+  # (D-229). This said `360 frames`, which is six scenes of exactly two
+  # seconds, and how long the stand-in's two seconds of MP3 measure is the
+  # installed FFmpeg's reading of its padding: 2.000 s and 60 frames under
+  # 9.0, 2.022 s and 61 under 9.1. The runner's FFmpeg moved, nothing in this
+  # program did, and the gate was red for it.
+  local scenes_done frames_sum film_frames
+  scenes_done=$(grep -c 'done\]' "$WORK/overlap.log")
+  frames_sum=$(awk '/done\]/ { for (i = 2; i <= NF; i++) if ($i == "frames") sum += $(i - 1) }
+                   END { print sum + 0 }' "$WORK/overlap.log")
+  film_frames=$(sed -n 's/^ *6 scenes, \([0-9][0-9]*\) frames.*/\1/p' "$WORK/overlap.log")
+  [ "$scenes_done" = "6" ] && [ -n "$film_frames" ] && [ "$film_frames" = "$frames_sum" ] || {
+    cat "$WORK/overlap.log"
+    echo "the film is not its six scenes: $scenes_done done, $frames_sum frames between them, ${film_frames:-none} in the film"
+    return 1; }
 
   # And the overlap changes the timing and nothing else (D-077). A separate
   # copy, so this is a cold render rather than a cache hit, at a different pair
@@ -1473,6 +1487,27 @@ check "hardware encodes a different film and leaves every software segment reusa
 # On a machine with no `edge-tts` every render below fails after printing it,
 # and every assertion here still holds — the other half of D-020's bargain,
 # same as gate 7.
+# A voice the service offers today, asked of the product and not written here
+# (D-229).
+#
+# `still voices --use` checks a name against the live catalogue wherever there
+# is one, and this gate had spelled out `en-GB-RyanNeural` since D-168. Then
+# Microsoft withdrew that voice. The gate went red on every machine that has a
+# voice service and stayed green on the runner, which deliberately has none
+# (D-137) and so checks nothing: the failure was real, and visible only where
+# nobody was looking for it. That is D-134's afternoon, arrived.
+#
+# Asked under a home of its own, so the answer is the service's and never this
+# machine's settings. Where nothing can be asked the name given is handed back:
+# no catalogue means no check, and any well-formed name sets.
+offered_voice() { # locale, the name to use where there is nothing to ask
+  local home="$WORK/offered-home" name
+  mkdir -p "$home"
+  name=$(with_machine_state "$home" "$STILL" voices "$1" 2>/dev/null \
+    | awk -v want="^$1-[A-Za-z]+Neural\$" '$1 ~ want { print $1; exit }')
+  printf '%s' "${name:-$2}"
+}
+
 gate_voice_unchosen() {
   local proj="$WORK/unchosen"
   rm -rf "$proj"; mkdir -p "$proj"
@@ -1480,6 +1515,12 @@ gate_voice_unchosen() {
   cp fixtures/generated/port.jpg "$proj/002.jpg" || return 1
   printf 'Part four begins here.' > "$proj/001.txt"
   printf 'And this is the second scene.' > "$proj/002.txt"
+
+  # Three voices, of three countries so that none can be another.
+  local british australian american
+  british=$(offered_voice en-GB en-GB-RyanNeural)
+  australian=$(offered_voice en-AU en-AU-NatashaNeural)
+  american=$(offered_voice en-US en-US-GuyNeural)
 
   # A machine with no fallback voice of its own, because that is the machine
   # this half is about. The redirect below already carries the note that it
@@ -1521,8 +1562,8 @@ gate_voice_unchosen() {
   # rule and not whatever the machine running it happens to be set to.
   local fake="$WORK/unchosen-home" rc=0
   rm -rf "$fake"; mkdir -p "$fake"
-  with_machine_state "$fake" "$STILL" voices --use en-GB-RyanNeural >/dev/null 2>&1 || {
-    echo "could not set a fallback voice"; return 1; }
+  with_machine_state "$fake" "$STILL" voices --use "$british" >/dev/null 2>&1 || {
+    echo "could not set $british as the fallback voice"; return 1; }
   local state
   state="$(machine_state_dir "$fake")" || {
     echo "could not ask where this machine keeps its state"; return 1; }
@@ -1537,7 +1578,7 @@ gate_voice_unchosen() {
   # runner deliberately has no voice service (D-137), so the render fails, and
   # `runs.csv` carries no `voice=` row to find.
   if [ "$rc" -eq 0 ]; then
-    grep -q 'voice=en-GB-RyanNeural' \
+    grep -q "voice=$british" \
       "$state/runs.csv" || {
       echo "the fallback was not the voice that spoke"; return 1; }
   fi
@@ -1545,7 +1586,7 @@ gate_voice_unchosen() {
   # And answering it works. Either spelling, and neither may still warn —
   # a warning that survives its own fix is worse than no warning.
   out=$(with_machine_state "$unset_home" "$STILL" render "$proj" --out "$WORK/un2.mp4" \
-    --voice en-GB-RyanNeural 2>&1)
+    --voice "$british" 2>&1)
   grep -qE 'names? no voice' <<<"$out" && {
     echo "$out"; echo "--voice did not silence it"; return 1; }
 
@@ -1554,12 +1595,12 @@ gate_voice_unchosen() {
   #
   # Deliberately **before** the `project.yaml` step below, and in a voice none
   # of the other steps uses. Written after it, this would render a project that
-  # already names en-GB-RyanNeural and would pass without the fallback doing
+  # already names the British voice and would pass without the fallback doing
   # anything at all — a gate that passes by finding nothing to check (D-154).
   local fake="$WORK/unchosen-home"
   rm -rf "$fake"; mkdir -p "$fake"
-  with_machine_state "$fake" "$STILL" voices --use en-AU-NatashaNeural >/dev/null 2>&1 || {
-    echo "could not set a fallback voice"; return 1; }
+  with_machine_state "$fake" "$STILL" voices --use "$australian" >/dev/null 2>&1 || {
+    echo "could not set $australian as the fallback voice"; return 1; }
 
   # Setting the preference must not need the voice service. This gate first
   # shipped requiring it, and CI — which deliberately has no `edge-tts`
@@ -1591,7 +1632,7 @@ gate_voice_unchosen() {
   # What such a machine cannot show is the voice that *spoke*, so that half runs
   # only where the render finished, and says which case it was.
   if [ "$rc" -eq 0 ]; then
-    grep -q 'voice=en-AU-NatashaNeural' \
+    grep -q "voice=$australian" \
       "$state/runs.csv" || {
       echo "the fallback was not the voice that spoke"; return 1; }
   else
@@ -1603,16 +1644,16 @@ gate_voice_unchosen() {
   rm -rf "$named"; mkdir -p "$named"
   cp fixtures/generated/land.jpg "$named/001.jpg" || return 1
   printf 'One line.' > "$named/001.txt"
-  printf 'tts:\n  voice: en-US-GuyNeural\n' > "$named/project.yaml"
+  printf 'tts:\n  voice: %s\n' "$american" > "$named/project.yaml"
   rc=0
   out=$(with_machine_state "$fake" "$STILL" render "$named" --out "$WORK/un6.mp4" 2>&1) || rc=$?
   if [ "$rc" -eq 0 ]; then
-    grep -q 'voice=en-US-GuyNeural' \
+    grep -q "voice=$american" \
       "$state/runs.csv" || {
       echo "the machine's fallback overruled a project's own voice"; return 1; }
   fi
 
-  printf 'tts:\n  voice: en-GB-RyanNeural\n' > "$proj/project.yaml"
+  printf 'tts:\n  voice: %s\n' "$british" > "$proj/project.yaml"
   out=$(with_machine_state "$unset_home" "$STILL" render "$proj" --out "$WORK/un3.mp4" 2>&1)
   grep -qE 'names? no voice' <<<"$out" && {
     echo "$out"; echo "tts.voice in project.yaml did not silence it"; return 1; }
@@ -1624,7 +1665,7 @@ gate_voice_unchosen() {
   #
   # On a machine of its own, and that is the assertion rather than tidiness.
   # `runs.csv` is append-only and this half greps it for a voice: the D-168
-  # render five steps up had already written `voice=en-AU-NatashaNeural` into
+  # render five steps up had already written the Australian voice's row into
   # the file `$fake` holds, so the grep found *that* row and passed whatever
   # this project did. Reproduced by deleting the `tts:` block from the folder
   # `still new` had just written — the film then spoke `en-US-GuyNeural`, the
@@ -1634,8 +1675,8 @@ gate_voice_unchosen() {
   # the trap this gate's own comments name twice).
   local madehome="$WORK/unchosen-made-home" madestate
   rm -rf "$madehome"; mkdir -p "$madehome"
-  with_machine_state "$madehome" "$STILL" voices --use en-AU-NatashaNeural \
-    >/dev/null 2>&1 || { echo "could not set a fallback voice"; return 1; }
+  with_machine_state "$madehome" "$STILL" voices --use "$australian" \
+    >/dev/null 2>&1 || { echo "could not set $australian as the fallback voice"; return 1; }
   madestate="$(machine_state_dir "$madehome")" || {
     echo "could not ask where this machine keeps its state"; return 1; }
 
@@ -1645,23 +1686,23 @@ gate_voice_unchosen() {
   with_machine_state "$madehome" "$STILL" new "$made" fixtures/generated/land.jpg \
     "$WORK/unchosen-line.txt" >/dev/null 2>&1 || {
     echo "still new failed"; return 1; }
-  grep -q 'voice: en-AU-NatashaNeural' "$made/project.yaml" || {
+  grep -q "voice: $australian" "$made/project.yaml" || {
     cat "$made/project.yaml"; echo "a new project did not record the voice"; return 1; }
 
   # The machine changes its mind; the folder does not.
-  with_machine_state "$madehome" "$STILL" voices --use en-US-GuyNeural \
+  with_machine_state "$madehome" "$STILL" voices --use "$american" \
     >/dev/null 2>&1 || return 1
   rc=0
   out=$(with_machine_state "$madehome" "$STILL" render "$made" \
     --out "$WORK/un7.mp4" 2>&1) || rc=$?
   if [ "$rc" -eq 0 ]; then
-    grep -q 'voice=en-AU-NatashaNeural' \
+    grep -q "voice=$australian" \
       "$madestate/runs.csv" || {
       echo "the project did not keep the voice it was made with"; return 1; }
     # And nothing spoke the machine's new answer. This is the half a grep for
     # the *right* voice cannot see on its own: both rows can sit in one file at
     # once, and only the absence of this one says the fallback was overruled.
-    grep -q 'voice=en-US-GuyNeural' "$madestate/runs.csv" && {
+    grep -q "voice=$american" "$madestate/runs.csv" && {
       echo "the machine's new fallback was spoken over the folder's own voice"
       return 1; }
   fi
@@ -1685,11 +1726,11 @@ gate_voice_unchosen() {
   grep -q 'which voice a project that names none' <<<"$out" || {
     echo "$out"; echo "the message did not say what the damage cost"; return 1; }
 
-  with_machine_state "$fake" "$STILL" voices --use en-GB-RyanNeural >/dev/null 2>&1 || {
+  with_machine_state "$fake" "$STILL" voices --use "$british" >/dev/null 2>&1 || {
     echo "could not set a voice over a damaged file"; return 1; }
   grep -q 'en-GB-Rya' "$broke.broken" || {
     ls "$(dirname "$broke")"; echo "the damaged file was replaced, not kept"; return 1; }
-  grep -q 'default_voice: en-GB-RyanNeural' "$broke" || {
+  grep -q "default_voice: $british" "$broke" || {
     cat "$broke"; echo "the new setting did not take"; return 1; }
   out=$(with_machine_state "$fake" "$STILL" voices en-GB 2>&1) || true
   grep -q 'settings file is damaged' <<<"$out" && {

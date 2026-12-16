@@ -11810,3 +11810,89 @@ film is 1080×1920 with the voice on both channels and no helper left behind.
 `node scripts/ui-smoke.mjs apps/desktop/ui/app.js`. Six tests are new: the
 pipes, the memory bound, the word gap in the style table, as drawn and in the
 cache key, and the bar.
+
+### D-229 — Master had been red for two commits: what three checks were saying, and none of it was the change · Accepted
+
+**Asked 2026-12-16**, with a picture of the commit's checks: *"some test fail,
+fix that also."* D-228 was pushed and three checks went red. Two of them had
+been red since 0.1.31 was pushed on 2026-12-07, and D-225 to D-227 went onto a
+red branch without anyone reading why. None of the three was caused by the
+commit under it. All three were real.
+
+#### A yanked serde
+
+`dependency advisories` runs `cargo audit --deny warnings` (D-129), and serde,
+serde_core and serde_derive 1.0.229 were yanked after the lock file was
+written. `cargo update -p serde -p serde_core -p serde_derive` takes all three
+to **1.0.230**; nothing else in the lock file moved, and the audit exits 0.
+
+#### A test that rolled a different camera move on Windows
+
+`the_lit_word_moves_on_the_frame_each_word_starts` has failed on Windows on
+every run since D-220 added it: *frame 86: white 528, rows 3, white_x 319.5*,
+where nothing may be drawn.
+
+It renders captions over a black still with a white box in the middle and
+counts white pixels in the band under the box. It never said how the camera
+should move, so the move was seeded (D-035) — from the still's bytes, and the
+still is a PNG written by whichever FFmpeg is installed. Each platform rolled
+its own move. Windows rolled one that by frame 86 had carried the box's lower
+edge three rows into the band: 176 pixels wide, which is the box at 1.1 times,
+three times over.
+
+Forced here with a push of 0.1 anchored at the top edge, the same frame fails
+the same way on macOS. The test now names its move — a push of 0.1 at the
+centre, which leaves the box's edge at row 246, sixteen above the band. The
+other pixel-reading suites added since (`living`, `recap_camera`,
+`transitions`) already did.
+
+**And nothing sorted after `karaoke` had run on Windows since.** `cargo test`
+stops at the first test binary that fails, so one red test hid `living`,
+`recap_camera`, `transitions` and every crate after `spoonstill-media` for two
+releases' worth of commits. Both CI legs now pass `--no-fail-fast`: a failure
+is still a failure, and it no longer speaks for the suites behind it.
+
+#### A gate that pinned the stand-in's length
+
+`narration and rendering overlap` failed with *"the film is not six two-second
+scenes"*: 366 frames where it wanted 360.
+
+| Run | FFmpeg on the runner | The stand-in's 2 s MP3 | Gate |
+|---|---|---|---|
+| 333c1d9, 2026-11-30 | 9.0.2 | 2.000 s, 60 frames | passed |
+| fc15b50, 2026-12-07 | **9.1** | 2.022 s, 61 frames | failed |
+| here, by hand | 9.0.2 | 2.000 s, 60 frames | passes |
+
+The runner installs whatever `brew` has that day, and 9.1 reads 22 ms more out
+of the same file's padding. The film was right both times: six scenes, each a
+frame longer. What the gate is for is that six scenes go in and six come out,
+so it now counts the six `done` lines and requires the film's frames to be the
+sum of theirs, and no number is written into it.
+
+#### A voice that was withdrawn
+
+Run on this machine, `make gates` failed somewhere CI could not: *"could not
+set a fallback voice"*. `still voices --use en-GB-RyanNeural` answered that
+edge offers no such voice, and it is right — the live list is 310 voices and
+its British ones are Hollie and Oliver. `--use` checks a name against the
+catalogue wherever there is one (D-168); the runner deliberately has no voice
+service (D-137), checks nothing, and stayed green.
+
+`offered_voice` asks the product for the first voice of a locale, under a home
+of its own, and hands back the name it was given where there is nothing to
+ask. The gate takes its British, Australian and American voices from it. The
+step that proves a voice can be set *without* the service keeps a written
+name, because that step checks none. The README's examples named Ryan too,
+and a reader who copied one got the same refusal.
+
+No code in the product names either withdrawn voice: every default was checked
+against the live list, and only tests, comments and examples did.
+
+#### The rule this leaves
+
+A release is tagged from a commit whose checks are all green, and a red check
+on master is read the day it turns red. Two of these were a week old.
+
+**Verified:** `cargo audit --deny warnings`; the `karaoke` suite failing with a
+top-anchored push and passing with the fix; `make gates` on this machine; the
+checks on the pushed commit.

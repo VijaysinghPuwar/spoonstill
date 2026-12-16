@@ -317,9 +317,9 @@ because your padding is a decision and a provider's is an artifact.
 ```bash
 still voices                                        # everything the provider has
 still voices en-GB                                  # filter by name or locale
-still voices --use en-GB-RyanNeural                 # and use it for every project here
+still voices --use en-GB-OliverNeural                 # and use it for every project here
 still voices --forget                               # stop doing that
-still render ~/holiday --out ~/film.mp4 --voice en-GB-RyanNeural
+still render ~/holiday --out ~/film.mp4 --voice en-GB-OliverNeural
 ```
 
 `--voice` is an override for one run. It never edits `project.yaml`; nothing in
@@ -845,7 +845,7 @@ scanned. Only `image` is required.
 ```csv
 image,text,audio_file,voice,duration,zoom_direction,zoom_anchor,caption
 img/001.jpg,,audio/001.m4a,,,zoom-in,center,"What the viewer reads"
-img/002.jpg,A line to be spoken.,,en-GB-RyanNeural,,pan-left,,
+img/002.jpg,A line to be spoken.,,en-GB-OliverNeural,,pan-left,,
 img/003.jpg,,,,6.0,,,
 ```
 
@@ -987,7 +987,7 @@ before it is called a test**.
 | UI | ~6,100 lines of hand-written HTML/CSS/JS — no framework, no build step |
 | Tests | **998 `#[test]` functions** — 58 unit-test modules, 23 integration suites |
 | Exit gates | **39** shell gates that render real media and assert real properties |
-| Decisions | **195 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
+| Decisions | **196 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
 | Direct dependencies | **13 third-party crates** at runtime (plus one build-time, one dev-only) — and `spoonstill-core` has **none** |
 | `unsafe` | forbidden at the workspace root |
 | CI jobs per push | 8 — advisories, macOS, Windows, both installers executed, the update executed on both systems, and the gates |
@@ -1189,7 +1189,7 @@ Read in this order; later files never override earlier ones.
 
 | File | What it is |
 |---|---|
-| [`decisions.md`](decisions.md) | **Single source of truth.** 195 numbered decisions, each with the evidence that produced it. |
+| [`decisions.md`](decisions.md) | **Single source of truth.** 196 numbered decisions, each with the evidence that produced it. |
 | [`plan.md`](plan.md) | Milestones M0–M5, each with entry conditions, deliverables, and exit gates that are runnable commands. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks measured on real hardware, with reproduction commands. Evidence, not policy. |
 | [`PROCESS.md`](PROCESS.md) | How the work is actually done — reproduce, fix, prove the test fails without the fix. |

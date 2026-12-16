@@ -12,6 +12,7 @@ mod common;
 use std::path::Path;
 
 use spoonstill_core::captions::{Placement, SpokenWord, SubtitleSpec, SubtitleTheme, word_timed};
+use spoonstill_core::motion::{Anchor, MotionKind, MotionSpec};
 use spoonstill_core::{Aspect, OutputSpec};
 use spoonstill_media::command::FfmpegCommand;
 use spoonstill_media::scene::{Cancel, SceneRequest, render_scene};
@@ -152,6 +153,15 @@ fn the_lit_word_moves_on_the_frame_each_word_starts() {
     );
     request.encode.preset = "veryfast".to_string();
     request.subtitles = Some(spec());
+    // The move is named, not left to the seed (D-229). The seed is made from
+    // the still's bytes, and the still is a PNG the installed FFmpeg writes,
+    // so each platform rolled its own move. Windows rolled one that by frame
+    // 86 had carried the white box's lower edge into the band below it: three
+    // rows at 1.1 times its width, counted as 528 white pixels of caption, on
+    // every run since this test was written. A push of 0.1 anchored at the
+    // top edge fails the same frame the same way here; one at the centre
+    // leaves the box's edge at row 246, sixteen above the band.
+    request.motion = Some(MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center));
     render_scene(
         &tools,
         &request,
