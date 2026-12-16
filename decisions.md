@@ -11896,3 +11896,40 @@ on master is read the day it turns red. Two of these were a week old.
 **Verified:** `cargo audit --deny warnings`; the `karaoke` suite failing with a
 top-anchored push and passing with the fix; `make gates` on this machine; the
 checks on the pushed commit.
+
+### D-230 — The README says what a reader needs, in two fifths of the words · Accepted
+
+**Asked 2026-12-16:** *"update the readme also and make it clean, no useless
+text … as if an experienced person has made it."*
+
+It had reached 1,225 lines and 10,710 words by gaining a paragraph for every
+decision and never losing one, and it had gone stale under that weight:
+
+| It said | The tree says |
+|---|---|
+| *Not for: transitions and effects*, and *Transitions* on the roadmap | The Recap camera has cut with punches, whips and dissolves since D-221 |
+| The window is *three screens* | Five steps: Scenes, Voice, Subtitles, Output, Render |
+| A table of lines per crate adding to 37,715 of Rust | 69,500 |
+| *39 shell gates* in one table and *It runs 40 checks* under another | 40 |
+| The flags of `still render` | The same without `--camera`, `--living` and `--speed` |
+| A project folder with `img/` and `audio/` in it | `still new` writes pictures and narration side by side at the root |
+| Everything is levelled *to* −16 LUFS | Toward it, under a −1.5 dBTP ceiling: the 280-scene film spoken by Atlas measures −19.8 |
+| The app updates itself *from 0.1.30* | 0.1.30 and 0.1.31 were never published; 0.1.32 is the first release that can |
+
+It is now 649 lines and 4327 words. What went is what a reader of a README does
+not come for: a decision cited on every other line (the log is linked once,
+with the order to read the documents in), nine defect histories, the benchmark
+narratives `ffmpeg-findings.md` already holds, and every sentence about how a
+thing used to be. What stayed is install, quick start, the guide, the two
+references, troubleshooting, how it is built, and its status — with the limits
+said plainly: unsigned builds, FFmpeg not bundled, four scripts drawn and no
+more, one long recording still one scene.
+
+Every command in it was run against this build, and two statements were
+corrected by doing so: a manifest row needs *exactly* one source of sound, and
+`project.yaml` is written by `still new`, so what never writes to it is a
+render. The numbers `readme_claims` derives from the tree are all still
+stated, as often as that test requires and no oftener.
+
+**Verified:** `cargo test -p spoonstill-cli`, which holds the README to the
+gates, the tests, the suites, the lines and the decisions that exist.
