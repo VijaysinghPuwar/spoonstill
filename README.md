@@ -93,7 +93,7 @@ providers, covered under [Voices](#voices).
 
 ### Updates
 
-The app checks for a newer version when it opens and every few hours, and
+The app checks for a newer version when it opens and every six hours, and
 offers it. Every update is verified against this project's signature before it
 is installed, and never installed over a running render. This starts with
 0.1.32; an older copy has no updater and is replaced by hand once. The `still`
@@ -153,8 +153,9 @@ holiday/
 ```
 
 A scene is every file that shares a numeric stem, so the numbers are the
-running order. Narration can be added later: `017.mp3` goes onto scene 017, and
-a file with any other name goes onto the next scene that has none.
+running order. Narration can be added later with `still add`: `017.mp3` goes
+onto scene 017, and a file with any other name goes onto the next scene that
+has none.
 
 | | Extensions |
 |---|---|
@@ -193,9 +194,9 @@ trailing padding trimmed; your own recordings are never trimmed.
 | `kokoro` | 15 voices that run on this computer: nine English, six Hindi | A one-time download of about 850 MB |
 
 ```bash
-still voices                         # the catalogue
-still voices en-GB                   # filter by name or locale
-still voices --use en-GB-OliverNeural   # the fallback voice for every project on this machine
+still voices                              # the catalogue
+still voices en-GB                        # filter by name or locale
+still voices --use en-GB-OliverNeural     # the fallback voice for every project on this machine
 still render ~/holiday --voice en-GB-OliverNeural --speed 1.1
 
 still voices --provider kokoro --install
@@ -229,7 +230,7 @@ without rendering again.
 still subtitles                                   # list the looks
 still render ~/holiday --subtitles karaoke
 still render ~/holiday --subtitles boxed --subtitle-position top
-still render ~/holiday --no-subtitles --srt       # clean picture, film.srt beside it
+still render ~/holiday --no-subtitles --srt       # clean picture, a .srt beside the film
 ```
 
 | Look | |
@@ -310,12 +311,15 @@ the image and a zoom does not lose resolution.
   vignette.
 - Most cuts land with a short zoom punch. Some whip across under motion blur or
   dissolve. A line that says time has passed dips to black.
-- With the on-computer install, an image model reads each picture: the move
-  aims at its points of interest, a push goes into a thought bubble when there
-  is one, and action panels get crisper cuts than quiet ones.
-- **Living pictures**, on by default under this camera: a depth model
-  separates near from far, and they slide a little against each other as the
-  camera moves. `--living off` turns it off.
+
+With the [on-computer install](#voices) it also reads the pictures:
+
+- The move aims at each picture's points of interest, a push goes into a
+  thought bubble when there is one, and action panels get crisper cuts than
+  quiet ones.
+- **Living pictures**: a depth model separates near from far, and they slide a
+  little against each other as the camera moves. On by default under this
+  camera; `--living off` turns it off.
 
 Each cut is drawn inside the scene it opens, so scenes still render in parallel
 and are still cached one by one.
@@ -348,8 +352,8 @@ most four, and then fewer if memory requires it:
 
 `--jobs` sets the encoders and `--audio-jobs` the narration queue. The two
 overlap: a scene starts encoding as soon as its own narration is ready.
-The number of jobs changes the timing and nothing else; `--jobs 1` and
-`--jobs 8` produce byte-identical films.
+The number of jobs changes the timing and nothing else: `--jobs 1` and
+`--jobs 4` produce byte-identical films, and a gate checks it on every push.
 
 Every narration and every finished segment is stored under the hash of what
 went into it:
@@ -368,7 +372,8 @@ of the same project are refused by an OS-level lock.
 Measured on Apple Silicon at 1080p: 500 classic scenes (a 1000-second film) in
 about 2.5 minutes cold; 280 Recap scenes with living pictures, an on-computer
 voice and word-timed subtitles (a 22-minute film) in under 10 minutes cold.
-`ffmpeg-findings.md` has the benchmarks and the commands that reproduce them.
+The measurements are in `ffmpeg-findings.md` and `decisions.md`, with the
+commands that reproduce them.
 
 **Graphics card.** Renders use a hardware encoder when `still doctor` has
 proved one works by encoding a frame with it. It is worth about 1.2× on a
@@ -391,9 +396,9 @@ Every command takes `--help`.
 | `still picture DIR SCENE FILE` | Set a scene's picture. `--remove` takes it off, `--to SCENE` moves it. |
 | `still move DIR SCENE POSITION` | Move a scene. |
 | `still remove DIR SCENE…` | Take scenes out, keeping their files in `removed/`. |
-| `still validate DIR` | Report every problem at once. `--list` shows all scenes. |
+| `still validate DIR` | Report every problem at once. `--list` shows all scenes, `--no-probe` skips the file checks. |
 | `still render DIR` | Render the project. Flags below. |
-| `still render-scene` | Render one `--image` and `--audio` to one segment. |
+| `still render-scene` | Render one `--image` and `--audio` to one segment at `--out`. |
 | `still voices [FILTER]` | List voices. `--provider`, `--install`, `--use VOICE`, `--forget`. |
 | `still subtitles` | List the subtitle looks. |
 | `still resolutions` | List sizes and shapes. |
@@ -420,8 +425,10 @@ Every command takes `--help`.
 | `--fps N` | Frame rate. |
 | `--encoder auto\|off\|NAME` | Hardware encoder, libx264, or one by name. |
 | `--keep-cache` | Do not sweep superseded segments. |
+| `--force` | Kept for older scripts. It does not override a running render's lock. |
 
-Every flag is an override for one run. Nothing writes to `project.yaml`.
+Every flag is an override for one run. A render never writes to
+`project.yaml`.
 
 ---
 
@@ -429,15 +436,16 @@ Every flag is an override for one run. Nothing writes to `project.yaml`.
 
 ### `project.yaml`
 
-Optional, and so is every key. An unknown key is an error, not ignored.
+Optional, and so is every key. An unknown key is an error, not ignored. The
+values below are the defaults, except `motion_seed`, which `still new` writes.
 
 ```yaml
-output: film.mp4
+output: out.mp4
 aspect: 16:9            # 16:9 · 9:16 · 1:1
 resolution: 1080p       # 720p · 1080p · 1440p · 2160p  (or short_edge: 1080)
 fps: 30
 camera: classic         # or recap
-manifest: scenes.csv    # use a scene list instead of scanning the folder
+manifest: scenes.csv    # a scene list to use instead of scanning the folder
 motion_seed: v2         # a reorder then re-encodes nothing
 
 defaults:
@@ -537,7 +545,7 @@ flowchart TD
     E -->|"as each narration lands"| F["render pool: filter graph, encode, check profile"]
     F --> G["concat by stream copy"]
     G --> H["check the film's profile and length"]
-    H --> J["film.mp4"]
+    H --> J["the film"]
 ```
 
 | Crate | |

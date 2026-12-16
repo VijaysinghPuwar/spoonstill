@@ -1492,10 +1492,10 @@ check "hardware encodes a different film and leaves every software segment reusa
 #
 # `still voices --use` checks a name against the live catalogue wherever there
 # is one, and this gate had spelled out `en-GB-RyanNeural` since D-168. Then
-# Microsoft withdrew that voice. The gate went red on every machine that has a
-# voice service and stayed green on the runner, which deliberately has none
-# (D-137) and so checks nothing: the failure was real, and visible only where
-# nobody was looking for it. That is D-134's afternoon, arrived.
+# Microsoft's list dropped that voice. The gate went red on every machine that
+# has a voice service and stayed green on the runner, which deliberately has
+# none (D-137) and so checks nothing: the failure was real, and visible only
+# where nobody was looking for it. That is D-134's afternoon, arrived.
 #
 # Asked under a home of its own, so the answer is the service's and never this
 # machine's settings. Where nothing can be asked the name given is handed back:

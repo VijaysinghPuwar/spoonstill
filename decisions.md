@@ -11869,24 +11869,31 @@ frame longer. What the gate is for is that six scenes go in and six come out,
 so it now counts the six `done` lines and requires the film's frames to be the
 sum of theirs, and no number is written into it.
 
-#### A voice that was withdrawn
+#### A voice that left the list
 
 Run on this machine, `make gates` failed somewhere CI could not: *"could not
 set a fallback voice"*. `still voices --use en-GB-RyanNeural` answered that
-edge offers no such voice, and it is right — the live list is 310 voices and
-its British ones are Hollie and Oliver. `--use` checks a name against the
-catalogue wherever there is one (D-168); the runner deliberately has no voice
-service (D-137), checks nothing, and stayed green.
+edge offers no such voice, and by the list it is right — 310 voices, the
+British ones Hollie and Oliver. `--use` checks a name against the catalogue
+wherever there is one (D-168); the runner deliberately has no voice service
+(D-137), checks nothing, and stayed green.
+
+The service still *speaks* as Ryan when asked by name: a render with
+`--voice en-GB-RyanNeural` made its narration today. So it is the list that
+dropped him, a render does not check the list, and only `--use` refused. A
+voice the list no longer has is one to stop naming all the same.
 
 `offered_voice` asks the product for the first voice of a locale, under a home
 of its own, and hands back the name it was given where there is nothing to
 ask. The gate takes its British, Australian and American voices from it. The
 step that proves a voice can be set *without* the service keeps a written
-name, because that step checks none. The README's examples named Ryan too,
-and a reader who copied one got the same refusal.
+name, because that step checks none. The README's `--use` example named Ryan
+too, and a reader who copied it got the same refusal; it and `make demo` now
+name voices the list has.
 
-No code in the product names either withdrawn voice: every default was checked
-against the live list, and only tests, comments and examples did.
+No code in the product names a voice the list lacks: all 21 of the defaults a
+script can choose were checked against it. Only tests, comments and examples
+named Ryan or Sonia.
 
 #### The rule this leaves
 
@@ -11916,7 +11923,7 @@ decision and never losing one, and it had gone stale under that weight:
 | Everything is levelled *to* −16 LUFS | Toward it, under a −1.5 dBTP ceiling: the 280-scene film spoken by Atlas measures −19.8 |
 | The app updates itself *from 0.1.30* | 0.1.30 and 0.1.31 were never published; 0.1.32 is the first release that can |
 
-It is now 649 lines and 4327 words. What went is what a reader of a README does
+It is now 657 lines and 4,382 words. What went is what a reader of a README does
 not come for: a decision cited on every other line (the log is linked once,
 with the order to read the documents in), nine defect histories, the benchmark
 narratives `ffmpeg-findings.md` already holds, and every sentence about how a
@@ -11925,11 +11932,23 @@ references, troubleshooting, how it is built, and its status — with the limits
 said plainly: unsigned builds, FFmpeg not bundled, four scripts drawn and no
 more, one long recording still one scene.
 
-Every command in it was run against this build, and two statements were
-corrected by doing so: a manifest row needs *exactly* one source of sound, and
-`project.yaml` is written by `still new`, so what never writes to it is a
-render. The numbers `readme_claims` derives from the tree are all still
-stated, as often as that test requires and no oftener.
+It was then checked a line at a time against the binary and the source: every
+command run, every flag read off `--help`, every default off its constant,
+every quoted message found in the code. What that corrected:
+
+- A manifest row needs *exactly* one source of sound, not at most one.
+- `project.yaml` is written by `still new`, so what never writes to it is a
+  render.
+- The film is `out.mp4` unless told otherwise, not `film.mp4`.
+- The app looks for an update every six hours, which is what `CHECK_EVERY`
+  says, not *every few*.
+- Living pictures need the on-computer install, like the picture reading; the
+  first draft listed them as if they did not.
+- `--force`, `--no-probe` and `render-scene --out` were missing from the
+  reference.
+
+The numbers `readme_claims` derives from the tree are all still stated, as
+often as that test requires and no oftener.
 
 **Verified:** `cargo test -p spoonstill-cli`, which holds the README to the
 gates, the tests, the suites, the lines and the decisions that exist.

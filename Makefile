@@ -90,7 +90,7 @@ demo: ## Rebuild README.md's demo GIF from a real render (D-134)
 	python3 scripts/gen-demo.py $(DEMO_DIR)
 	cargo build --release -p spoonstill-cli
 	./target/release/still render $(DEMO_DIR) --out $(DEMO_DIR)/demo.mp4 \
-	  --subtitles boxed --voice en-GB-RyanNeural
+	  --subtitles boxed --voice en-US-AvaNeural
 	ffmpeg -hide_banner -loglevel error -y -i $(DEMO_DIR)/demo.mp4 \
 	  -vf "fps=10,scale=640:-1:flags=lanczos,palettegen=max_colors=96:stats_mode=diff" \
 	  $(DEMO_DIR)/palette.png
