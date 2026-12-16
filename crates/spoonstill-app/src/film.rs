@@ -1576,7 +1576,8 @@ fn resolve_and_render(
     // — if the scenes needing speech come late — forty minutes of rendering
     // thrown away to learn something one `--version` call knew at the start.
     check_voice_service(project, &cache, log)?;
-    let _warm_voicekit = spoonstill_tts::kokoro::warm_for_render();
+    let _warm_voicekit =
+        spoonstill_tts::kokoro::warm_for_render(crate::capacity::total_memory_bytes());
 
     let project_id = project_id(&project.root);
     let occurrences = occurrences_of(project);
@@ -2063,7 +2064,7 @@ pub const BUBBLE_CACHE_DIR: [&str; 2] = ["cache", "bubbles"];
 /// What the readings were made with: the model, the window layout, and the
 /// whole-picture visual mood classifier. A different finder reads again rather
 /// than trusting these.
-const BUBBLE_FINDER: &str = "clip-b32q-w34-sal-mood-3";
+const BUBBLE_FINDER: &str = "clip-b32q-w34-sal-mood-4";
 
 /// Each scene's thought-bubble reading (D-223) and visual mood, from the cache
 /// or from sharded calls to the kit for every picture not read before. `None`

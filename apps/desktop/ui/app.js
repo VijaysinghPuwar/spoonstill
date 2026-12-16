@@ -2531,6 +2531,14 @@ async function render() {
     }
     const current = live.get(event.index) ?? {};
     if (event.kind === "audio") {
+      // The pictures are read and the first narration is in, so the bar is the
+      // film's again. Left as it was it sat full, under "30 of 30", for as long
+      // as the first scene took — which reads as finished, or as stuck (D-228).
+      if (el("bar").classList.contains("preparing")) {
+        el("bar").classList.remove("preparing");
+        el("bar").style.width = `${(done / project.scenes.length) * 100}%`;
+        drawLine();
+      }
       live.set(event.index, { ...current, seconds: event.duration, cached: event.reused });
     } else if (event.kind === "segment") {
       done += 1;

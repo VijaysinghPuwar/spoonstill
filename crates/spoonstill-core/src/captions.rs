@@ -440,6 +440,7 @@ impl SubtitleTheme {
                 line_spacing: 1.22,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(0, 0, 0, 235),
                 outline_width: 0.115,
@@ -464,6 +465,7 @@ impl SubtitleTheme {
                 line_spacing: 1.24,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -488,6 +490,7 @@ impl SubtitleTheme {
                 line_spacing: 1.26,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 250),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -514,6 +517,7 @@ impl SubtitleTheme {
                 line_spacing: 1.28,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(24, 23, 21, 255),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -540,6 +544,7 @@ impl SubtitleTheme {
                 line_spacing: 1.18,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 214, 10, 255),
                 outline: Rgba::new(0, 0, 0, 255),
                 outline_width: 0.165,
@@ -564,6 +569,7 @@ impl SubtitleTheme {
                 line_spacing: 1.30,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 238),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -592,6 +598,7 @@ impl SubtitleTheme {
                 line_spacing: 1.15,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(144, 0, 16, 255),
                 outline_width: 0.055,
@@ -619,6 +626,7 @@ impl SubtitleTheme {
                 line_spacing: 1.12,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(0, 0, 0, 255),
                 outline_width: 0.14,
@@ -644,6 +652,7 @@ impl SubtitleTheme {
                 line_spacing: 1.16,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 255),
                 // A thin edge in the glow's own colour is what keeps white
                 // letters readable over a pale sky; the halo alone is not.
@@ -670,6 +679,7 @@ impl SubtitleTheme {
                 line_spacing: 1.18,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(20, 20, 24, 255),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -698,6 +708,7 @@ impl SubtitleTheme {
                 line_spacing: 1.12,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(0, 0, 0, 255),
                 outline_width: 0.14,
@@ -727,6 +738,7 @@ impl SubtitleTheme {
                 line_spacing: 1.1,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(0, 0, 0, 255),
                 outline_width: 0.04,
@@ -753,6 +765,7 @@ impl SubtitleTheme {
                 line_spacing: 1.1,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(0, 0, 0, 255),
                 outline_width: 0.04,
@@ -779,6 +792,7 @@ impl SubtitleTheme {
                 line_spacing: 1.12,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -803,6 +817,7 @@ impl SubtitleTheme {
                 line_spacing: 1.12,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.0,
                 fill: Rgba::new(255, 255, 255, 255),
                 outline: Rgba::new(10, 28, 92, 255),
                 outline_width: 0.06,
@@ -827,6 +842,7 @@ impl SubtitleTheme {
                 line_spacing: 1.16,
                 tracking: 0.02,
                 uppercase: true,
+                word_gap: 0.36,
                 fill: Rgba::new(255, 241, 226, 255),
                 outline: Rgba::new(178, 14, 28, 255),
                 outline_width: 0.075,
@@ -851,6 +867,7 @@ impl SubtitleTheme {
                 line_spacing: 1.18,
                 tracking: 0.0,
                 uppercase: false,
+                word_gap: 0.34,
                 fill: Rgba::new(255, 246, 232, 255),
                 outline: Rgba::new(42, 24, 12, 255),
                 outline_width: 0.085,
@@ -875,6 +892,7 @@ impl SubtitleTheme {
                 line_spacing: 1.14,
                 tracking: 0.06,
                 uppercase: true,
+                word_gap: 0.38,
                 fill: Rgba::new(245, 245, 245, 255),
                 outline: Rgba::new(0, 0, 0, 240),
                 outline_width: 0.065,
@@ -899,6 +917,7 @@ impl SubtitleTheme {
                 line_spacing: 1.28,
                 tracking: 0.06,
                 uppercase: true,
+                word_gap: 0.0,
                 fill: Rgba::new(218, 246, 255, 255),
                 outline: Rgba::NONE,
                 outline_width: 0.0,
@@ -1122,6 +1141,14 @@ pub struct ThemeStyle {
     pub tracking: f64,
     /// Whether cue-timed text is drawn in uppercase.
     pub uppercase: bool,
+    /// The least a space between two words may be, as a fraction of the type
+    /// size. `0.0` leaves the font's own space.
+    ///
+    /// An outline grows every letter by its width on both sides, so it takes
+    /// twice that out of each gap between words — and a display serif's own
+    /// space is narrow to begin with. Under a heavy edge the words of a line
+    /// then touch and it reads as one (D-228), which this floor prevents.
+    pub word_gap: f64,
     /// The letterforms themselves.
     pub fill: Rgba,
     /// The hard edge around them. [`Rgba::NONE`] for no outline.
@@ -2333,6 +2360,15 @@ impl SubtitleSpec {
         let mut fields = Vec::with_capacity(self.cues.len() + 2);
         fields.push(format!("theme={}", self.theme.as_str()));
         fields.push(format!("place={}", self.placement.as_str()));
+        // D-228. A look's name stood for its numbers until one of them was
+        // wrong: `stranger` and `storybook` were drawn with their words run
+        // together, and a segment kept from then would be handed back under
+        // the same name. The gap is in the key for the looks that set one, so
+        // the sixteen that do not key exactly as they always have.
+        let gap = self.theme.style().word_gap;
+        if gap > 0.0 {
+            fields.push(format!("gap={gap}"));
+        }
         for cue in &self.cues {
             let mut field = format!("{:.3}>{:.3}:{}", cue.start, cue.end, cue.text.as_str());
             // When each word lights up is in the picture, so it is in the key —
@@ -2352,6 +2388,73 @@ impl SubtitleSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-228. An outline grows a letter by its width on both sides, so it
+    /// takes twice that out of every gap between words. A look that sets a
+    /// floor under the gap has to leave something of it showing — and the
+    /// looks that set none are the ones pinned by hash, which must not move.
+    #[test]
+    fn a_word_gap_is_wider_than_the_edge_that_eats_it() {
+        for theme in SubtitleTheme::ALL {
+            let style = theme.style();
+            assert!(
+                style.word_gap.is_finite() && style.word_gap >= 0.0,
+                "{theme}"
+            );
+            if style.word_gap > 0.0 {
+                let showing = style.word_gap - 2.0 * style.outline_width;
+                assert!(
+                    showing >= 0.15,
+                    "{theme}: a {} gap under a {} edge leaves {showing:.3} of the type size \
+                     between words, and they read as one",
+                    style.word_gap,
+                    style.outline_width
+                );
+            }
+        }
+        let floored: Vec<&str> = SubtitleTheme::ALL
+            .iter()
+            .filter(|t| t.style().word_gap > 0.0)
+            .map(|t| t.as_str())
+            .collect();
+        assert_eq!(floored, ["stranger", "storybook", "cinematic"]);
+    }
+
+    /// D-228. The word gap is part of the picture, so it is part of the key —
+    /// for the looks that have one. Every other look keys as it did before
+    /// the field existed, or every film already rendered would be made again.
+    #[test]
+    fn a_word_gap_is_in_the_cache_key_and_nothing_else_moved() {
+        let keyed = |theme: SubtitleTheme| {
+            SubtitleSpec {
+                theme,
+                placement: Placement::Bottom,
+                cues: Vec::new(),
+            }
+            .key_fields()
+        };
+        for theme in SubtitleTheme::ALL {
+            let fields = keyed(theme);
+            let gap = theme.style().word_gap;
+            if gap > 0.0 {
+                assert_eq!(
+                    fields,
+                    [
+                        format!("theme={theme}"),
+                        "place=bottom".to_owned(),
+                        format!("gap={gap}")
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    fields,
+                    [format!("theme={theme}"), "place=bottom".to_owned()],
+                    "{theme} sets no gap, and its key has changed"
+                );
+            }
+        }
+        assert_eq!(keyed(SubtitleTheme::Stranger)[2], "gap=0.36");
+    }
 
     #[test]
     fn every_theme_round_trips_through_its_name() {

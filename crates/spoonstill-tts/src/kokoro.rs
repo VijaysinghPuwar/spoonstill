@@ -433,7 +433,10 @@ impl Kit {
         let threads = Slots::threads();
         let mut worker =
             match pool.checkout(&self.root, &self.python(), &helper, &self.models(), threads) {
-                Ok(worker) => worker,
+                Ok(Some(worker)) => worker,
+                // Every worker this machine can hold is busy: this call is
+                // made the ordinary way, loading its one model and leaving.
+                Ok(None) => return None,
                 Err(error) => return Some(Err(error)),
             };
         let command = worker.command.clone();
@@ -1166,7 +1169,9 @@ impl Slots {
     }
 
     /// Half the cores' worth of calls, between one and four: each call is two
-    /// threads and about 570 MB, so four is about 2.3 GB at most.
+    /// threads and about 570 MB, so four is about 2.3 GB at most. A worker
+    /// kept loaded for a whole render holds more, and is bounded on its own
+    /// ([`WARM_WORKER_BYTES`]).
     fn count() -> usize {
         (Self::cores() / 2).clamp(1, 4)
     }
@@ -1205,11 +1210,44 @@ impl Slots {
 /// panic — every worker's stdin is closed and every child is reaped immediately.
 pub struct WarmGuard(());
 
+/// What one warm worker holds once it has spoken a line and timed one: Kokoro
+/// and Whisper both loaded, where a single call loads only the one it needs.
+///
+/// Measured on macOS arm64 over the 280-scene chapter (D-228): 0.99 to
+/// 1.08 GB each a minute in, 0.99 to 1.37 GB by the end. Taken at the top of
+/// that — guessing low costs the machine, guessing high costs a worker.
+const WARM_WORKER_BYTES: u64 = 1400 * 1024 * 1024;
+
+/// Share of the machine's memory the warm workers may hold between them, as a
+/// percentage.
+///
+/// They hold it for the whole render, beside the segment workers D-144 sizes
+/// against 70% of the same memory, which is why this is a small share: one
+/// worker on 8 GB, two on 16, all four from 23 GB up. A call that finds them
+/// all busy is made the ordinary way, so nothing waits and nothing is refused
+/// — the machine with less memory spends some seconds instead of it.
+const WARM_BUDGET_PERCENT: u64 = 25;
+
+/// How many warm workers a machine with this much memory may hold.
+///
+/// `None` is a machine that would not say, which keeps the answer the cores
+/// gave: as in D-144, memory narrows a pool and never widens one.
+fn warm_limit(memory_bytes: Option<u64>) -> usize {
+    let Some(bytes) = memory_bytes else {
+        return Slots::count();
+    };
+    let affordable = bytes / 100 * WARM_BUDGET_PERCENT / WARM_WORKER_BYTES;
+    usize::try_from(affordable)
+        .unwrap_or(usize::MAX)
+        .clamp(1, Slots::count())
+}
+
 /// Activate the render-scoped warm voicekit worker pool until the returned
-/// guard drops.
+/// guard drops. `memory_bytes` is the machine's total memory, which bounds how
+/// many workers stay loaded (see [`WARM_BUDGET_PERCENT`]).
 #[must_use]
-pub fn warm_for_render() -> WarmGuard {
-    WarmPool::shared().enter();
+pub fn warm_for_render(memory_bytes: Option<u64>) -> WarmGuard {
+    WarmPool::shared().enter(warm_limit(memory_bytes));
     WarmGuard(())
 }
 
@@ -1262,11 +1300,18 @@ impl Drop for PipeWorker {
         if let Some(child) = self.child.take() {
             let _ = child.cancel(Duration::from_millis(50));
         }
+        WarmPool::shared()
+            .live
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 struct WarmPool {
     active: std::sync::atomic::AtomicUsize,
+    /// How many workers may be alive at once: [`warm_limit`]'s answer.
+    limit: std::sync::atomic::AtomicUsize,
+    /// How many are: the idle ones and the ones out on a call.
+    live: std::sync::atomic::AtomicUsize,
     idle: Mutex<Vec<PipeWorker>>,
 }
 
@@ -1275,6 +1320,8 @@ impl WarmPool {
         static POOL: OnceLock<WarmPool> = OnceLock::new();
         POOL.get_or_init(|| WarmPool {
             active: std::sync::atomic::AtomicUsize::new(0),
+            limit: std::sync::atomic::AtomicUsize::new(Slots::count()),
+            live: std::sync::atomic::AtomicUsize::new(0),
             idle: Mutex::new(Vec::new()),
         })
     }
@@ -1283,7 +1330,9 @@ impl WarmPool {
         self.active.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
-    fn enter(&self) {
+    fn enter(&self, limit: usize) {
+        self.limit
+            .store(limit.max(1), std::sync::atomic::Ordering::SeqCst);
         self.active
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1294,13 +1343,20 @@ impl WarmPool {
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
             == 1
         {
-            let drained: Vec<PipeWorker> = {
+            let mut drained: Vec<PipeWorker> = {
                 let mut idle = self
                     .idle
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 std::mem::take(&mut *idle)
             };
+            // Every worker is told to finish before any is waited for, so
+            // they leave together rather than one grace period at a time —
+            // and none is waited for while another, still running, could be
+            // holding a pipe of its (D-228).
+            for worker in &mut drained {
+                drop(worker.stdin.take());
+            }
             drop(drained);
         }
     }
@@ -1312,23 +1368,45 @@ impl WarmPool {
         helper: &Path,
         models: &Path,
         threads: usize,
-    ) -> Result<PipeWorker, TtsError> {
-        {
+    ) -> Result<Option<PipeWorker>, TtsError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        // A worker that has died gives its place back before anyone counts.
+        let dead: Vec<PipeWorker> = {
             let mut idle = self
                 .idle
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut pos = None;
-            for (idx, w) in idle.iter_mut().enumerate() {
-                if w.root == root && w.threads == threads && w.is_alive() {
-                    pos = Some(idx);
-                    break;
+            let mut dead = Vec::new();
+            let mut index = 0;
+            while index < idle.len() {
+                if idle[index].is_alive() {
+                    index += 1;
+                } else {
+                    dead.push(idle.swap_remove(index));
                 }
             }
-            if let Some(idx) = pos {
-                return Ok(idle.swap_remove(idx));
+            if let Some(found) = idle
+                .iter()
+                .position(|w| w.root == root && w.threads == threads)
+            {
+                return Ok(Some(idle.swap_remove(found)));
             }
+            dead
+        };
+        drop(dead);
+        // A place is taken before the worker is started, so two calls
+        // arriving together cannot both start the last one allowed.
+        let limit = self.limit.load(SeqCst);
+        if self
+            .live
+            .fetch_update(SeqCst, SeqCst, |live| (live < limit).then_some(live + 1))
+            .is_err()
+        {
+            return Ok(None);
         }
+        let give_back = || {
+            self.live.fetch_sub(1, SeqCst);
+        };
         let mut command = FfmpegCommand::new(python);
         command
             .arg("-I")
@@ -1337,24 +1415,27 @@ impl WarmPool {
             .arg(models)
             .arg(threads.to_string());
         let shown = command.display();
-        let (mut child, lines) = command
-            .spawn_lines()
-            .map_err(|e| TtsError::Process(Box::new(e)))?;
+        let (mut child, lines) = command.spawn_lines().map_err(|e| {
+            give_back();
+            TtsError::Process(Box::new(e))
+        })?;
         let Some(stdin) = child.take_stdin() else {
             let _ = child.cancel(Duration::ZERO);
+            give_back();
             return Err(TtsError::Unavailable {
                 provider: ID.to_owned(),
                 detail: "could not open stdin to the local voice worker".to_owned(),
             });
         };
-        Ok(PipeWorker {
+        // From here the place is the worker's, given back when it is dropped.
+        Ok(Some(PipeWorker {
             root: root.to_path_buf(),
             threads,
             command: shown,
             child: Some(child),
             stdin: Some(stdin),
             lines,
-        })
+        }))
     }
 
     fn checkin(&self, worker: PipeWorker) {
@@ -1753,14 +1834,31 @@ mod tests {
     }
 
     #[test]
+    fn memory_bounds_the_warm_workers_and_never_widens_them() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let most = Slots::count();
+        // A machine that will not say keeps the answer its cores gave.
+        assert_eq!(warm_limit(None), most);
+        // 8 GB affords one, and there is always one: a render on a small
+        // machine is slower, never refused.
+        assert_eq!(warm_limit(Some(8 * GB)), 1);
+        assert_eq!(warm_limit(Some(2 * GB)), 1);
+        assert_eq!(warm_limit(Some(0)), 1);
+        assert_eq!(warm_limit(Some(16 * GB)), 2.min(most));
+        // And no amount of memory starts more than the slots allow.
+        assert_eq!(warm_limit(Some(24 * GB)), 4.min(most));
+        assert_eq!(warm_limit(Some(512 * GB)), most);
+    }
+
+    #[test]
     fn warm_workers_stay_loaded_during_a_render_and_reap_on_drop() {
         let pool = WarmPool::shared();
         assert!(!pool.is_active());
         {
-            let _outer = warm_for_render();
+            let _outer = warm_for_render(None);
             assert!(pool.is_active());
             {
-                let _inner = warm_for_render();
+                let _inner = warm_for_render(None);
                 assert!(pool.is_active());
             }
             assert!(pool.is_active(), "nested guards keep the pool active");

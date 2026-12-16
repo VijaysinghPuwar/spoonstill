@@ -985,9 +985,9 @@ before it is called a test**.
 |---|---|
 | Rust | **~69,100 lines** across 6 crates + a Tauri app · edition 2024, pinned to 1.94 |
 | UI | ~6,100 lines of hand-written HTML/CSS/JS — no framework, no build step |
-| Tests | **992 `#[test]` functions** — 58 unit-test modules, 23 integration suites |
+| Tests | **998 `#[test]` functions** — 58 unit-test modules, 23 integration suites |
 | Exit gates | **39** shell gates that render real media and assert real properties |
-| Decisions | **194 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
+| Decisions | **195 numbered decisions** in `decisions.md`, each Accepted / Open / Superseded |
 | Direct dependencies | **13 third-party crates** at runtime (plus one build-time, one dev-only) — and `spoonstill-core` has **none** |
 | `unsafe` | forbidden at the workspace root |
 | CI jobs per push | 8 — advisories, macOS, Windows, both installers executed, the update executed on both systems, and the gates |
@@ -1189,7 +1189,7 @@ Read in this order; later files never override earlier ones.
 
 | File | What it is |
 |---|---|
-| [`decisions.md`](decisions.md) | **Single source of truth.** 194 numbered decisions, each with the evidence that produced it. |
+| [`decisions.md`](decisions.md) | **Single source of truth.** 195 numbered decisions, each with the evidence that produced it. |
 | [`plan.md`](plan.md) | Milestones M0–M5, each with entry conditions, deliverables, and exit gates that are runnable commands. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks measured on real hardware, with reproduction commands. Evidence, not policy. |
 | [`PROCESS.md`](PROCESS.md) | How the work is actually done — reproduce, fix, prove the test fails without the fix. |

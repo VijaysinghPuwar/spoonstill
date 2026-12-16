@@ -39,6 +39,25 @@ use std::time::{Duration, Instant};
 
 use crate::error::MediaError;
 
+/// One spawn at a time, across every thread (D-228).
+///
+/// macOS has no `pipe2`. `std` makes a child's three pipes with `pipe` and
+/// marks each close-on-exec a call later, so a second thread that forks inside
+/// that window hands *its* child the first one's pipe ends. The first child's
+/// pipes then stay open for as long as that stranger lives: its stdin never
+/// ends, and the threads draining its stdout and stderr never reach the end.
+///
+/// Between two encoders that is a short wait, and nobody saw it. With a helper
+/// that lives as long as the render (D-227) it is a render that never returns.
+/// Measured: an eight-scene film whose every segment was written sat at 0% CPU
+/// for ten minutes, joining the reader of a helper that had already exited,
+/// while the helper started beside it held that pipe's other end as fd 21.
+///
+/// Holding this across `Command::spawn` puts the making of the pipes, the
+/// marking and the fork in one critical section, so no child started here can
+/// inherit another's. Every process this workspace starts is started here.
+static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The first gap between two looks at a child (D-149).
 ///
 /// `std::process::Child` has no portable timed wait, so waiting is a poll —
@@ -239,7 +258,13 @@ impl FfmpegCommand {
             .stderr(Stdio::piped());
         hide_console_window(&mut command);
 
-        let mut child = command.spawn().map_err(|source| {
+        let spawned = {
+            let _one_at_a_time = SPAWNING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            command.spawn()
+        };
+        let mut child = spawned.map_err(|source| {
             if source.kind() == std::io::ErrorKind::NotFound {
                 MediaError::BinaryMissing {
                     tool: tool_name(&self.program),
@@ -717,12 +742,18 @@ fn spawn_stdout_reader(stdout: std::process::ChildStdout) -> JoinHandle<Vec<u8>>
 
 fn spawn_line_reader(stdout: std::process::ChildStdout, tx: Sender<String>) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                // Keep draining until EOF if the child is still writing, so it
-                // never blocks on a full pipe before exiting.
-            }
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
+        // Read as bytes, not as `lines()`: that ends at the first line that
+        // is not UTF-8, and a child whose pipe is no longer read stops at the
+        // next full buffer. A stray byte costs one character of one line.
+        while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            let text = String::from_utf8_lossy(&line);
+            // A receiver that has gone away is no reason to stop reading
+            // either: the pipe is drained to its end, so a child still
+            // writing never blocks on a full one.
+            let _ = tx.send(text.trim_end_matches(['\n', '\r']).to_owned());
+            line.clear();
         }
     })
 }
@@ -1248,5 +1279,70 @@ mod tests {
             "the pause did not happen at all, so nothing ever waits between \
              attempts and D-094's backoff is gone"
         );
+    }
+
+    /// D-228. Children started in the same instant must not be handed each
+    /// other's pipes. `cat` ends when its input does, so one whose input was
+    /// closed and is still running has that input held open somewhere else —
+    /// and the only somewhere else is a child started beside it.
+    #[cfg(unix)]
+    #[test]
+    fn children_started_together_do_not_hold_each_others_pipes() {
+        const TOGETHER: usize = 8;
+        for round in 0..12 {
+            let barrier = Arc::new(std::sync::Barrier::new(TOGETHER));
+            let starting: Vec<_> = (0..TOGETHER)
+                .map(|_| {
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        FfmpegCommand::new("/bin/cat").spawn()
+                    })
+                })
+                .collect();
+            let mut children: Vec<FfmpegChild> = starting
+                .into_iter()
+                .map(|h| h.join().expect("the thread ran").expect("cat starts"))
+                .collect();
+            // Forwards on one round and backwards on the next, so a pipe held
+            // by a child started earlier is caught as surely as one held by a
+            // child started later.
+            if round % 2 == 1 {
+                children.reverse();
+            }
+            let mut stuck = None;
+            for (index, child) in children.iter_mut().enumerate() {
+                drop(child.take_stdin());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match child.try_status() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        _ => {
+                            stuck = Some(index);
+                            break;
+                        }
+                    }
+                }
+                if stuck.is_some() {
+                    break;
+                }
+            }
+            // Every one is stopped before any is joined, so a failure is a
+            // failed test rather than a hung one.
+            for child in &mut children {
+                let _ = child.kill();
+            }
+            for child in children {
+                let _ = child.wait();
+            }
+            assert_eq!(
+                stuck, None,
+                "round {round}: a child whose input was closed kept running, \
+                 so another child holds the other end of its pipe"
+            );
+        }
     }
 }

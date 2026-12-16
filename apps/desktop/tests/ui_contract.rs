@@ -1500,3 +1500,22 @@ fn the_subtitle_voice_and_project_lists_are_operable_from_the_keyboard() {
         "secondary modal dialogs lack Escape and Tab focus trapping"
     );
 }
+
+/// D-228. The passes that read the pictures fill the bar, and the film has to
+/// get it back empty: left full under "30 of 30" until the first scene was
+/// written, it read as finished, or as stuck.
+#[test]
+fn the_bar_is_handed_back_to_the_film_when_narration_starts() {
+    let js = code_only(&read("app.js"));
+    let at = js
+        .find("if (event.kind === \"audio\") {")
+        .expect("the render screen handles `audio` events");
+    let body = &js[at..js.len().min(at + 420)];
+    assert!(
+        body.contains("classList.contains(\"preparing\")")
+            && body.contains("classList.remove(\"preparing\")")
+            && body.contains("drawLine()"),
+        "the first narration does not take the bar back from the reading \
+         passes, so it sits full until the first scene is written: {body}"
+    );
+}

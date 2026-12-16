@@ -364,7 +364,13 @@ def align_with(model, wav, text_file, out_tsv):
 
 
 def align(models, wav, text_file, out_tsv):
-    """When each word of the script is said, from what a speech recognizer hears."""
+    """When each word of the script is said, from what a speech recognizer hears.
+
+    The recognizer's words are matched to the script's in order; a script word it heard is given
+    the time it heard it at, and a run of words it did not (a number written as a word and heard
+    as a digit, a name it spelled another way) shares the time between its neighbours by length.
+    The script's words are what is shown, so its spelling always wins.
+    """
     with open(text_file, encoding="utf-8") as f:
         script = f.read().split()
     if not script:
@@ -1254,6 +1260,13 @@ SCENE_PROMPTS = (
 ACTION_LABELS = frozenset((
     "punch", "kick", "slap", "sword", "explosion", "energy", "laser", "monster", "crash", "magic",
 ))
+# What makes a picture an impact for the camera. ACTION_LABELS is Recap Forge's list for *sound*,
+# where a glow earns a shimmer; for the camera a glow is not a blow. Measured on the 280-scene
+# chapter (D-228): with "magic" counted and "energy" accepted at 0.35, ten of the 24 pictures
+# called impact were a boy sitting still in front of a hologram ("magic" 0.28 to 0.77, "energy"
+# 0.36 to 0.39), while the four of a fighter wrapped in an aura read "energy" at 0.50 to 0.91.
+IMPACT_LABELS = ACTION_LABELS - {"magic"}
+ENERGY_FLOOR = 0.45
 CALM_LABELS = frozenset((
     "calm_talk", "calm_face", "calm_stand", "calm_eat",
     "calm_room", "calm_walk", "calm_game", "calm_think",
@@ -1392,7 +1405,11 @@ def bubbles(models, ffmpeg, list_file, out_tsv):
         act_mean_sum = sum(mean_probs[k] for k in ACTION_LABELS)
         if top_k == "system" and top_p >= 0.35 and top_p >= calm_max + 0.12:
             return "system"
-        if top_k in ACTION_LABELS and (top_p >= 0.35 or (act_max_sum >= 0.60 and top_p >= 0.25)) and top_p >= calm_max + 0.12:
+        if top_k == "energy":
+            sure = top_p >= ENERGY_FLOOR
+        else:
+            sure = top_p >= 0.35 or (act_max_sum >= 0.60 and top_p >= 0.25)
+        if top_k in IMPACT_LABELS and sure and top_p >= calm_max + 0.12:
             return "impact"
         if calm_mean >= 0.48 and act_mean_sum < 0.20 and max_probs["system"] < 0.20:
             return "calm"
@@ -1505,7 +1522,16 @@ def dilate_disc(img, r):
 
 def depth(models, ffmpeg, list_file):
     """Recap Forge's living pictures (D-225): for each picture, how near each part of it is, 1 the
-    nearest. FFmpeg 518x518 decodes run ahead on two threads while ONNX evaluates the current still.
+    nearest. Its `depth.estimate` — the whole picture squeezed to 518 square, ImageNet's mean and
+    spread, the model, then stretched between its 1st and 99.5th percentiles — and its
+    `_load_depth` — the near parts grown by 1.2% of the width so a character moves as one piece,
+    then blurred by 1.4% — done once here rather than on every render.
+
+    LIST_FILE holds one `picture<TAB>out file` a line. Each out file is `SSDEPTH1`, the map's
+    width and height (u32), the processed map (u16 a value, rows top down), then the unprocessed
+    map averaged down to 64 by 64, which is where Recap Forge reads the subject's depth from.
+
+    The pictures are decoded two ahead on their own threads, so the model never waits for one.
     """
     import concurrent.futures
     import numpy as np
@@ -1633,6 +1659,10 @@ def prepare(models):
 def worker(models):
     """Render-scoped pipe worker: keeps Kokoro and Whisper loaded across scenes of one render,
     exiting immediately on stdin EOF so a finished or stopped render never leaves a process."""
+    # The requests are UTF-8 whatever this machine's code page is. Left alone, a pipe on Windows is
+    # read in the ANSI one, and a project in a folder with an accent in its name is never found.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     kokoro_model = None
     whisper_model = None
     for raw in sys.stdin:

@@ -657,6 +657,9 @@ struct Fonts {
     faces: &'static [Face],
     /// Extra tracking between adjacent unshaped glyphs, as a share of `px`.
     tracking: f32,
+    /// The least a space may advance, as a share of `px`; `0.0` for the
+    /// font's own ([`ThemeStyle::word_gap`]).
+    word_gap: f32,
     advance: std::cell::RefCell<std::collections::HashMap<(usize, char, u32), f32>>,
     kern: std::cell::RefCell<std::collections::HashMap<(usize, char, char, u32), f32>>,
     /// Shaped runs, keyed by face and text. Not by size — see [`Placed`].
@@ -676,17 +679,26 @@ impl Fonts {
     }
 
     fn for_style(style: &ThemeStyle) -> Fonts {
-        Self::with_tracking(style.weight, style.tracking as f32)
+        Self::spaced(style.weight, style.tracking as f32, style.word_gap as f32)
     }
 
+    #[cfg(test)]
     fn with_tracking(weight: Weight, tracking: f32) -> Fonts {
-        Fonts {
-            faces: faces(weight),
-            tracking: if tracking.is_finite() && tracking > 0.0 {
-                tracking
+        Self::spaced(weight, tracking, 0.0)
+    }
+
+    fn spaced(weight: Weight, tracking: f32, word_gap: f32) -> Fonts {
+        let positive = |value: f32| {
+            if value.is_finite() && value > 0.0 {
+                value
             } else {
                 0.0
-            },
+            }
+        };
+        Fonts {
+            faces: faces(weight),
+            tracking: positive(tracking),
+            word_gap: positive(word_gap),
             advance: std::cell::RefCell::new(std::collections::HashMap::new()),
             kern: std::cell::RefCell::new(std::collections::HashMap::new()),
             shaped: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -786,6 +798,16 @@ impl Fonts {
         px / self.faces[face].units_per_em
     }
 
+    /// What `ch` advances the pen by, given what its face says: a space is
+    /// never narrower than the theme's [`ThemeStyle::word_gap`].
+    fn advance_with_gap(&self, ch: char, px: f32, advance: f32) -> f32 {
+        if ch == ' ' && self.word_gap > 0.0 {
+            advance.max(self.word_gap * px)
+        } else {
+            advance
+        }
+    }
+
     /// Advance width of one run at `px`.
     fn measure_run(&self, run: &Run, line: &str, px: f32) -> f32 {
         let text = &line[run.at.clone()];
@@ -811,7 +833,7 @@ impl Fonts {
                     width += step;
                 }
             }
-            width += self.advance_of(run.face, ch, px);
+            width += self.advance_with_gap(ch, px, self.advance_of(run.face, ch, px));
             previous = Some(ch);
         }
         width
@@ -1102,14 +1124,9 @@ pub fn render_words(
     };
 
     let measure = |word: &str, px: f64| f64::from(fonts.measure(word, px as f32));
-    let space_of = |px: f64| -> f64 {
-        let raw = measure(" ", px);
-        if fonts.tracking > 0.0 {
-            raw.max(0.38 * px) + 2.0 * f64::from(fonts.tracking) * px
-        } else {
-            raw
-        }
-    };
+    // The gap between two words: a space, no narrower than the theme allows,
+    // and the tracking a letter on either side of it would have had.
+    let space_of = |px: f64| -> f64 { measure(" ", px) + 2.0 * f64::from(fonts.tracking) * px };
     #[allow(clippy::cast_precision_loss)]
     let gaps = words.len().saturating_sub(1) as f64;
     let plain_width = |px: f64| -> f64 {
@@ -1312,7 +1329,7 @@ fn lay(fonts: &Fonts, glyphs: &mut Mask, line: &str, px: f32, mut pen: f32, base
             let gx = (pen + m.xmin as f32).round() as isize;
             let gy = (baseline - (m.ymin + m.height as i32) as f32).round() as isize;
             blit(glyphs, &m, &bitmap, gx, gy);
-            pen += m.advance_width;
+            pen += fonts.advance_with_gap(ch, px, m.advance_width);
             previous = Some(ch);
             in_run = true;
         }
@@ -2600,6 +2617,44 @@ mod tests {
             "tracked word gaps collapsed into inter-letter spacing: {} vs {}",
             three.canvas.width(),
             one.canvas.width()
+        );
+    }
+
+    /// D-228. `stranger` drew "OPENSHIS" and "ANDABIG": its edge took most of
+    /// Fraunces's narrow space. The floor widens a space and nothing else.
+    #[test]
+    fn a_word_gap_widens_spaces_and_leaves_letters_alone() {
+        let plain = Fonts::spaced(Weight::SerifBlack, 0.0, 0.0);
+        let gapped = Fonts::spaced(Weight::SerifBlack, 0.0, 0.36);
+        let px = 60.0;
+        assert!(
+            plain.measure(" ", px) < 0.36 * px,
+            "the face's own space is already as wide as the floor, so this tests nothing"
+        );
+        assert!((gapped.measure(" ", px) - 0.36 * px).abs() < 1e-3);
+        assert!(
+            (gapped.measure("OPENS", px) - plain.measure("OPENS", px)).abs() < 1e-4,
+            "the floor moved letters inside a word"
+        );
+        let extra = gapped.measure("A BIG BOY", px) - plain.measure("A BIG BOY", px);
+        let per_gap = 0.36 * px - plain.measure(" ", px);
+        assert!(
+            (extra - 2.0 * per_gap).abs() < 1e-2,
+            "two spaces should have widened by {per_gap} each, and the line grew {extra}"
+        );
+        // What is measured is what is drawn: the picture is wider by the same.
+        let wide = |fonts: &Fonts| {
+            let mut mask = Mask::new(900, 120);
+            lay(fonts, &mut mask, "A BIG BOY", px, 10.0, 80.0);
+            (0..900)
+                .rev()
+                .find(|&x| (0..120).any(|y| mask.a[y * 900 + x] > 0))
+                .expect("something was drawn")
+        };
+        let drawn = wide(&gapped) as f32 - wide(&plain) as f32;
+        assert!(
+            (drawn - extra).abs() <= 2.0,
+            "measured {extra} wider and drew {drawn} wider"
         );
     }
 

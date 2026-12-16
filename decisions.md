@@ -11657,3 +11657,156 @@ frames.
   across DOM redraws; project and voice list items activate on `Enter` / `Space`;
   and `kit-dialog` and `silent-dialog` trap `Tab` focus and close on `Escape`,
   returning focus to the control that opened them.
+
+### D-228 — D-227 checked before it shipped: a render that never returned, words that ran together, a glow read as a blow, and the memory the warm workers hold · Accepted
+
+**Asked 2026-12-16**: test all of D-227 as a user would, fix what is wrong,
+and only then release it. D-227 was written and measured by another agent;
+nothing in it had been rendered by anyone else. Its checks all passed —
+format, clippy, 971 tests — and the first film rendered from it never finished.
+
+#### What held, measured again
+
+On the same 280-scene chapter, from a copy with no cache, against the caches
+the build before D-227 had left:
+
+| Claim in D-227 | Measured here |
+|---|---|
+| The sharded picture pass reads what the single pass read | **280 of 280** readings identical in all eight numbers |
+| The depth maps are the same | all 280 within **1 part in 65,535** of the old ones (none byte-identical: four processes of two threads round the last bit differently from one of eight) |
+| A warm worker speaks what a single call spoke | the **110** lines of one sentence are byte-identical `.wav` files; the other 169 are shorter by 0.018 to 0.109 s each, 6.76 s in all, which is D-226's pause scaling at 1.1× and nothing else |
+| `dilate_disc` rewritten, no pixel different | **0.0** over eight shapes and radii; 1.58 ms to 0.45 ms |
+| The fast frame drawer is the slow one | its test keeps the per-pixel drawer and compares every byte |
+| Cold render 702 s to 536 s | **581 s** here (pictures 72.3 s, depth 42.0 s), on a machine doing other work: 1.21× where D-227 measured 1.31× |
+| Both channels carry the voice | mean **−22.7 dB** left and right, peak −4.3 dB, no silence of 1.2 s or more; **−19.8 LUFS** integrated (D-227's "−22.8 LUFS" is the mean volume in dB, not LUFS) |
+| A stopped render leaves nothing | stopped at 2, 5 and 12 s: gone in 0.21, 0.27 and 0.66 s, no helper and no encoder left |
+
+#### A render that never returned
+
+An eight-scene film wrote all eight segments and then sat at 0% CPU for ten
+minutes, until it was killed. It was in `WarmGuard::drop`, joining the thread
+that drains a worker's stdout, and that worker had already exited. `lsof`
+showed why: the *other* worker, still alive and waiting its turn to be told to
+leave, held that pipe's far end as its file descriptor 21.
+
+macOS has no `pipe2`. `std` makes a child's pipes with `pipe` and marks them
+close-on-exec one call later, so a second thread that forks inside that window
+hands its own child the first one's pipe ends. This has always been true here
+— audio workers and segment workers have started children side by side since
+D-044 — and never mattered, because every child was short-lived and the wait
+ended when the stranger did. D-227's workers live as long as the render, and
+are started together at its first two lines. One waits for the other to be
+told to leave; the other is not told until the first is done with.
+
+- **`SPAWNING`**, in `spoonstill-media::command`: one mutex held across
+  `Command::spawn`, so the making of the pipes, the marking and the fork are
+  one critical section. Every process this workspace starts is started there.
+  `children_started_together_do_not_hold_each_others_pipes` starts eight
+  `cat`s on a barrier, ends each one's input in turn and requires it to exit.
+  With the lock taken out it failed **three runs of three**, at rounds 4, 2
+  and 1; with it, it passes.
+- **`WarmPool::leave`** now ends every worker's input before it waits for any
+  of them. They leave together rather than one 50 ms grace at a time, and none
+  is waited for while another could still be holding a pipe of its.
+- **Twelve cold renders in a row** of the eight-scene project, each under a
+  time limit: all finished, none left a helper.
+
+#### Words that ran together
+
+`stranger` drew *"A BOY OPENSHIS EYES, ANDABIG"*. Fraunces has a narrow space,
+and an outline grows every letter by its own width on both sides — so a 0.075
+edge takes 0.15 of the type size out of each gap, which was most of it.
+`storybook`, with a 0.085 edge, was a little better and for the same reason no
+good. Tracking did not help: it moves letters apart, and words by the same
+amount.
+
+`ThemeStyle::word_gap` is the least a space may be, as a fraction of the type
+size; `0.0` leaves the font's own. `stranger` is 0.36 and `storybook` 0.34.
+`cinematic` is 0.38, which is the number its word-timed gap already had
+written into `render_words`; that special case is gone and the gap is now a
+space no narrower than the theme allows plus the tracking either side of it —
+the same figure, 0.50 of the type size. The other sixteen themes are `0.0` and
+draw what they drew, as their pinned hashes say. Looked at in 16:9, 9:16 and
+1:1; `system` and `cinematic` were right as D-227 left them.
+
+The cache key of a subtitled segment was the theme's name, not its numbers, so
+a segment drawn in one of these looks by a build between D-227 and this one
+would have been handed back with its words still run together. No such build
+was released, but test builds are used on real projects. `key_fields` now
+carries `gap=` for a look that sets one; the sixteen that set none key exactly
+as they did, so no film already rendered is made again.
+
+#### A glow is not a blow
+
+D-227 called 24 of the 280 pictures `impact`. Fourteen were — the monsters, the
+explosion, the asteroid, a fighter wrapped in an aura. Ten were a boy sitting
+on a bed in front of a hologram. `ACTION_LABELS` is Recap Forge's list for
+*sound*, where a glow earns a shimmer, and it carries `magic` and `energy`:
+
+| Picture | Top label |
+|---|---|
+| the ten hologram and status-panel scenes | `magic` 0.28 to 0.77, or `energy` 0.36 to 0.39 |
+| the four aura scenes | `energy` 0.50 to 0.91 |
+
+For the camera, `IMPACT_LABELS` is that list without `magic`, and `energy`
+counts from 0.45, which is the gap between the two groups. Eleven pictures are
+now `impact` and every one is action but one (a dojo with a bout behind the
+speaker, `kick` 0.45). The thirteen that left are `normal`; the 24 `calm` and
+2 `system` did not move, and no reading's eight numbers changed.
+`BUBBLE_FINDER` is `clip-b32q-w34-sal-mood-4`, so a picture read under the old
+rule is read again.
+
+#### What the warm workers hold
+
+A single call loads the one model it needs: about 570 MB, which is what
+`Slots::count` was sized on. A warm worker has spoken a line *and* timed one,
+so it holds Kokoro and Whisper both — **0.99 to 1.37 GB** each over the
+280-scene render, four of them, for the whole render, beside the segment
+workers D-144 sizes against 70% of the same memory. On 24 GB that is nothing.
+On 8 GB it is the machine.
+
+`warm_for_render` now takes the machine's memory, and the pool holds no more
+workers than 25% of it affords at 1.4 GB each: one on 8 GB, two on 16, all
+four from 23 GB. A call that finds them busy is made the way every call was
+made before D-227 — its one model loaded, and gone — so nothing waits and
+nothing is refused; the smaller machine spends seconds instead of memory. A
+machine that will not say how much it has keeps the cores' answer: memory
+narrows a pool and never widens one, as in D-144.
+
+#### Three smaller things
+
+- **The pipe to a worker is UTF-8 on every platform.** The requests carry
+  paths. Left alone, Python reads a pipe on Windows in the ANSI code page, and
+  a project under a folder with an accent in its name would never be found —
+  where the single calls before D-227 passed the same path as an argument and
+  found it. The worker now sets both ends to UTF-8.
+- **The line reader does not stop at a bad byte.** `lines()` ends at the first
+  line that is not UTF-8, and a child whose pipe is no longer read stops at
+  the next full buffer. It reads bytes and converts them leniently.
+- **The bar goes back to the film when the first narration is in.** The two
+  reading passes fill the bar as they go, and nothing emptied it: on a cold
+  30-scene render in the window it sat full under *"Measuring depth for
+  living pictures — 30 of 30"* while narration was being spoken, until the
+  first scene was written. A full bar is a finished render or a stuck one. The
+  first `audio` event now clears it and writes *"0 of 30"*; watched on a cold
+  12-scene render, frame by frame.
+
+#### What a worker holds over time
+
+One warm worker, 160 lines spoken and timed one after another: 1150 MB at 40
+lines, 1257 at 80, 1205 at 120, **1041 at 160**, no error. It does not grow,
+so the 1.4 GB the bound assumes is its ceiling and not a point on a slope.
+
+#### In the window
+
+On a home with no voices installed and on one with them: the list of looks
+steps with the arrow keys and draws each one as it lands; the preview is the
+shape of the film in 16:9 and 9:16; the install dialog keeps Tab inside itself
+and closes on Escape; a cold render names each pass with its count, and its
+film is 1080×1920 with the voice on both channels and no helper left behind.
+
+**Verified:** `cargo fmt --all --check`; `cargo clippy --workspace
+--all-targets -- -D warnings`; `cargo test --workspace`, **977 passed**;
+`node scripts/ui-smoke.mjs apps/desktop/ui/app.js`. Six tests are new: the
+pipes, the memory bound, the word gap in the style table, as drawn and in the
+cache key, and the bar.
