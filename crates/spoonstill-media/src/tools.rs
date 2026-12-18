@@ -800,6 +800,15 @@ mod tests {
             short_version("ffmpeg version n6.1-static https://johnvansickle.com"),
             "n6.1-static"
         );
+        // An untagged build, as FFmpeg's own `version.sh` names one: the
+        // nightlies most Windows machines install. This one's, 2026-12-19.
+        assert_eq!(
+            short_version(
+                "ffmpeg version N-128915-g3d16b774d7-20261115 Copyright (c) 2000-2026 \
+                 the FFmpeg developers"
+            ),
+            "N-128915-g3d16b774d7-20261115"
+        );
         // Nothing to parse: the line itself is the answer.
         assert_eq!(
             short_version("some other build banner"),
@@ -825,11 +834,15 @@ mod tests {
             !version.contains("could not be run"),
             "a runnable ffmpeg reported {version:?}"
         );
+        // A release (`9.0.1`, gyan.dev's `7.1-full_build-…`), a tagged build
+        // (`n6.1`), or an untagged one (`N-128915-g3d16b774d7-…`). The last
+        // is what BtbN's Windows nightlies say, and until 2026-12-19 this
+        // test failed on every machine that had one.
         assert!(
             version
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_ascii_digit() || c == 'n'),
+                .is_some_and(|c| c.is_ascii_digit() || c == 'n' || c == 'N'),
             "{version:?} does not look like a version"
         );
     }

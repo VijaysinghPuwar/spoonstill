@@ -862,6 +862,9 @@ impl Kit {
                 cleanup();
                 return Err(TtsError::NoAudio {
                     provider: ID.to_owned(),
+                    // A voice on this computer gives the same answer however often it
+                    // is asked; there is no service to wait for (D-231).
+                    later: false,
                     text: opening(text),
                     detail: format!("word timing failed: {detail}"),
                 });
@@ -896,6 +899,7 @@ impl Kit {
                     cleanup();
                     return Err(TtsError::NoAudio {
                         provider: ID.to_owned(),
+                        later: false,
                         text: opening(text),
                         detail: format!("word timing failed: {}", last_line(&finished.stderr)),
                     });
@@ -910,12 +914,14 @@ impl Kit {
         })?;
         let words = parse_words(&tsv).ok_or_else(|| TtsError::NoAudio {
             provider: ID.to_owned(),
+            later: false,
             text: opening(text),
             detail: "word timing answered in a form this build cannot read".to_owned(),
         })?;
         if words.len() != text.split_whitespace().count() {
             return Err(TtsError::NoAudio {
                 provider: ID.to_owned(),
+                later: false,
                 text: opening(text),
                 detail: format!(
                     "word timing returned {} words for a caption of {}",
@@ -1647,6 +1653,7 @@ impl Provider for Kokoro {
                     let _ = std::fs::remove_file(destination);
                     return Err(TtsError::NoAudio {
                         provider: ID.to_owned(),
+                        later: false,
                         text: opening(request.text),
                         detail: "no output".to_owned(),
                     });
@@ -1657,6 +1664,7 @@ impl Provider for Kokoro {
                 let _ = std::fs::remove_file(destination);
                 return Err(TtsError::NoAudio {
                     provider: ID.to_owned(),
+                    later: false,
                     text: opening(request.text),
                     detail,
                 });
@@ -1692,6 +1700,7 @@ impl Provider for Kokoro {
                     let _ = std::fs::remove_file(destination);
                     return Err(TtsError::NoAudio {
                         provider: ID.to_owned(),
+                        later: false,
                         text: opening(request.text),
                         detail: last_line(&finished.stderr),
                     });

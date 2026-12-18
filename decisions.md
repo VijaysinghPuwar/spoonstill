@@ -11952,3 +11952,171 @@ often as that test requires and no oftener.
 
 **Verified:** `cargo test -p spoonstill-cli`, which holds the README to the
 gates, the tests, the suites, the lines and the decisions that exist.
+
+### D-231 — One silent line no longer stops the film: it is asked for again after the rest; the pictures are read while the lines are spoken; an edge-tts older than 7.4 is named · Accepted
+
+**Asked 2026-12-19**, with this machine's logs: *"optimise this application for
+windows."* The logs are `runs.csv` and `runs-previous.csv`, 2026-10-31 to
+2026-12-18, from a Ryzen 7 7700X with an RTX 3060 on Windows 11.
+
+#### What the logs said
+
+On 2026-12-18 a 720-scene project was rendered six times between 06:01 and
+09:28 and never finished. Three runs were stopped by hand. The other three
+ended the same way:
+
+| Ended | Lines that failed | How | Scenes never started |
+|---|---|---|---|
+| 07:17 | 083 | silence, 15 attempts over 5 minutes | 621 |
+| 09:11 | 133, 149 | silence, 18 attempts over 43 minutes | 569 |
+| 09:28 | 165, 174 | silence, 15 attempts over 3 minutes; 174 never answered | 542 |
+
+117 of the 176 lines spoken that day needed more than one attempt, and the
+mean was 3.8. Across both logs, **39 renders in six projects** ended with
+*"N more scenes were not started"* (`dragon b` alone 17 times).
+
+Each ending is D-174 doing what it says. Stage one stops admitting work when
+a line fails, because a failure there used to be the line's, or the machine's.
+This failure is neither. Lines 083, 133 and 149 were asked for again the next
+morning, one at a time, three times each, with the same voice and the same
+`edge-tts` 7.3.1: **nine of nine spoke on the first request.** The text is not
+the cause; the service's load at that moment is.
+
+#### A line worth asking for later goes to the back
+
+`TtsError::NoAudio` now carries `later`. It is true only where `edge` ran out
+of attempts on something transient (`gave_up`). It is false for a line that
+has nothing speakable in it, a voice that refused it, a take with zero bytes,
+and every Kokoro failure: a voice on this computer gives the same answer
+however often it is asked.
+
+`pool::pipeline_requeuing` takes a `Requeue`. A stage-one failure that is
+`later` sends the line to the back of the queue and admission continues. When
+every other line has had its turn, the line is asked for again,
+`LATER_PAUSE` (30 s) after it failed, for at most `LATER_ROUNDS` (2) more
+rounds. If it is still silent after that, the error is the line's own, and the
+run ends naming that line alone: every other scene is already encoded, and the
+next render reuses them.
+
+What keeps this from hiding real trouble:
+
+- **A breaker.** `later_streak` (twice the narration workers, at least eight)
+  such failures in a row, with nothing spoken between, ends the run as D-174
+  did. That is a service that is down, not a line it dislikes.
+- **A lasting failure still stops at once.** Anything not `later` sets the
+  stop flag as before.
+- **Stop reaches the pause** (D-186): it is `cancel.sleep`, not a sleep.
+- **"Asked again later" is said only of a line that really will be.** The
+  first end-to-end run printed it three times for a line that was sent back
+  twice. The message now comes from the pool, at the moment it sends a line
+  back (`Requeue::requeued`).
+
+The window shows a `retrying` event as a note, not a failure, and the CLI
+prints `later  083: asked again after the other scenes`.
+
+#### The pictures are read while the lines are spoken
+
+The first run on 2026-12-18 spent **305.7 s reading thought bubbles and 292.3 s
+measuring depth** before the first line was asked for: about ten minutes of
+narration that could have been happening. `plan_cuts` now runs on its own
+thread inside the render's scope and publishes into a `OnceLock`. Stage one
+starts at once, and stage two waits for the cuts before its first scene.
+`Planning` is a guard. If planning panics, it fills the cell with `None` and
+requests a stop, so no segment worker waits for ever. Later runs that day
+planned in seconds from cache, so this helps a project's first render only,
+which is the one that is longest.
+
+It saves time only when narration is the slower stage. A segment still waits
+for the cuts, and before this the pool already encoded while it narrated
+(D-146). Edge is asked at most two lines at a time, 1.2 s apart (D-195), so a
+day like 2026-12-18 is one where narration is slower. Measured on the 48
+first scenes of that project, cold, Recap camera with karaoke on NVENC, the
+old build against this one, with a stand-in `edge-tts` that answers every
+line with a real take after a fixed wait:
+
+| Each line takes | Before | After | |
+|---|---|---|---|
+| 1.4 s (three real calls, 2026-12-19) | 135.3 s | 134.6 s | encoding is slower; nothing to gain |
+| 15 s (lines that need retries) | 412.4 s | 371.4 s | the 48 pictures' planning, saved |
+| Kokoro, on this computer | 170.3 s | 167.2 s | voices and pictures share the CPU |
+
+The same film both times, 7,488 frames. At 720 pictures the planning was ten
+minutes, which is what a cold render like that day's saves. The Kokoro run
+held at most 12 Python processes and 3.0 GB, and the machine's free memory
+went no lower than 3.8 GB of 15.2.
+
+The bar no longer jumps to "rendering" while the pictures are still being read
+and narration arrives; it reads *"Reading pictures for camera — 312 of 720; 41
+narrations ready"*.
+
+#### An edge-tts older than 7.4 is named, not replaced
+
+The machine's private copy (D-207) was 7.3.1, and PyPI has 7.4.2. Read in the
+7.4.2 source: when the service closes the connection before any audio,
+`Communicate.stream` now asks again itself, twice, one second and then two
+apart, inside one process. That is the event 7.3.1 reports as
+`NoAudioReceived`, the "answered with silence" above. Each retry spoonstill
+makes is a new Python process, measured at 0.6 to 0.8 s to start on Windows
+(`edge-tts --version`; FFmpeg's is 50 ms), before it asks anything.
+
+7.4 also adds a receive timeout. It is **not** claimed as a gain: it is 60 s,
+and `speak_timeout` already stops a quiet line at 60 s plus 30 ms per
+character.
+
+So `edge::outdated` reads `--version`: the answer the check before a render
+has just had, kept for it and taken once, so a render starts Python for its
+version once and not twice (the stand-in's log: one `--version`, then the
+line). When some line
+in the render needs `edge` and the copy is older than `CURRENT_FROM` (7.4.0),
+the render warns before the pool. The window then offers its existing **Update voice tool**
+button once the render is over, because pip cannot replace a tool a render is
+running. It never updates by itself: fetching from the network happens when
+the operator presses the button (D-012, D-207). 7.4.2's CLI flags and its SRT
+(`00:00:00,050 --> 00:00:01,187`) are what `edge.rs` already reads, and
+D-215 already classifies `IncompleteAudio` and `ConnectionClosedBeforeAudio`.
+On this machine `still voices --install` took the copy to 7.4.2, and a
+four-scene render with karaoke subtitles came out right through it.
+
+#### A test that failed on this machine's FFmpeg
+
+`the_ffmpeg_on_this_machine_reports_a_version` wanted a version to begin with
+a digit or `n`. This machine's FFmpeg says `N-128915-g3d16b774d7-20261115`:
+an untagged build, as FFmpeg's own `version.sh` names one, which is what
+BtbN's Windows nightlies are. The program was right, since `short_version`
+keeps a banner it does not recognise whole and the version is only shown.
+The test now accepts `N`, and the banner is one of the cases it reads.
+
+#### Measured and not adopted: DirectML
+
+With `onnxruntime-directml` 1.24.4 in a scratch venv, the depth model ran in
+**88 ms on the RTX 3060** against 471 ms on four CPU threads, with identical
+output (max abs difference 0, correlation 1.0). The Radeon iGPU took 1,130 ms.
+The quantized CLIP model **crashed the process** on DirectML. Shipping it
+would mean `onnxruntime-directml` beside the `onnxruntime` that `kokoro-onnx`
+requires, in one venv (both packages provide the same module), for one of the two
+models. Most of what it would save now runs while lines are spoken. It stays
+here as a measured option.
+
+#### Verified
+
+- `pool::` 22 tests, six of them new.
+  - Fix-off: with requeuing disabled, four fail. With an uninterruptible
+    pause, `stop_interrupts_the_pause_before_a_retry` fails (*"Stop waited
+    out the pause: 12.0s"*). With "asked again" said on every failure,
+    `an_item_that_keeps_failing_is_its_failure_after_its_rounds` fails.
+- `edge::` 69 tests, including `a_line_that_ran_out_of_attempts_is_worth_asking_for_later`,
+  `an_edge_tts_older_than_7_4_is_said_to_be` and
+  `the_version_the_check_read_is_used_once_and_only_for_its_program`, which
+  fails when the kept answer is reused rather than taken.
+- `ui_contract.rs` holds `OUTDATED_TOOL_MARK` in `app.js` to `OUTDATED_OPENING`
+  in `edge.rs`.
+- End to end, on this machine, with scenes 081 to 092 of the project above
+  and a stand-in `edge-tts` that passes every call through to the real one,
+  except that it answers scene 083 with silence:
+  1. **Silent for 15 calls:** 083 was sent back, the other eleven were
+     encoded, 083 spoke after the pause, and the 12-scene film was 60.25 s of
+     H.264 and AAC that decodes without error.
+  2. **Never answering:** exit 1, naming 083 alone, with no scene "not
+     started": 45 calls, three rounds of 15, and 11 segments on disk.
+  3. **The same project rendered again** with the stand-in answering: 11
+     narrations and 11 segments reused, one call, 10 s.

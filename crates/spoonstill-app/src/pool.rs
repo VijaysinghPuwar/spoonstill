@@ -277,6 +277,100 @@ where
     F: Fn(usize, &T) -> Result<A, E1> + Sync,
     G: Fn(usize, &T, &A) -> Result<B, E2> + Sync,
 {
+    pipeline_requeuing(
+        items,
+        order,
+        first_jobs,
+        second_jobs,
+        cancel,
+        &Requeue::never(),
+        first,
+        second,
+    )
+}
+
+/// What stage one does with a failure that could go the other way on a later
+/// try (D-231).
+///
+/// Without this, any stage-one failure ends admission for the whole run —
+/// right for a failure that will repeat, and ruinous for one that will not. On
+/// 2026-12-18 a 720-scene film was started six times in three hours. Three of
+/// those runs stopped on one or two lines the voice service had answered with
+/// silence, with up to **621 scenes never started**, and each restart began
+/// again from wherever that one line sat.
+pub struct Requeue<'a, E> {
+    /// Whether this failure is worth another try once the rest have had
+    /// theirs. `false` for everything ends admission exactly as before.
+    pub later: &'a (dyn Fn(&E) -> bool + Sync),
+    /// How many more times one item is tried after its first failure.
+    pub rounds: u32,
+    /// How many such failures in a row, with **nothing succeeding between
+    /// them**, mean the trouble is the run's and not the item's. The streak
+    /// that trips it ends admission just as a lasting failure does, so a
+    /// service that has gone away entirely still stops the run in minutes
+    /// instead of failing every remaining item one at a time.
+    pub streak: usize,
+    /// How long after its failure an item waits before it is tried again.
+    /// Only ever waited at the end of the run, when there is nothing else
+    /// left to do; the operator's Stop interrupts it (D-186).
+    pub pause: std::time::Duration,
+    /// Told each time an item is sent to the back, with the failure that sent
+    /// it — and only then, so a caller that says "asked again later" never
+    /// says it of an item that will not be.
+    pub requeued: &'a (dyn Fn(usize, &E) + Sync),
+}
+
+impl<E> Requeue<'_, E> {
+    /// Every failure ends admission: what [`pipeline_in`] has always done.
+    #[must_use]
+    pub fn never() -> Self {
+        Requeue {
+            later: &|_| false,
+            rounds: 0,
+            streak: 1,
+            pause: std::time::Duration::ZERO,
+            requeued: &|_, _| {},
+        }
+    }
+}
+
+/// [`pipeline_in`], with failures `requeue` calls worth another try sent to
+/// the back of the queue rather than ending the run (D-231).
+///
+/// Every guarantee of [`pipeline`] holds. What changes is what one stage-one
+/// failure does:
+///
+/// - **One `requeue.later` accepts** goes to the back: every item still in
+///   `order` is admitted first, and stage two carries on with all of them.
+///   Once `order` is spent, the failed items are tried again, each at most
+///   `requeue.rounds` more times and no sooner than `requeue.pause` after it
+///   failed. Its slot holds the latest failure meanwhile, so an item the run
+///   never got back to is still reported as the failure it was — never as
+///   "not started" and never as a success.
+/// - **`requeue.streak` of them in a row**, with no success between, ends
+///   admission as any other failure does.
+/// - **Anything else** ends admission at once, exactly as before.
+#[must_use]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn pipeline_requeuing<T, A, B, E1, E2, F, G>(
+    items: &[T],
+    order: &[usize],
+    first_jobs: usize,
+    second_jobs: usize,
+    cancel: &Cancel,
+    requeue: &Requeue<'_, E1>,
+    first: F,
+    second: G,
+) -> (Staged<A, E1>, Staged<B, E2>)
+where
+    T: Sync,
+    A: Send,
+    B: Send,
+    E1: Send,
+    E2: Send,
+    F: Fn(usize, &T) -> Result<A, E1> + Sync,
+    G: Fn(usize, &T, &A) -> Result<B, E2> + Sync,
+{
     debug_assert_eq!(order.len(), items.len(), "the order names every item");
     debug_assert!(
         {
@@ -296,6 +390,12 @@ where
 
     let next = AtomicUsize::new(0);
     let first_failed = AtomicBool::new(false);
+    // Failures `requeue.later` accepted since the last success.
+    let streak = AtomicUsize::new(0);
+    // What to try again once `order` is spent: the item, when it failed, and
+    // how many times it has been tried again already.
+    let again: Mutex<std::collections::VecDeque<(usize, std::time::Instant, u32)>> =
+        Mutex::new(std::collections::VecDeque::new());
     let firsts: Mutex<Vec<Option<Result<A, E1>>>> =
         Mutex::new((0..items.len()).map(|_| None).collect());
     let seconds: Mutex<Vec<Option<Result<B, E2>>>> =
@@ -319,20 +419,60 @@ where
                     if cancel.is_requested() || first_failed.load(Ordering::SeqCst) {
                         break;
                     }
-                    let Some(&index) = order.get(next.fetch_add(1, Ordering::SeqCst)) else {
-                        break;
-                    };
+                    let (index, tried_again) =
+                        if let Some(&index) = order.get(next.fetch_add(1, Ordering::SeqCst)) {
+                            (index, 0)
+                        } else {
+                            // `order` is spent, so what is left is the items
+                            // that failed in a way worth trying again (D-231).
+                            // A producer that finds none leaves: one that
+                            // sends an item back is still running, and takes
+                            // it up again itself.
+                            let Some((index, failed_at, tried)) =
+                                again.lock().ok().and_then(|mut queue| queue.pop_front())
+                            else {
+                                break;
+                            };
+                            cancel.sleep(requeue.pause.saturating_sub(failed_at.elapsed()));
+                            if cancel.is_requested() || first_failed.load(Ordering::SeqCst) {
+                                // Its slot already holds the failure, which
+                                // is what it is reported as.
+                                break;
+                            }
+                            (index, tried)
+                        };
                     let Some(item) = items.get(index) else { break };
 
                     match first(index, item) {
                         Ok(value) => {
+                            streak.store(0, Ordering::SeqCst);
                             if let Ok(mut handoff) = handoff.lock() {
                                 handoff.ready.push_back((index, value));
                             }
                             arrived.notify_one();
                         }
                         Err(error) => {
-                            first_failed.store(true, Ordering::SeqCst);
+                            if (requeue.later)(&error) {
+                                let in_a_row = streak.fetch_add(1, Ordering::SeqCst) + 1;
+                                if in_a_row >= requeue.streak.max(1) {
+                                    first_failed.store(true, Ordering::SeqCst);
+                                } else if tried_again < requeue.rounds
+                                    && let Ok(mut queue) = again.lock()
+                                {
+                                    queue.push_back((
+                                        index,
+                                        std::time::Instant::now(),
+                                        tried_again + 1,
+                                    ));
+                                    drop(queue);
+                                    (requeue.requeued)(index, &error);
+                                }
+                            } else {
+                                first_failed.store(true, Ordering::SeqCst);
+                            }
+                            // Kept whether or not it is tried again: a later
+                            // success overwrites it, and an item the run never
+                            // gets back to is reported as the failure it was.
                             if let Ok(mut slot) = firsts.lock() {
                                 slot[index] = Some(Err(error));
                             }
@@ -829,6 +969,281 @@ mod tests {
                  have finished, not been abandoned"
             );
         }
+    }
+
+    /// The failure D-231 is about: a voice service that answered one line with
+    /// silence. It must not stop the film — every other item is admitted and
+    /// finishes both stages — and the line is asked for again only after all
+    /// of them, and speaks.
+    #[test]
+    fn a_failure_worth_trying_later_does_not_stop_the_others() {
+        let items: Vec<u32> = (0..20).collect();
+        let tries = Mutex::new(Vec::new());
+        let later = |e: &String| e.starts_with("silence");
+        let (firsts, seconds) = pipeline_requeuing(
+            &items,
+            &(0..20).collect::<Vec<_>>(),
+            1,
+            1,
+            &Cancel::new(),
+            &Requeue {
+                later: &later,
+                rounds: 2,
+                streak: 8,
+                pause: Duration::ZERO,
+                requeued: &|_, _| {},
+            },
+            |index, item: &u32| -> Result<u32, String> {
+                let mut tries = tries.lock().unwrap();
+                tries.push(index);
+                if index == 3 && tries.iter().filter(|&&i| i == 3).count() == 1 {
+                    return Err("silence for this line".to_owned());
+                }
+                Ok(*item)
+            },
+            |_, _, value: &u32| -> Result<u32, String> { Ok(value * 10) },
+        );
+
+        for (index, outcome) in firsts.iter().enumerate() {
+            assert!(
+                matches!(outcome, Outcome::Done(Ok(v)) if *v == items[index]),
+                "item {index} was not spoken: {outcome:?}"
+            );
+        }
+        for (index, outcome) in seconds.iter().enumerate() {
+            assert!(
+                matches!(outcome, Outcome::Done(Ok(v)) if *v == items[index] * 10),
+                "item {index} has no segment: {outcome:?}"
+            );
+        }
+        let tries = tries.into_inner().unwrap();
+        assert_eq!(tries.len(), 21, "one more request, for the one line");
+        assert_eq!(
+            tries.last(),
+            Some(&3),
+            "asked again only after every other line: {tries:?}"
+        );
+    }
+
+    /// A line that never speaks is tried its rounds and then reported as the
+    /// failure it was — not as "not started", not as a success — while every
+    /// other item still finishes.
+    #[test]
+    fn an_item_that_keeps_failing_is_its_failure_after_its_rounds() {
+        static TRIES: AtomicU32 = AtomicU32::new(0);
+        static SENT_BACK: AtomicU32 = AtomicU32::new(0);
+        TRIES.store(0, Ordering::SeqCst);
+        SENT_BACK.store(0, Ordering::SeqCst);
+        let items: Vec<u32> = (0..10).collect();
+        let later = |_: &String| true;
+        let (firsts, seconds) = pipeline_requeuing(
+            &items,
+            &(0..10).collect::<Vec<_>>(),
+            2,
+            2,
+            &Cancel::new(),
+            &Requeue {
+                later: &later,
+                rounds: 2,
+                streak: 8,
+                pause: Duration::ZERO,
+                requeued: &|index, _| {
+                    assert_eq!(index, 6);
+                    SENT_BACK.fetch_add(1, Ordering::SeqCst);
+                },
+            },
+            |index, item: &u32| -> Result<u32, String> {
+                if index == 6 {
+                    TRIES.fetch_add(1, Ordering::SeqCst);
+                    return Err("silence again".to_owned());
+                }
+                Ok(*item)
+            },
+            |_, _, value: &u32| -> Result<u32, String> { Ok(*value) },
+        );
+
+        assert_eq!(
+            TRIES.load(Ordering::SeqCst),
+            3,
+            "the first try and two rounds"
+        );
+        // Said as sent back after the first two failures, and not the third:
+        // nothing asks for it again after that one.
+        assert_eq!(
+            SENT_BACK.load(Ordering::SeqCst),
+            2,
+            "told only when really sent back"
+        );
+        assert!(matches!(&firsts[6], Outcome::Done(Err(e)) if e == "silence again"));
+        assert!(seconds[6].was_skipped(), "no narration, no segment");
+        let finished = seconds
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| *i != 6 && matches!(o, Outcome::Done(Ok(_))))
+            .count();
+        assert_eq!(finished, 9, "every other scene was rendered");
+    }
+
+    /// The breaker. A service that has gone away fails every line, and a run
+    /// that let each one fail on its own would take as long to fail as to
+    /// render. `streak` failures in a row with no success between them end
+    /// admission, as any lasting failure does.
+    #[test]
+    fn a_streak_of_such_failures_stops_admission() {
+        static TRIES: AtomicU32 = AtomicU32::new(0);
+        TRIES.store(0, Ordering::SeqCst);
+        let items: Vec<u32> = (0..50).collect();
+        let later = |_: &String| true;
+        let (firsts, _) = pipeline_requeuing(
+            &items,
+            &(0..50).collect::<Vec<_>>(),
+            1,
+            1,
+            &Cancel::new(),
+            &Requeue {
+                later: &later,
+                rounds: 2,
+                streak: 4,
+                pause: Duration::ZERO,
+                requeued: &|_, _| {},
+            },
+            |_, _: &u32| -> Result<u32, String> {
+                TRIES.fetch_add(1, Ordering::SeqCst);
+                Err("could not be reached".to_owned())
+            },
+            |_, _, value: &u32| -> Result<u32, String> { Ok(*value) },
+        );
+
+        assert_eq!(TRIES.load(Ordering::SeqCst), 4, "stopped at the streak");
+        let failed = firsts
+            .iter()
+            .filter(|o| matches!(o, Outcome::Done(Err(_))))
+            .count();
+        assert_eq!(failed, 4, "each line that was asked is its failure");
+        assert!(
+            firsts[4..]
+                .iter()
+                .all(|o| matches!(o, Outcome::NotAdmitted(NotStarted::EarlierFailure))),
+            "the rest were never asked"
+        );
+    }
+
+    /// A success resets the streak: a service that faltered on every other
+    /// line is answering, and the run is not stopped for it.
+    #[test]
+    fn a_success_between_failures_resets_the_streak() {
+        let items: Vec<u32> = (0..12).collect();
+        let tries = Mutex::new(std::collections::HashMap::<usize, u32>::new());
+        let later = |_: &String| true;
+        let (firsts, _) = pipeline_requeuing(
+            &items,
+            &(0..12).collect::<Vec<_>>(),
+            1,
+            1,
+            &Cancel::new(),
+            &Requeue {
+                later: &later,
+                rounds: 1,
+                streak: 2,
+                pause: Duration::ZERO,
+                requeued: &|_, _| {},
+            },
+            |index, item: &u32| -> Result<u32, String> {
+                let mut tries = tries.lock().unwrap();
+                let n = tries.entry(index).or_default();
+                *n += 1;
+                // Every odd line fails its first time and speaks its second.
+                if index % 2 == 1 && *n == 1 {
+                    return Err("silence".to_owned());
+                }
+                Ok(*item)
+            },
+            |_, _, value: &u32| -> Result<u32, String> { Ok(*value) },
+        );
+        assert!(
+            firsts.iter().all(|o| matches!(o, Outcome::Done(Ok(_)))),
+            "every line spoke in the end: {firsts:?}"
+        );
+    }
+
+    /// A lasting failure is untouched by any of this: the first one ends
+    /// admission, exactly as before D-231.
+    #[test]
+    fn a_lasting_failure_still_stops_admission_at_once() {
+        static TRIES: AtomicU32 = AtomicU32::new(0);
+        TRIES.store(0, Ordering::SeqCst);
+        let items: Vec<u32> = (0..30).collect();
+        let later = |e: &String| e.starts_with("silence");
+        let (firsts, _) = pipeline_requeuing(
+            &items,
+            &(0..30).collect::<Vec<_>>(),
+            1,
+            1,
+            &Cancel::new(),
+            &Requeue {
+                later: &later,
+                rounds: 2,
+                streak: 8,
+                pause: Duration::ZERO,
+                requeued: &|_, _| {},
+            },
+            |_, _: &u32| -> Result<u32, String> {
+                TRIES.fetch_add(1, Ordering::SeqCst);
+                Err("the voice is not one of this provider's".to_owned())
+            },
+            |_, _, value: &u32| -> Result<u32, String> { Ok(*value) },
+        );
+        assert_eq!(TRIES.load(Ordering::SeqCst), 1);
+        assert!(matches!(&firsts[0], Outcome::Done(Err(_))));
+        assert!(firsts[1..].iter().all(Outcome::was_skipped));
+    }
+
+    /// The pause before a line is asked again is the operator's to cut short:
+    /// Stop during it ends the run at once, and the line is not reported as a
+    /// failure-turned-success or lost — the caller sees a cancelled run.
+    #[test]
+    fn stop_interrupts_the_pause_before_a_retry() {
+        let cancel = Cancel::new();
+        let items: Vec<u32> = (0..3).collect();
+        let later = |_: &String| true;
+        let started = std::time::Instant::now();
+        let (firsts, _) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                cancel.request();
+            });
+            pipeline_requeuing(
+                &items,
+                &[0, 1, 2],
+                1,
+                1,
+                &cancel,
+                &Requeue {
+                    later: &later,
+                    rounds: 2,
+                    streak: 8,
+                    pause: Duration::from_secs(60),
+                    requeued: &|_, _| {},
+                },
+                |index, item: &u32| -> Result<u32, String> {
+                    if index == 0 {
+                        return Err("silence".to_owned());
+                    }
+                    Ok(*item)
+                },
+                |_, _, value: &u32| -> Result<u32, String> { Ok(*value) },
+            )
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "Stop waited out the pause: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&firsts[0], Outcome::Done(Err(_))),
+            "{:?}",
+            firsts[0]
+        );
     }
 
     /// D-045 in both stages, and — the reason this test exists at all — no

@@ -218,8 +218,12 @@ app offers it the first time the Voice screen opens without it.
 The online service is free and has limits: it sometimes answers with silence,
 and it stops answering after a few hundred new lines. A render retries the
 first and waits out the second (up to an hour) while encoding everything already
-spoken. Stopping loses nothing; the next render asks only for the lines still
-missing.
+spoken. A line still silent after its retries is asked for again once every
+other line has had its turn, so one stubborn line no longer stops the film.
+Stopping loses nothing; the next render asks only for the lines still missing.
+Keep `edge-tts` at 7.4 or newer (**Update voice tool** in Settings): from 7.4
+it asks again by itself when the service drops a line before any audio, which
+older copies report as silence. A render says so when it finds an older one.
 
 ### Subtitles
 
@@ -598,9 +602,9 @@ It runs 40 checks and prints pass or fail for each. Before a pull request:
 |---|---|
 | Rust | **~69,500 lines** across 6 crates and a Tauri app |
 | UI | ~6,100 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **998 `#[test]` functions**, 23 integration suites |
+| Tests | **1008 `#[test]` functions**, 23 integration suites |
 | Exit gates | 40, in three scripts |
-| Decisions | 197 numbered decisions in `decisions.md` |
+| Decisions | 198 numbered decisions in `decisions.md` |
 
 **CI** runs eight jobs on every push: the dependency audit, format, clippy and
 the full test suite on macOS and on Windows, both installer scripts executed
@@ -612,7 +616,7 @@ well; the cancellation gate is skipped there.
 
 | | |
 |---|---|
-| [`decisions.md`](decisions.md) | 197 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 198 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones, each with exit gates that are runnable commands. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks on real hardware, with reproduction commands. |
 | [`PROCESS.md`](PROCESS.md) | How work is done here: reproduce, fix, prove the test fails without the fix. |

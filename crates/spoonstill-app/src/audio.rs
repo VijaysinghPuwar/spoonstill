@@ -176,6 +176,17 @@ pub enum AudioError {
     },
 }
 
+impl AudioError {
+    /// Whether asking for this narration again later in the same run could
+    /// work (D-231): only a voice service that faltered says so. A recording
+    /// that will not decode, a duration out of range or a missing tool answers
+    /// the same however often it is asked.
+    #[must_use]
+    pub fn worth_asking_later(&self) -> bool {
+        matches!(self, AudioError::Tts(error) if error.worth_asking_later())
+    }
+}
+
 impl std::fmt::Display for AudioError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

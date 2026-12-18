@@ -810,6 +810,13 @@ enum ProgressView {
         duration: f64,
         reused: bool,
     },
+    /// A line the voice service faltered on, asked for again after the
+    /// other scenes (D-231). Not a failure yet.
+    Retrying {
+        index: usize,
+        id: String,
+        detail: String,
+    },
     Failed {
         index: usize,
         id: String,
@@ -2752,6 +2759,7 @@ fn view_of(event: FilmEvent) -> ProgressView {
             duration,
             reused,
         },
+        FilmEvent::Retrying { index, id, detail } => ProgressView::Retrying { index, id, detail },
         FilmEvent::Failed { index, id, detail } => ProgressView::Failed { index, id, detail },
         FilmEvent::VoiceWaiting { seconds } => ProgressView::VoiceWaiting { seconds },
         FilmEvent::Joining { segments } => ProgressView::Joining { segments },

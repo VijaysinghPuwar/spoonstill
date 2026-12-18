@@ -1761,6 +1761,9 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
                 if reused { "  (reused)" } else { "" }
             );
         }
+        FilmEvent::Retrying { id, detail, .. } => {
+            eprintln!("  later  {id}: asked again after the other scenes — {detail}");
+        }
         FilmEvent::Failed { id, detail, .. } => {
             eprintln!("  FAILED {id}: {detail}");
         }

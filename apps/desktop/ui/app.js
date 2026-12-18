@@ -1538,6 +1538,11 @@ function drawFix(host, status, onFixed) {
 // The same button for a tool that works but may be out of date (D-207): it
 // fetches the current one, and says what happened in the same place.
 const STALE_TOOL_MARK = "The speech tool is out of date";
+// How a render says the tool still works but is older than the one that
+// asks again by itself when the service drops a line before any audio
+// (D-231). `OUTDATED_OPENING` in edge.rs; ui_contract.rs holds the two
+// together.
+const OUTDATED_TOOL_MARK = "the speech tool is edge-tts";
 
 function drawUpdate(host, tool, onFixed) {
   host.replaceChildren();
@@ -2434,6 +2439,10 @@ async function render() {
   el("cancel").hidden = false;
   el("play").hidden = true;
   el("reveal-2").hidden = true;
+  // An Update offered by the last render is that render's; this one says
+  // again if it still applies (D-231). Never FFmpeg's fix: with FFmpeg
+  // missing the button that starts this is disabled.
+  if (!ffmpegBlocker) el("render-fix").hidden = true;
   buildLive();
   el("live-note").textContent = "";
   el("bar").classList.remove("preparing");
@@ -2449,13 +2458,28 @@ async function render() {
   const progress = new Channel();
   let done = 0;
   let warned = 0;
+  // The render's word that the voice tool is out of date, if it said so
+  // (D-231). The button is offered once the render is over: pip cannot
+  // replace a tool this render is running.
+  let outdatedTool = null;
   // Seconds the voice service has been turning this machine away, or null
   // (D-213). Drawn on the progress line itself, because a counter that stops
   // moving with nothing beside it reads as a frozen window — and on
   // 2026-11-01 one project's window was closed on it twelve times.
   let waitingFor = null;
+  // While pictures are read, what is being read and how far along, or null
+  // (D-231). Narration runs beside it now, so its events arrive in between,
+  // and the line says both rather than swapping between them on every event.
+  let preparing = null;
+  let narrated = 0;
   const drawLine = () => {
     let line = `${done} of ${project.scenes.length}`;
+    if (preparing !== null) {
+      line = preparing.total > 0
+        ? `${preparing.label} \u2014 ${preparing.done} of ${preparing.total}`
+        : `${preparing.label}\u2026`;
+      if (narrated > 0) line += `; ${narrated} narration${narrated === 1 ? "" : "s"} ready`;
+    }
     if (waitingFor !== null) {
       const minutes = Math.floor(waitingFor / 60);
       const lasted = minutes < 1 ? "under a minute" : `${minutes} min`;
@@ -2499,6 +2523,11 @@ async function render() {
       );
       return;
     }
+    if (event.kind === "warned" && String(event.detail).includes(OUTDATED_TOOL_MARK)) {
+      outdatedTool = String(event.detail);
+      note(outdatedTool, false);
+      return;
+    }
     if (event.kind === "warned") {
       // Everything `still validate` would have said and this screen used to
       // discard — an enlarged photograph, a recording paired with nothing.
@@ -2518,9 +2547,19 @@ async function render() {
         el("bar").classList.add("preparing");
         el("bar").style.width = `${Math.min(100, (event.done / event.total) * 100)}%`;
       }
-      el("progress-line").textContent = event.total > 0
-        ? `${label} \u2014 ${event.done} of ${event.total}`
-        : `${label}\u2026`;
+      // The last picture read ends this step; the next step, if there is
+      // one, starts its own count at 0.
+      preparing = event.total > 0 && event.done >= event.total
+        ? null
+        : { label, done: event.done, total: event.total };
+      drawLine();
+      return;
+    }
+    if (event.kind === "retrying") {
+      // D-231: the voice service faltered on this line. Every other scene
+      // carries on, and this one is asked for again after them, so it is a
+      // note and not a failure; "failed" follows only if it never speaks.
+      note(`${event.id}: not spoken yet \u2014 asked again after the other scenes`, false);
       return;
     }
     if (event.kind === "joining") {
@@ -2531,16 +2570,24 @@ async function render() {
     }
     const current = live.get(event.index) ?? {};
     if (event.kind === "audio") {
+      narrated += 1;
       // The pictures are read and the first narration is in, so the bar is the
       // film's again. Left as it was it sat full, under "30 of 30", for as long
       // as the first scene took — which reads as finished, or as stuck (D-228).
-      if (el("bar").classList.contains("preparing")) {
+      // Not while pictures are still being read: narration runs beside that
+      // now (D-231), and the bar is still theirs.
+      if (preparing !== null) {
+        drawLine();
+      } else if (el("bar").classList.contains("preparing")) {
         el("bar").classList.remove("preparing");
         el("bar").style.width = `${(done / project.scenes.length) * 100}%`;
         drawLine();
       }
       live.set(event.index, { ...current, seconds: event.duration, cached: event.reused });
     } else if (event.kind === "segment") {
+      // A segment is only drawn once the pictures are read, so whatever the
+      // last count said, that step is over.
+      preparing = null;
       done += 1;
       live.set(event.index, {
         ...current,
@@ -2632,6 +2679,16 @@ async function render() {
     rendering = false;
     el("render").hidden = false;
     el("cancel").hidden = true;
+    if (outdatedTool !== null && el("render-fix").hidden) {
+      drawUpdate(el("render-fix"), "edge", async () => {
+        el("render-fix").hidden = true;
+        setStatus("The voice tool is up to date; the next render uses it.");
+      });
+      const why = document.createElement("p");
+      why.className = "fix-said";
+      why.textContent = outdatedTool;
+      el("render-fix").prepend(why);
+    }
     updateRender();
     // An update found while this was rendering waited for it (D-218).
     offerAppUpdate();

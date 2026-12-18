@@ -153,6 +153,20 @@ pub enum TtsError {
         text: String,
         /// What the provider said about it.
         detail: String,
+        /// Whether the same request could succeed on a later try (D-231):
+        /// the service faltered — silence, a cut-off take, a dropped or
+        /// refused connection — rather than the line or the tool being wrong.
+        ///
+        /// The render asks for such a line again after every other line has
+        /// had its turn, instead of stopping the whole film for it. On
+        /// 2026-12-18 one 720-scene film was started six times in three hours
+        /// and never finished. Three of those runs ended on one or two lines
+        /// the service had answered with silence, with up to **621 scenes
+        /// never started**.
+        /// Three of those lines, 083, 133 and 149, were asked for again the
+        /// next morning, one at a time and three times each, and spoke on the
+        /// first request every time.
+        later: bool,
     },
     /// The operator stopped the run while this line was being spoken (D-186).
     ///
@@ -193,6 +207,7 @@ impl std::fmt::Display for TtsError {
                 provider,
                 text,
                 detail,
+                ..
                 // Quoted by hand, not with `{:?}`: `Debug` escapes anything
                 // outside ASCII, so the one message an operator writing Hindi
                 // ever sees rendered their own sentence as `नमस\u{94d}त\u{947}`
@@ -208,6 +223,18 @@ impl std::fmt::Display for TtsError {
                 write!(f, "{}: {source}", path.display())
             }
         }
+    }
+}
+
+impl TtsError {
+    /// Whether asking for this line again later in the same run could work
+    /// (D-231). Only a provider that said so answers yes: every other failure
+    /// — a missing or stale tool, a voice that does not exist, a line with no
+    /// words in it, a stop the operator asked for — gives the same answer
+    /// however often it is asked.
+    #[must_use]
+    pub const fn worth_asking_later(&self) -> bool {
+        matches!(self, TtsError::NoAudio { later: true, .. })
     }
 }
 

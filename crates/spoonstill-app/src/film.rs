@@ -294,6 +294,19 @@ pub enum FilmEvent {
         /// Whether a validated segment was already on disk.
         reused: bool,
     },
+    /// A scene's narration was not spoken this time, for a reason that passes
+    /// — the voice service answered with silence, or stopped answering for a
+    /// while (D-231). Every other scene carries on, and this one is asked for
+    /// again once they have all had their turn. A [`FilmEvent::Failed`]
+    /// follows only if it is still not spoken then.
+    Retrying {
+        /// Position in render order.
+        index: usize,
+        /// The operator's scene id.
+        id: String,
+        /// What went wrong this time, already phrased for an operator.
+        detail: String,
+    },
     /// A scene failed. The run continues so that every failure is reported.
     Failed {
         /// Position in render order.
@@ -1421,6 +1434,36 @@ fn check_voice_service(
     Ok(())
 }
 
+/// Say so when the `edge-tts` this run will call is older than the first one
+/// that asks again by itself when the service drops a line before any audio
+/// (D-231): only when some line needs it, and before the pool, where a
+/// warning is read. The `--version` it reads is the one the check above
+/// already ran.
+///
+/// Said rather than fixed: updating fetches from the network, which happens
+/// only when the operator presses Update (D-012, D-207).
+fn advise_on_voice_tool(
+    project: &Project,
+    cache: &AudioCache,
+    log: &dyn Diagnostics,
+    on_event: &(dyn Fn(FilmEvent) + Sync),
+) {
+    let needs_edge = project.scenes.iter().any(|scene| {
+        crate::audio::provider_needed(cache, &scene.spec.source)
+            .is_some_and(|id| id.eq_ignore_ascii_case(spoonstill_tts::edge::ID))
+    });
+    if !needs_edge {
+        return;
+    }
+    let edge = spoonstill_tts::edge::Edge::from_env();
+    if let Some(detail) = spoonstill_tts::edge::outdated(edge.program()) {
+        log.record(
+            &Event::warn("tts", "speech tool is out of date").with("detail", detail.clone()),
+        );
+        on_event(FilmEvent::Warned { detail });
+    }
+}
+
 /// Say so, once per streak, when the voice service starts turning this machine
 /// away during a render (D-199). Polls the process-wide gate until `finished`.
 ///
@@ -1529,6 +1572,29 @@ const fn throttle_warning(spoken_any: bool) -> &'static str {
     }
 }
 
+/// How many more times a line the voice service faltered on is asked for,
+/// after every other line has had its turn (D-231). Each time is the
+/// provider's whole ladder of attempts again, not one request.
+const LATER_ROUNDS: u32 = 2;
+
+/// How long a line waits after failing before it is asked for again (D-231).
+///
+/// Only felt at the end of a run: a line that failed early waits behind every
+/// other scene anyway. One near the end would otherwise be asked again the
+/// moment it failed, into the same bad minute.
+const LATER_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many lines in a row may fail that way, with none spoken between, before
+/// the trouble is the run's rather than the lines' (D-231).
+///
+/// Twice the audio workers: every worker in flight when a service goes away
+/// fails together, so fewer would stop on one bad moment, and the second
+/// round of them failing too is what says it has not come back. Never fewer
+/// than eight, so a single-worker render is not stopped by a short bad patch.
+fn later_streak(audio_jobs: usize) -> usize {
+    audio_jobs.saturating_mul(2).max(8)
+}
+
 /// Resolve every narration and render every segment, overlapping the two
 /// (D-146, `findings.md` F-12).
 ///
@@ -1576,6 +1642,7 @@ fn resolve_and_render(
     // — if the scenes needing speech come late — forty minutes of rendering
     // thrown away to learn something one `--version` call knew at the start.
     check_voice_service(project, &cache, log)?;
+    advise_on_voice_tool(project, &cache, log, on_event);
     let _warm_voicekit =
         spoonstill_tts::kokoro::warm_for_render(crate::capacity::total_memory_bytes());
 
@@ -1583,17 +1650,13 @@ fn resolve_and_render(
     let occurrences = occurrences_of(project);
 
     let image_hashes = ImageHashes::default();
-    let cuts = plan_cuts(
-        project,
-        options,
-        &project_id,
-        &occurrences,
-        &image_hashes,
-        tools,
-        cancel,
-        log,
-        on_event,
-    );
+    // The cuts are planned beside the narration, not before it (D-231). A
+    // cold Recap render reads every picture first — on 2026-12-18, 720 of
+    // them took 305 s for the bubbles and 292 s for depth on an 8-core
+    // Windows machine, every core busy — and the voice service, which needs
+    // none of that, sat idle for the whole ten minutes. Only a segment needs
+    // the cuts, so only a segment waits for them.
+    let cuts: std::sync::OnceLock<Option<Cuts>> = std::sync::OnceLock::new();
     // Scenes whose narration needs no voice service go first (D-199): a
     // recording, silence, or a line already in the speech cache. Otherwise a
     // few lines the service is throttling occupy every audio worker and the
@@ -1603,73 +1666,143 @@ fn resolve_and_render(
         crate::audio::provider_needed(&cache, &project.scenes[i].spec.source).is_none()
     });
     let order: Vec<usize> = ready.into_iter().chain(waiting).collect();
-    let (audio_outcomes, segment_outcomes) = pool::pipeline_in(
-        &project.scenes,
-        &order,
-        audio_jobs,
-        jobs,
-        cancel,
-        |index, scene: &ResolvedScene| -> Result<ResolvedAudio, AudioError> {
-            let resolved = crate::audio::resolve(
-                &cache,
-                tools,
-                &scene.spec.source,
-                scene.audio.as_deref(),
-                policy,
+    // A line the voice service faltered on goes to the back of the queue
+    // rather than stopping the film (D-231).
+    let later = |error: &AudioError| error.worth_asking_later();
+    // Said when the pool really sends a line back, never of the last try.
+    let requeued = |index: usize, error: &AudioError| {
+        let id = project
+            .scenes
+            .get(index)
+            .map_or_else(|| index.to_string(), |s| s.spec.id.as_str().to_owned());
+        log.record(
+            &Event::warn("render", "line asked for again later")
+                .with("scene", id.clone())
+                .with("detail", error.to_string()),
+        );
+        on_event(FilmEvent::Retrying {
+            index,
+            id,
+            detail: error.to_string(),
+        });
+    };
+    let requeue = pool::Requeue {
+        later: &later,
+        rounds: LATER_ROUNDS,
+        streak: later_streak(audio_jobs),
+        pause: LATER_PAUSE,
+        requeued: &requeued,
+    };
+    let (audio_outcomes, segment_outcomes) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Released whatever happens here: a segment worker waiting on
+            // these cuts must never wait for ever (see `Planning`).
+            let planning = Planning {
+                cuts: &cuts,
                 cancel,
-                log,
-            );
-            match &resolved {
-                Ok(audio) => on_event(FilmEvent::Audio {
-                    index,
-                    id: scene.spec.id.as_str().to_owned(),
-                    kind: audio.kind,
-                    duration: audio.duration,
-                    reused: audio.reused,
-                }),
-                Err(error) => on_event(FilmEvent::Failed {
-                    index,
-                    id: scene.spec.id.as_str().to_owned(),
-                    detail: error.to_string(),
-                }),
-            }
-            resolved
-        },
-        |index, scene: &ResolvedScene, audio: &ResolvedAudio| -> Result<Segment, MediaError> {
-            let result = plan_scene(
+            };
+            let planned = plan_cuts(
                 project,
                 options,
                 &project_id,
-                index,
-                scene,
-                audio,
-                occurrences[index],
-                segments_dir,
-                output,
-                encode,
+                &occurrences,
                 &image_hashes,
-                cuts.as_ref(),
+                tools,
                 cancel,
                 log,
-            )
-            .and_then(|plan| render_one(tools, &plan, cancel, log));
-            match &result {
-                Ok(segment) => on_event(FilmEvent::Segment {
+                on_event,
+            );
+            let _ = cuts.set(planned);
+            drop(planning);
+        });
+        pool::pipeline_requeuing(
+            &project.scenes,
+            &order,
+            audio_jobs,
+            jobs,
+            cancel,
+            &requeue,
+            |index, scene: &ResolvedScene| -> Result<ResolvedAudio, AudioError> {
+                let resolved = crate::audio::resolve(
+                    &cache,
+                    tools,
+                    &scene.spec.source,
+                    scene.audio.as_deref(),
+                    policy,
+                    cancel,
+                    log,
+                );
+                match &resolved {
+                    Ok(audio) => on_event(FilmEvent::Audio {
+                        index,
+                        id: scene.spec.id.as_str().to_owned(),
+                        kind: audio.kind,
+                        duration: audio.duration,
+                        reused: audio.reused,
+                    }),
+                    // Not a failure yet: the pool asks for it again after the
+                    // rest, and says `Failed` below only if that never works.
+                    Err(error) if error.worth_asking_later() => {}
+                    Err(error) => on_event(FilmEvent::Failed {
+                        index,
+                        id: scene.spec.id.as_str().to_owned(),
+                        detail: error.to_string(),
+                    }),
+                }
+                resolved
+            },
+            |index, scene: &ResolvedScene, audio: &ResolvedAudio| -> Result<Segment, MediaError> {
+                let result = plan_scene(
+                    project,
+                    options,
+                    &project_id,
                     index,
-                    id: scene.spec.id.as_str().to_owned(),
-                    frames: segment.frames,
-                    duration: segment.duration,
-                    reused: segment.reused,
-                }),
-                Err(error) => on_event(FilmEvent::Failed {
-                    index,
-                    id: scene.spec.id.as_str().to_owned(),
-                    detail: error.to_string(),
-                }),
-            }
-            result
-        },
-    );
+                    scene,
+                    audio,
+                    occurrences[index],
+                    segments_dir,
+                    output,
+                    encode,
+                    &image_hashes,
+                    cuts.wait().as_ref(),
+                    cancel,
+                    log,
+                )
+                .and_then(|plan| render_one(tools, &plan, cancel, log));
+                match &result {
+                    Ok(segment) => on_event(FilmEvent::Segment {
+                        index,
+                        id: scene.spec.id.as_str().to_owned(),
+                        frames: segment.frames,
+                        duration: segment.duration,
+                        reused: segment.reused,
+                    }),
+                    Err(error) => on_event(FilmEvent::Failed {
+                        index,
+                        id: scene.spec.id.as_str().to_owned(),
+                        detail: error.to_string(),
+                    }),
+                }
+                result
+            },
+        )
+    });
+
+    // The lines that were asked for again and never spoken are failures now,
+    // and said as such on the surface that showed them as retrying (D-231).
+    for (index, outcome) in audio_outcomes.iter().enumerate() {
+        if let Outcome::Done(Err(error)) = outcome
+            && !cancel.is_requested()
+            && error.worth_asking_later()
+            && let Some(scene) = project.scenes.get(index)
+        {
+            on_event(FilmEvent::Failed {
+                index,
+                id: scene.spec.id.as_str().to_owned(),
+                detail: error.to_string(),
+            });
+        }
+    }
 
     // The narrations first, and the order matters: a scene whose narration
     // failed has no segment, so reporting the segment list would name the
@@ -1701,6 +1834,29 @@ struct Segment {
     /// What this scene says in the subtitle file, timed from the scene's own
     /// first frame (D-214). Empty unless a file was asked for.
     captions: Vec<Cue>,
+}
+
+/// The cuts being planned beside the narration (D-231), released when it is
+/// dropped — normally just after they are set, and during a panic otherwise.
+///
+/// A segment worker blocks on the cell until it holds something, so a
+/// planning thread that died without setting it would hang every one of them
+/// and the run with them. Dropped unset, this stops the run first: nothing
+/// more is admitted, and a worker already waiting goes on with no cuts into a
+/// render that sees the stop before it draws a frame. The panic then reaches
+/// the caller from the scope, as it always did.
+struct Planning<'a> {
+    cuts: &'a std::sync::OnceLock<Option<Cuts>>,
+    cancel: &'a Cancel,
+}
+
+impl Drop for Planning<'_> {
+    fn drop(&mut self) {
+        if self.cuts.get().is_none() {
+            self.cancel.request();
+            let _ = self.cuts.set(None);
+        }
+    }
 }
 
 /// One read per photograph, however many scenes use it (D-173).

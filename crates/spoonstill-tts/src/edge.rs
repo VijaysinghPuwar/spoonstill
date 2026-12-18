@@ -324,7 +324,10 @@ fn availability_of(program: &Path) -> Availability {
     let mut command = FfmpegCommand::new(program);
     command.arg("--version");
     match command.spawn().and_then(|c| c.wait_until(LIMIT_VERSION)) {
-        Ok(finished) if finished.status.success() => Availability::Ready,
+        Ok(finished) if finished.status.success() => {
+            keep_version(program, said_by(&finished));
+            Availability::Ready
+        }
         // Present but not runnable — a half-finished install, a Python that
         // moved out from under its shim. Still installable: re-running the
         // package manager is exactly the fix, and it is still one button.
@@ -340,6 +343,105 @@ fn availability_of(program: &Path) -> Availability {
         )),
         Err(_) => Availability::Missing(how_to_install(program)),
     }
+}
+
+/// The first `edge-tts` that asks again by itself when the service closes the
+/// connection before any audio (D-231): twice, a second and then two apart,
+/// inside the one process. An older copy reports that as `NoAudioReceived` —
+/// the "answered with silence" of a render's log, 117 of 176 lines on
+/// 2026-12-18 — and every retry of it is a new Python process, which takes
+/// 0.6 to 0.8 s to start on Windows before it asks anything. Read in the 7.4.2
+/// source, 2026-12-19.
+///
+/// Its other change, a receive timeout, is not claimed here: it is sixty
+/// seconds, and [`speak_timeout`] already stops a quiet line at sixty plus.
+pub const CURRENT_FROM: (u32, u32, u32) = (7, 4, 0);
+
+/// The version an `edge-tts --version` printed: `edge-tts 7.3.1`.
+fn version_in(said: &str) -> Option<(u32, u32, u32)> {
+    let number = said.split_whitespace().find_map(|word| {
+        let mut parts = word.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        // A pre-release or a local version is still its release.
+        let patch: String = parts
+            .next()?
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        Some((major, minor, patch.parse().ok()?))
+    })?;
+    Some(number)
+}
+
+/// The last `--version` answer, and whose (D-231). The check before a render
+/// has just asked it, and asking again is another Python start — 0.6 to 0.8 s
+/// on Windows — to learn the same thing. Taken by [`outdated`], so an answer
+/// is used once and never outlives the update that would change it.
+static VERSION_SAID: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
+
+fn keep_version(program: &Path, said: String) {
+    if let Ok(mut kept) = VERSION_SAID.lock() {
+        *kept = Some((program.to_path_buf(), said));
+    }
+}
+
+/// Everything a `--version` run printed, wherever it printed it.
+fn said_by(finished: &spoonstill_media::Finished) -> String {
+    format!(
+        "{} {}",
+        String::from_utf8_lossy(&finished.stdout),
+        finished.stderr
+    )
+}
+
+/// What to tell the operator when the `edge-tts` this render will use is
+/// older than [`CURRENT_FROM`], or `None` when it is current — or when its
+/// version cannot be read, which says nothing either way (D-231).
+///
+/// Said, not done: an update fetches from the network, and that happens only
+/// when the operator presses Install (D-012, D-207).
+#[must_use]
+pub fn outdated(program: &Path) -> Option<String> {
+    let kept = VERSION_SAID
+        .lock()
+        .ok()
+        .and_then(|mut kept| kept.take())
+        .filter(|(whose, _)| whose == program)
+        .map(|(_, said)| said);
+    let said = match kept {
+        Some(said) => said,
+        None => {
+            let mut command = FfmpegCommand::new(program);
+            command.arg("--version");
+            let finished = command
+                .spawn()
+                .and_then(|c| c.wait_until(LIMIT_VERSION))
+                .ok()
+                .filter(|f| f.status.success())?;
+            said_by(&finished)
+        }
+    };
+    outdated_from(&said)
+}
+
+/// How [`outdated`]'s sentence begins. The window looks for it to offer its
+/// Update button (`OUTDATED_TOOL_MARK` in `app.js`; `ui_contract.rs` holds the
+/// two together).
+const OUTDATED_OPENING: &str = "the speech tool is edge-tts";
+
+/// [`outdated`] for a `--version` answer already in hand.
+fn outdated_from(said: &str) -> Option<String> {
+    let (major, minor, patch) = version_in(said)?;
+    ((major, minor, patch) < CURRENT_FROM).then(|| {
+        format!(
+            "{OUTDATED_OPENING} {major}.{minor}.{patch}; from {}.{} it asks again by itself \
+             when Microsoft's service closes the connection before any audio, which this copy \
+             reports as silence and leaves to be asked for from the start. Press Update voice \
+             tool in Settings, or run `still voices --install`, to update it",
+            CURRENT_FROM.0, CURRENT_FROM.1
+        )
+    })
 }
 
 /// What a line's ceiling starts at, before its length is considered.
@@ -1472,6 +1574,7 @@ fn interpret(error: spoonstill_media::MediaError, voice: &str, text: &str) -> Fa
                         Failure::Permanent(TtsError::NoAudio {
                             provider: ID.to_owned(),
                             text: opening(text),
+                            later: false,
                             // The line being empty of words is one cause and
                             // was the only one named. A voice that cannot read
                             // the script is the other, it is the likelier one
@@ -1497,6 +1600,7 @@ fn interpret(error: spoonstill_media::MediaError, voice: &str, text: &str) -> Fa
                     provider: ID.to_owned(),
                     text: opening(text),
                     detail: said,
+                    later: false,
                 }),
             }
         }
@@ -1686,6 +1790,7 @@ impl Edge {
             return Err(Failure::Permanent(TtsError::NoAudio {
                 provider: ID.to_owned(),
                 text: opening(text),
+                later: false,
                 detail: if finished.stderr.trim().is_empty() {
                     format!("the service accepted the request for {voice} and returned no audio")
                 } else {
@@ -1845,21 +1950,34 @@ impl Edge {
                 ..spoken
             }),
             Err((_, Failure::Permanent(error))) => Err(error),
-            Err((attempts, Failure::Transient(reason))) => Err(TtsError::NoAudio {
-                provider: ID.to_owned(),
-                text: opening(text),
-                detail: format!(
-                    "{} — it failed {attempts} time{}{}. The last attempt said: {reason}",
-                    network_hint(&reason),
-                    if attempts == 1 { "" } else { "s" },
-                    if waited_through {
-                        waited_for(started.elapsed())
-                    } else {
-                        " in a row".to_owned()
-                    },
-                ),
-            }),
+            Err((attempts, Failure::Transient(reason))) => Err(gave_up(
+                text,
+                attempts,
+                &reason,
+                waited_through.then(|| started.elapsed()),
+            )),
         }
+    }
+}
+
+/// What a line that ran out of attempts is reported as.
+///
+/// Everything that ends here is the service's moment, never the line's:
+/// `interpret` sends anything about the line or the tool down the permanent
+/// arm instead. So it is worth asking for again once the rest of the film has
+/// had its turn (D-231). `waited` is how long the line waited out a throttle,
+/// when it did.
+fn gave_up(text: &str, attempts: u32, reason: &str, waited: Option<Duration>) -> TtsError {
+    TtsError::NoAudio {
+        provider: ID.to_owned(),
+        text: opening(text),
+        later: true,
+        detail: format!(
+            "{} — it failed {attempts} time{}{}. The last attempt said: {reason}",
+            network_hint(reason),
+            if attempts == 1 { "" } else { "s" },
+            waited.map_or_else(|| " in a row".to_owned(), waited_for),
+        ),
     }
 }
 
@@ -2202,10 +2320,12 @@ impl Provider for Edge {
                             provider,
                             text,
                             detail,
+                            later,
                         } if pieces.len() > 1 => TtsError::NoAudio {
                             provider,
                             text,
                             detail: format!("{detail} (part {} of {})", index + 1, pieces.len()),
+                            later,
                         },
                         other => other,
                     });
@@ -3322,13 +3442,112 @@ aiohttp.client_exceptions.ClientConnectorDNSError: Cannot connect to host speech
             stderr: NO_AUDIO.to_owned(),
         };
         match interpret(error, "en-US-AvaNeural", "...") {
-            Failure::Permanent(TtsError::NoAudio { text, detail, .. }) => {
+            Failure::Permanent(error @ TtsError::NoAudio { .. }) => {
+                // The same answer however often it is asked, so a render does
+                // not ask again later (D-231).
+                assert!(!error.worth_asking_later(), "{error}");
+                let TtsError::NoAudio { text, detail, .. } = error else {
+                    unreachable!()
+                };
                 assert_eq!(text, "...");
                 assert!(detail.contains("punctuation"), "{detail}");
             }
             Failure::Permanent(other) => panic!("wrong error: {other}"),
             Failure::Transient(reason) => panic!("this one repeats: {reason}"),
         }
+    }
+
+    /// D-231: an `edge-tts` older than 7.4 is said to be, with the fix named;
+    /// a current one, and an answer with no version in it, say nothing.
+    #[test]
+    fn an_edge_tts_older_than_7_4_is_said_to_be() {
+        let old = outdated_from("edge-tts 7.3.1\n").expect("7.3.1 is older");
+        assert!(old.starts_with(OUTDATED_OPENING), "{old}");
+        assert!(old.contains("7.3.1"), "{old}");
+        assert!(old.contains("still voices --install"), "{old}");
+        assert!(outdated_from("edge-tts 6.1.19").is_some());
+        assert_eq!(outdated_from("edge-tts 7.4.0"), None);
+        assert_eq!(outdated_from("edge-tts 7.4.2"), None);
+        assert_eq!(outdated_from("edge-tts 8.0.0"), None);
+        assert_eq!(
+            outdated_from("edge-tts 7.4.0rc1"),
+            None,
+            "a pre-release is its release"
+        );
+        assert_eq!(outdated_from("edge-tts"), None, "no number, no claim");
+        assert_eq!(outdated_from(""), None);
+        assert_eq!(version_in("edge-tts 7.3.1"), Some((7, 3, 1)));
+        assert_eq!(version_in("usage: edge-tts [-h]"), None);
+    }
+
+    /// The check before a render already ran `--version`; `outdated` uses
+    /// that answer rather than starting Python again, uses it once, and only
+    /// for the program that gave it (D-231).
+    #[test]
+    fn the_version_the_check_read_is_used_once_and_only_for_its_program() {
+        // Neither is ever made, so any answer here came from what was kept.
+        let dir = std::env::temp_dir().join(format!("spoonstill-version-{}", std::process::id()));
+        let checked = dir.join("checked-edge-tts");
+        let other = dir.join("other-edge-tts");
+
+        keep_version(&checked, "edge-tts 7.3.1\n ".to_owned());
+        assert_eq!(
+            outdated(&other),
+            None,
+            "another program's answer is not this one's"
+        );
+        keep_version(&checked, "edge-tts 7.3.1\n ".to_owned());
+        let said = outdated(&checked).expect("the kept answer, without a spawn");
+        assert!(said.contains("7.3.1"), "{said}");
+        assert_eq!(
+            outdated(&checked),
+            None,
+            "taken: asked again, it runs the program, which here does not exist"
+        );
+    }
+
+    /// A line that ran out of attempts is the service's moment, so the render
+    /// asks for it again after the rest (D-231) — and the sentence an operator
+    /// reads is the one it always was.
+    #[test]
+    fn a_line_that_ran_out_of_attempts_is_worth_asking_for_later() {
+        let silence = gave_up(
+            "Everyone went out. Fast.",
+            15,
+            NO_AUDIO_AGAIN,
+            Some(Duration::from_secs(5 * 60)),
+        );
+        assert!(silence.worth_asking_later(), "{silence}");
+        let said = silence.to_string();
+        assert!(said.contains("answered with silence"), "{said}");
+        assert!(
+            said.contains("it failed 15 times over 5 minutes of waiting for it"),
+            "{said}"
+        );
+
+        let dropped = gave_up(
+            "A line.",
+            3,
+            "aiohttp.client_exceptions.ServerDisconnected",
+            None,
+        );
+        assert!(dropped.worth_asking_later(), "{dropped}");
+        assert!(
+            dropped.to_string().contains("3 times in a row"),
+            "{dropped}"
+        );
+
+        // And what is the line's or the tool's never is.
+        let error = spoonstill_media::MediaError::Exit {
+            program: "edge-tts".to_owned(),
+            command: "edge-tts".to_owned(),
+            code: Some(1),
+            stderr: BAD_VOICE.to_owned(),
+        };
+        let Failure::Permanent(bad_voice) = interpret(error, "not-a-voice", "A line.") else {
+            panic!("a bad voice is permanent");
+        };
+        assert!(!bad_voice.worth_asking_later(), "{bad_voice}");
     }
 
     /// Our own timeout is always worth another go: a wedged socket and a very

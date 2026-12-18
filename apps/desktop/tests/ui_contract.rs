@@ -1227,6 +1227,42 @@ fn the_render_screen_recognises_the_stale_tool_sentence() {
     );
 }
 
+/// D-231. A render that says the voice tool is out of date leaves the Update
+/// button on the Render screen once it is over. The window finds the sentence
+/// by its opening, which is a constant in `edge.rs`; if the two drift apart the
+/// warning is folded into "N notes" and the button never appears.
+#[test]
+fn the_render_screen_recognises_the_outdated_tool_warning() {
+    let page = read("app.js");
+    let mark = page
+        .split("const OUTDATED_TOOL_MARK = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("app.js defines OUTDATED_TOOL_MARK");
+    let edge = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/spoonstill-tts/src/edge.rs"),
+    )
+    .expect("reading edge.rs");
+    let opening = edge
+        .split("const OUTDATED_OPENING: &str = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("edge.rs defines OUTDATED_OPENING");
+    assert_eq!(
+        mark, opening,
+        "the window looks for a different opening than edge.rs writes"
+    );
+    assert!(
+        edge.contains("\"{OUTDATED_OPENING} {major}.{minor}.{patch}"),
+        "the sentence no longer begins with OUTDATED_OPENING"
+    );
+    assert!(
+        page.contains("includes(OUTDATED_TOOL_MARK)")
+            && page.contains("if (outdatedTool !== null && el(\"render-fix\").hidden) {"),
+        "the render no longer offers the update after an out-of-date warning"
+    );
+}
+
 /// D-219. A scene with a recording shows what the recording says, and that
 /// can be written.
 ///
