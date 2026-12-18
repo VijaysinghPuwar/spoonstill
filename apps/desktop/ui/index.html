@@ -381,17 +381,20 @@
           <p class="sub">Click a voice to use it; <span class="mono">▶</span> hears it first.</p>
         </div>
         <div class="pane-tools">
-          <!-- D-220, D-226. Where the voices come from, as two buttons rather
-               than a box nobody opened: Microsoft's service, or Kokoro on
-               this computer. The <select> stays as the one value the script
-               reads. -->
+          <!-- D-220, D-226, D-232. Where the voices come from, as buttons
+               rather than a box nobody opened: Microsoft's service, Kokoro on
+               this computer, or Piper on this computer for more languages.
+               The <select> stays as the one value the script reads. -->
           <div class="seg" role="group" aria-label="Where the voices come from">
             <button id="src-edge" data-provider="edge">Online</button>
             <button id="src-kokoro" data-provider="kokoro">On this computer (Kokoro)</button>
+            <button id="src-piper" data-provider="piper"
+                    title="Offline voices in English, Spanish, French, German, Italian, Portuguese, Russian and Arabic">On this computer (Piper)</button>
           </div>
           <select id="voice-provider" class="select" aria-label="Where the voices come from" hidden>
             <option value="edge">Online — Microsoft, every language</option>
             <option value="kokoro">On this computer — Atlas, Kai, Nova…</option>
+            <option value="piper">On this computer — Piper, eight languages</option>
           </select>
           <label class="speed" title="How fast every line is read. 1.00× is the voice's own pace.">
             Speed <input id="voice-speed" type="range" min="0.75" max="1.5" step="0.05" value="1" />

@@ -621,6 +621,42 @@ fn everything_the_voice_screen_can_set_the_terminal_can_set() {
     );
 }
 
+/// Every voice provider this build has can be chosen in the window, under a
+/// name of its own (D-232).
+///
+/// The CLI reaches a provider by `--provider NAME`, through the same list, so
+/// a provider is usable there the moment it is written. The window needs a
+/// button, an option in the `<select>` the script reads, and a name in
+/// `PROVIDER_NAMES` — three edits in two files that are not the provider's.
+/// A provider that misses them works in the terminal and does not exist in the
+/// window, with nothing to say so.
+#[test]
+fn every_voice_provider_can_be_chosen_in_the_window() {
+    let html = read("index.html");
+    let js = code_only(&read("app.js"));
+    let buttons = quoted_after(&html, "data-provider=\"");
+    let options = quoted_after(&html, "<option value=\"");
+    let names_start = js
+        .find("const PROVIDER_NAMES = {")
+        .expect("app.js names the providers");
+    let names = &js[names_start..names_start + js[names_start..].find("};").expect("closed")];
+    for provider in spoonstill_app::tts::providers() {
+        let id = provider.id();
+        assert!(
+            buttons.contains(id),
+            "no data-provider=\"{id}\" button in index.html"
+        );
+        assert!(
+            options.contains(id),
+            "no <option value=\"{id}\"> in index.html"
+        );
+        assert!(
+            names.contains(&format!("{id}:")),
+            "PROVIDER_NAMES in app.js has no name for {id}"
+        );
+    }
+}
+
 /// The traffic-light reservation is macOS's, and it says so.
 ///
 /// `titleBarStyle: "Overlay"` is macOS-only — Tauri's `title_bar_style` is

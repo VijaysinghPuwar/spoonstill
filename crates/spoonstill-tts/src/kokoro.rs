@@ -36,9 +36,10 @@ use std::time::Duration;
 use spoonstill_core::bubble::Reading;
 use spoonstill_core::captions::SpokenWord;
 use spoonstill_media::command::{Cancel, FfmpegCommand};
-use spoonstill_media::tools::{describe_failure, locate};
+use spoonstill_media::tools::describe_failure;
 use spoonstill_media::{Finished, MediaError};
 
+use crate::local::{in_venv, last_line, pythons, sequence};
 use crate::{Availability, Provider, Remedy, Request, Spoken, TtsError, Voice, opening};
 
 /// The name used in `project.yaml`, on the command line and in the window.
@@ -829,9 +830,7 @@ impl Kit {
         if !self.is_ready() || !text.chars().any(|c| c.is_ascii_alphabetic()) {
             return Ok(None);
         }
-        let stem = audio.with_extension(format!("align-{}-{}", std::process::id(), sequence()));
-        let script = stem.with_extension("txt");
-        let answer = stem.with_extension("tsv");
+        let (script, answer) = align_files(audio);
         let cleanup = || {
             let _ = std::fs::remove_file(&script);
             let _ = std::fs::remove_file(&answer);
@@ -1036,73 +1035,19 @@ impl Kit {
     }
 }
 
-/// The Pythons Install tries, best first: the versions the speech libraries
-/// publish builds for, then whatever `python3` is.
-fn pythons() -> Vec<(PathBuf, Vec<&'static str>)> {
-    const VERSIONS: [&str; 5] = ["3.12", "3.13", "3.11", "3.14", "3.10"];
-    let mut out: Vec<(PathBuf, Vec<&'static str>)> = Vec::new();
-    if cfg!(windows) {
-        for version in VERSIONS {
-            out.push((
-                locate("py"),
-                vec![match version {
-                    "3.12" => "-3.12",
-                    "3.13" => "-3.13",
-                    "3.11" => "-3.11",
-                    "3.14" => "-3.14",
-                    _ => "-3.10",
-                }],
-            ));
-        }
-        out.push((locate("python"), Vec::new()));
-        return out;
-    }
-    for version in VERSIONS {
-        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            let path = Path::new(dir).join(format!("python{version}"));
-            if path.is_file() {
-                out.push((path, Vec::new()));
-            }
-        }
-        let framework = PathBuf::from(format!(
-            "/Library/Frameworks/Python.framework/Versions/{version}/bin/python3"
-        ));
-        if framework.is_file() {
-            out.push((framework, Vec::new()));
-        }
-        let located = locate(&format!("python{version}"));
-        if located.is_absolute() && located.is_file() && !out.iter().any(|(p, _)| *p == located) {
-            out.push((located, Vec::new()));
-        }
-    }
-    out.push((locate("python3"), Vec::new()));
-    out
-}
-
-/// A program inside a virtual environment, spelled the way the platform lays
-/// one out.
-fn in_venv(root: &Path, program: &str) -> PathBuf {
-    if cfg!(windows) {
-        root.join("Scripts").join(format!("{program}.exe"))
-    } else {
-        root.join("bin").join(program)
-    }
-}
-
-fn last_line(stderr: &str) -> String {
-    stderr
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.contains("[warning]"))
-        .unwrap_or("no output")
-        .to_owned()
-}
-
-fn sequence() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+/// The two files one alignment of `audio` passes through: the caption in, the
+/// times out.
+///
+/// The tag goes in the extension and stays there: `with_extension` replaces
+/// what it is given, so building the tag first and then setting `.txt` on it
+/// threw the tag away, and every alignment of one narration used the same two
+/// names (D-232).
+fn align_files(audio: &Path) -> (PathBuf, PathBuf) {
+    let tag = format!("align-{}-{}", std::process::id(), sequence());
+    (
+        audio.with_extension(format!("{tag}.txt")),
+        audio.with_extension(format!("{tag}.tsv")),
+    )
 }
 
 /// Word times as the helper writes them and a saved timing keeps them: a
@@ -1834,6 +1779,25 @@ mod tests {
         );
         assert_eq!(provider.voices().unwrap().len(), VOICES.len());
         assert_eq!(provider.default_voice(), "Atlas");
+    }
+
+    /// Two scenes with the same line share one narration file, so two
+    /// alignments of one file can run at once. Each must have files of its
+    /// own: when they shared a name, one could delete the other's answer
+    /// before it was read (D-232).
+    #[test]
+    fn two_alignments_of_one_narration_never_share_a_file() {
+        let audio = Path::new("cache").join("tts-0123456789abcdef.wav");
+        let (script_a, answer_a) = align_files(&audio);
+        let (script_b, answer_b) = align_files(&audio);
+        assert_ne!(script_a, script_b);
+        assert_ne!(answer_a, answer_b);
+        assert_ne!(script_a, answer_a);
+        let shown = script_a.to_string_lossy().into_owned();
+        assert!(
+            shown.contains(&format!("align-{}-", std::process::id())) && shown.ends_with(".txt"),
+            "{shown}"
+        );
     }
 
     #[test]

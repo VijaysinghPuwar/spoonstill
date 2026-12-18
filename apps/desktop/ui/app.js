@@ -165,12 +165,17 @@ function activeProvider() {
   return chosenProvider || project?.provider || "";
 }
 
-// What the two providers are called on screen. The id stays the id: it is
-// what `--provider` and `tts.provider` take.
+// What the providers are called on screen. The id stays the id: it is what
+// `--provider` and `tts.provider` take. Two of them run on this computer now
+// (D-232), so each says whose voices they are.
 const PROVIDER_NAMES = {
   edge: "Microsoft's online voices",
-  kokoro: "The voices on this computer",
+  kokoro: "Kokoro's voices on this computer",
+  piper: "Piper's voices on this computer",
 };
+// The providers whose voices are made here, by name, rather than read from a
+// service every project shares.
+const LOCAL_PROVIDERS = new Set(["kokoro", "piper"]);
 function providerName(id) {
   return PROVIDER_NAMES[id] ?? id;
 }
@@ -303,7 +308,7 @@ async function installKit() {
     await invoke("install_tool", { tool: "kokoro" });
     el("kit-later").disabled = false;
     closeKitDialog();
-    setStatus("The voices on this computer are installed.");
+    setStatus("Kokoro's voices on this computer are installed.");
     voicesLoaded = false;
     if (!el("pane-voice").hidden) await loadVoices();
   } catch (error) {
@@ -1629,10 +1634,23 @@ const languageOf = (() => {
   };
 })();
 
+// Piper spells a voice `en_US-john-medium`: its locale with an underscore, a
+// name, and a quality (D-232). The name is the part to lead with.
+const PIPER_ID = /^([a-z]{2,3})_([A-Z]{2})-(.+)-(x_low|low|medium|high)$/;
+// The few Piper names that are a dataset's rather than a person's, said the way
+// the dataset spells itself.
+const PIPER_NAMES = { ljspeech: "LJ Speech", clartts: "ClArTTS" };
+
 // Edge spells a voice `en-GB-RyanNeural`. That is the id the renderer needs and
 // the id stays visible, but it is not a name anyone chooses a narrator by, so
 // the list leads with "Ryan" and keeps the id in its own column.
 function voiceName(voice) {
+  const piper = PIPER_ID.exec(voice.id);
+  if (piper) {
+    const name = piper[3];
+    return PIPER_NAMES[name] ??
+      name.split("_").map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ");
+  }
   const locale = voice.locale || voice.id.split("-").slice(0, 2).join("-");
   let name = voice.id;
   if (name.startsWith(locale + "-")) name = name.slice(locale.length + 1);
@@ -1651,9 +1669,12 @@ function describe(id) {
   // voice on this computer is a bare name, and "Atlas · atlas" is what reading
   // a language out of it drew (D-220).
   const prefix = String(id).split("-").slice(0, 2).join("-");
+  const piper = PIPER_ID.exec(String(id));
   const voice = known ?? {
     id: String(id),
-    locale: /^[a-z]{2,3}-[A-Z]{2}$/.test(prefix) ? prefix : "",
+    locale: piper
+      ? `${piper[1]}-${piper[2]}`
+      : /^[a-z]{2,3}-[A-Z]{2}$/.test(prefix) ? prefix : "",
   };
   const language = languageOf(voice.locale);
   return language ? `${voiceName(voice)} · ${language}` : voiceName(voice);
@@ -1995,7 +2016,7 @@ function drawPin() {
   const pinned = Boolean(voiceState?.isFallback);
   // A fallback is one name read by whichever provider each project names, and
   // Microsoft's has no Atlas: a voice on this computer is chosen per project.
-  const local = activeProvider() === "kokoro";
+  const local = LOCAL_PROVIDERS.has(activeProvider());
   button.disabled = !voice || (local && !pinned);
   button.textContent = pinned ? "\u2713 Used for every project" : "Use for every project";
   button.className = pinned ? "on" : "";

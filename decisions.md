@@ -12120,3 +12120,189 @@ here as a measured option.
      started": 45 calls, three rounds of 15, and 11 segments on disk.
   3. **The same project rendered again** with the stand-in answering: 11
      narrations and 11 segments reused, one call, 10 s.
+
+### D-232 — Piper: offline voices in eight languages, chosen by licence and by ear; and what a killed render leaves is swept · Accepted
+
+**Asked 2026-12-19:** take what SetupTTS learned about other speech engines
+and bring another one to spoonstill. SetupTTS v2.3.0 has six: Kokoro, Qwen3-TTS,
+Chatterbox, Apple Premium Voices, Microsoft Edge and Piper. spoonstill had two
+of them.
+
+#### Which engine, and why Piper
+
+- **Piper fills a gap.** Kokoro reads English and Hindi and refuses every other
+  line ("Choose a Microsoft voice for it"); Edge reads everything and needs the
+  internet. Piper reads Spanish, French, German, Italian, Portuguese, Russian
+  and Arabic on this computer, on the CPU, with a 63 MB model per voice.
+- **Chatterbox and Qwen3-TTS** each need PyTorch: SetupTTS estimates 3.4 GB
+  for Chatterbox on Windows before its model, and `chatterbox-tts` pins a
+  NumPy older than this machine's only Python (3.12) has builds for. The
+  machine this was built on had 7.2 GB free when the work began. Not taken; a
+  GPU engine is a decision of its own, with its own measurements.
+- **Apple Premium Voices** are macOS only, and speak through `say`, which
+  spoonstill does not use.
+
+#### Piper runs at arm's length
+
+`piper-tts` 1.9.2 (the Open Home Foundation's maintained fork) is
+**GPL-3.0-or-later**, unlike the MIT `rhasspy/piper` it replaced. spoonstill
+redistributes nothing under the GPL (D-062), so Piper is placed exactly where
+FFmpeg is:
+
+- Install (`still voices --provider piper --install`, or the window's Install
+  button) makes a private venv beside `runs.csv` and pip-installs
+  `piper-tts>=1.9.2,<2` from PyPI, on the operator's instruction.
+- Every line is one run of Piper's own program, `python -I -m piper_tts`, with
+  the line in a file (D-016). Not `Scripts\piper.exe`: that is a launcher with
+  a second process under it.
+- The only Python spoonstill writes into the venv is `piper_fetch.py`: the
+  standard library and `certifi`, no `import piper`, asserted by a test.
+- The voice list — URL, size, SHA-256 — lives only in `piper.rs`; the fetcher
+  reads a manifest Rust writes, so the two cannot drift. URLs are pinned to
+  the Hugging Face revision measured (`f91ed70e…`), not `main`.
+- Install ends by **speaking a word**: a Piper that installed and cannot run is
+  found then, not on the first line of the first film.
+
+#### Twelve voices, chosen on measurements
+
+The catalogue has 188. Candidates were read in three passes before any was
+listed:
+
+1. **Licence, from each model card.** A film is made to be published, which
+   is commercial use, and several of Piper's best-known voices are trained on
+   data that does not allow it: `en_US-ryan` (CC BY-NC-SA), `en_GB-alan`
+   ("Not licensed for commercial use"), the Hindi `pratham` and `priyamvada`
+   (CC BY-NC-SA), `hfc_female`/`hfc_male` and `ru_RU-ruslan` (CC BY-NC-SA),
+   `tr_TR-dfki` (CC BY-NC-SA), and several marked only "See URL" or
+   "Unknown". Kept: public domain, CC0 and CC BY 4.0. The three CC BY voices
+   say so in their note, and `THIRD-PARTY-NOTICES.md` names the credit.
+2. **Intelligibility.** Every English candidate read *"The harbour was empty by
+   the time we arrived. He opened his eyes, and the whole city was burning! Why
+   would anyone do this?"* and Whisper `base.en` heard it back. Ten of twelve
+   word for word; `norman` and `reza_ibrahim` were heard as "emptied" (WER
+   0.04). Neither was taken.
+3. **Gender, measured rather than read off a name.** Median pitch (YIN) of the
+   same line: john 120.5 Hz, joe 98.4, mike 122.5, thorsten 115.4, davefx
+   115.8, clartts 114.2 — male; ljspeech 225.0, cori 191.7, siwis 206.1,
+   paola 193.4 — female. `pt_BR-faber` (153.1 Hz) and `ru_RU-dmitri`
+   (183.8 Hz) are not settled by pitch, so **their gender is left blank**
+   rather than guessed.
+
+Every file was checked against the catalogue's MD5 before its SHA-256 was
+pinned. Loudness needs no handling: active RMS ran −13 to −17 dBFS, and
+`audio::normalize` levels every take to the same target with a linear gain.
+
+The default for a line in Latin letters is `en_US-john-medium`; Cyrillic goes
+to `ru_RU-dmitri-medium` and Arabic script to `ar_JO-clartts-medium`, by
+D-158's rule. A named voice is refused for a line in a script it cannot read,
+naming the one that can, as Kokoro's is. **Stated limit:** D-158 cannot tell
+Spanish from English, so a Spanish project names its voice.
+
+#### One process per line, at most six at once
+
+Measured on the Ryzen 7 7700X (16 threads), 32 lines, a process each:
+0.9 lines/s one at a time, 1.2 with two, 1.7 with four, **2.0 with six**, 1.9
+with eight — ONNX Runtime already spreads one call over every core. So
+`(cores / 2).clamp(1, 6)` calls at once. Loading the voice is most of a call:
+0.85 s to say "Hi.", against 0.27 s a line for one process fed 32 lines. A
+warm worker would be faster, and was not built: it means importing Piper into
+spoonstill's own script or scraping Piper's log lines for file names. At six
+at once a 720-line film is spoken in about six minutes.
+
+On Windows each call shows as **two** processes — the venv's `python.exe` is a
+redirector that starts the base interpreter — which is why twelve appear while
+six run. Checked by process tree, not assumed.
+
+#### What a killed render leaves is swept (found while testing this)
+
+Stopping a render cleans up: 0.76 s after Ctrl-Break, with six Piper calls in
+flight, none was left running and no temporary was left behind. **Killing**
+it is different. One hard kill of a 720-scene Piper render left eight scripts
+and six takes in `.spoonstill/cache/audio`, which nothing ever read or removed
+— and the scripts are the operator's words. Edge's `atomic::partial_path`
+temporaries and Kokoro's `.text-` and `.spoken.partial` files have the same
+exposure; it was not Piper's alone.
+
+- Piper names its temporaries with `atomic::partial_path`, as Edge does.
+- `AudioCache::sweep_abandoned`, once at the start of every render, removes
+  exactly the shapes the providers write — `partial_path` on a
+  `spoken-<key>` name, Kokoro's `spoken-<key>.text-<pid>-<n>` and
+  `spoken-<key>.spoken.partial`, and an alignment's
+  `<kind>-<key>.align-<pid>-<n>.txt|.tsv` — never a narration, a derived
+  file or a stranger's file, never one with this process's id, and never one
+  touched in the last minute (`sweep_partials`' rule). `render.lock` is held.
+- The test builds Edge's and Piper's names with the real `partial_path`, so a
+  rename on either side fails it; a name differing only in case is tested on
+  names, because Windows and macOS hold it as the same file.
+
+#### Two more defects found on the way
+
+- **Kokoro's word timing gave every call of one narration the same two
+  files.** `stem.with_extension("txt")` replaced the `align-<pid>-<n>` tag it
+  was meant to keep, so two scenes with the same line — one narration file —
+  could delete each other's answer and fall back to timing by the pauses.
+  `align_files` keeps the tag; its test fails on the old code (*left:
+  `tts-0123456789abcdef.txt`, right: `tts-0123456789abcdef.txt`*).
+- **`tts.provider: Kokoro` lost the window's speed.** `provider()` finds a
+  provider by name in any case; `speed_setting` matched it exactly, so the
+  speed was dropped without a word. It now compares in any case; the test
+  fails on the old code.
+
+#### The window
+
+A third button, *On this computer (Piper)*; `PROVIDER_NAMES` now names whose
+voices each local provider has; a Piper id (`en_US-john-medium`) is shown as
+"John" and `describe` reads its locale from the underscore form. The pin button
+treats Piper as it treats Kokoro: its names mean nothing to Edge.
+`every_voice_provider_can_be_chosen_in_the_window` fails when a provider the
+build has lacks a button, an option or a name, so the next provider cannot be
+CLI-only by accident.
+
+#### Verified
+
+- `piper::` tests: pins and names, URLs built as the catalogue lays them out,
+  the manifest in the fetcher's shape, voice choice by script, refusals,
+  speed, an empty kit, a Python without Piper.
+- Install, on this machine, through `still voices --provider piper --install`
+  into an empty folder: **1 min 43 s**, 24 files, 900 MB on disk. Again on a
+  complete kit: 2.5 s, nothing fetched. A voice cut to 1 MB: named (*"is
+  1000000 bytes, not 63221984"*) and restored byte-identical. A voice with
+  one byte flipped and its size kept: **passes the readiness check**, which
+  reads sizes only, as Kokoro's does, and is replaced byte-identical by the
+  next Install's digest check. Stated, not fixed: hashing 760 MB every time
+  the window opens is not a readiness check.
+- A 10-scene render with Piper: 51.688 s for 51.667 s expected; H.264 1080p30
+  and 48 kHz stereo AAC; the log names `provider=piper; voice=en_US-john-medium;
+  attempts=1` and a command with no word of the script in it. The film's own
+  soundtrack, heard by Whisper: 142 words for 139, word error rate 0.10, and
+  the errors are the names — "Sasook", "sure icons", "Orichumaru" for
+  Sasuke, shuriken and Orochimaru, which an English voice reads as spelled.
+- `--speed 1.25`: `--length-scale 0.8000 --sentence-silence 0.240`, film
+  43.655 s. Rendered again at 1.0: 10 narrations from cache, **no Piper call**,
+  the same 51.688 s.
+- Five languages, no voice named: Arabic → clartts, Russian → dmitri, the
+  Spanish, French and German lines → john, as stated above. Named Spanish
+  voice on all five: both refusals reported, naming dmitri and clartts. A
+  Hindi line: refused, pointing to Kokoro's voices.
+- Stopped with Ctrl-Break 8.6 s into a 720-scene render, six calls in
+  flight: still exited 0.76 s later, no Piper process left, no temporary
+  left, no film written. Killed outright: 14 temporaries left, all in
+  `partial_path` shape.
+- **The 720-scene project, end to end, with Piper**, starting from that
+  killed render: the sweep removed its 1,417,707 bytes first; every line
+  spoke on its first attempt; the film is 4190.621 s for 4190.600 s
+  expected, with subtitles and a 1,422-line `.srt`, in **858 s** on the
+  Ryzen 7 7700X with NVENC; its whole soundtrack decodes without an error;
+  no temporary is left in the cache.
+- Word-timed (`karaoke`) subtitles over a fresh 10-scene render, once with
+  Kokoro and once with Piper: 10 of 10 scenes timed by ear in each, no
+  "word timing failed", no alignment file left behind.
+- `cargo test --workspace --no-fail-fast`: 991 passed, 0 failed. Every new
+  test was run against the code without its fix and failed:
+  `two_alignments_of_one_narration_never_share_a_file`,
+  `a_speed_is_said_in_each_providers_own_terms`, and
+  `every_voice_provider_can_be_chosen_in_the_window` with Piper's button
+  removed (*no data-provider="piper" button in index.html*).
+- Not done: the window was not clicked. The Piper button, its Install and its
+  voice list go through the same `provider_status`, `voices` and
+  `install_tool` commands every provider uses, which the CLI exercised above.

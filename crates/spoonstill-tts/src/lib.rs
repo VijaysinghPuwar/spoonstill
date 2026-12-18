@@ -31,7 +31,9 @@
 
 pub mod edge;
 pub mod kokoro;
+mod local;
 pub mod pace;
+pub mod piper;
 
 use std::path::Path;
 
@@ -348,6 +350,7 @@ pub fn providers() -> Vec<Box<dyn Provider>> {
     vec![
         Box::new(edge::Edge::from_env()),
         Box::new(kokoro::Kokoro::from_env()),
+        Box::new(piper::Piper::from_env()),
     ]
 }
 

@@ -679,3 +679,27 @@ found on their machine at run time (D-012, D-103), and the installers hand the
 job to Homebrew or winget rather than fetching a build nobody chose. If a
 release ever bundles FFmpeg, D-062 is the decision that governs which build it
 may be, and this file gains a section.
+
+---
+
+## Piper and its voices
+
+**Not distributed with spoonstill.** Piper (`piper-tts`, the Open Home
+Foundation's fork, GPL-3.0-or-later) is installed only when the operator presses
+Install for it (`still voices --provider piper --install`), from PyPI into a
+private Python environment beside `runs.csv`, and every line is one run of
+Piper's own program, `python -m piper_tts`, at arm's length — the arrangement
+FFmpeg already has (D-062, D-232). The one script spoonstill writes into that
+environment, `piper_fetch.py`, uses the Python standard library and does not
+import Piper.
+
+The twelve voices are fetched from `rhasspy/piper-voices` on Hugging Face at a
+pinned revision, each checked against a SHA-256 in `piper.rs`. Their recordings
+are licensed as their model cards say: public domain (`en_US-john-medium`,
+`en_US-ljspeech-medium`), CC0 (`en_US-joe-medium`, `en_US-mike-medium`,
+`es_ES-davefx-medium`, `de_DE-thorsten-medium`, `it_IT-paola-medium`,
+`pt_BR-faber-medium`, `ru_RU-dmitri-medium`) and CC BY 4.0
+(`en_GB-cori-medium` — Hi-Fi Multi-Speaker English TTS, NVIDIA;
+`fr_FR-siwis-medium` — SIWIS French Speech Synthesis Database;
+`ar_JO-clartts-medium` — ClArTTS). A film made with a CC BY voice owes that
+credit where it is published.

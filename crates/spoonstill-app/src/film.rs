@@ -130,7 +130,8 @@ pub struct RenderProjectOptions {
     pub living: Option<bool>,
     /// How fast every written line is read, for this run: 1.0 is the voice's
     /// own pace, 0.5 to 2.0 allowed. Said to each provider in its own terms —
-    /// Kokoro's `speed`, Edge's `rate` — over whatever `project.yaml` set.
+    /// Kokoro's and Piper's `speed`, Edge's `rate` — over whatever
+    /// `project.yaml` set.
     /// `None` leaves the project's settings alone.
     pub voice_speed: Option<f64>,
     /// Save the film's subtitles as a `.srt` beside it, for this run (D-214).
@@ -1205,14 +1206,16 @@ pub fn speed_values(provider: &str, speed: f64) -> Vec<(String, String)> {
     values
 }
 
-/// One speed, said the way `provider` takes it: Kokoro's `speed` is the
-/// multiple itself, Edge's `rate` is a percentage either side of its own
-/// pace. Replaces whatever either was set to; a provider with neither knob
+/// One speed, said the way `provider` takes it: Kokoro's and Piper's `speed`
+/// is the multiple itself, Edge's `rate` is a percentage either side of its
+/// own pace. Replaces whatever either was set to; a provider with neither knob
 /// is left alone.
 fn speed_setting(values: &mut Vec<(String, String)>, provider: &str, speed: f64) {
     let speed = speed.clamp(0.5, 2.0);
-    let (name, value) = match provider {
-        spoonstill_tts::kokoro::ID => ("speed", format!("{speed:.2}")),
+    // Any case, as `spoonstill_tts::provider` finds it: `tts.provider: Kokoro`
+    // speaks through Kokoro, and used to lose the window's speed on the way.
+    let (name, value) = match provider.to_ascii_lowercase().as_str() {
+        spoonstill_tts::kokoro::ID | spoonstill_tts::piper::ID => ("speed", format!("{speed:.2}")),
         spoonstill_tts::edge::ID => {
             #[allow(clippy::cast_possible_truncation)]
             let percent = ((speed - 1.0) * 100.0).round() as i32;
@@ -1628,6 +1631,16 @@ fn resolve_and_render(
     on_event: &(dyn Fn(FilmEvent) + Sync),
 ) -> Result<(Vec<ResolvedAudio>, Vec<Segment>), FilmError> {
     let cache = AudioCache::in_project(&project.root);
+    // What a render that was killed outright left in the cache goes before
+    // this one starts (D-232). `render.lock` is held, so no other render of
+    // this project is writing here.
+    let swept = cache.sweep_abandoned();
+    if swept > 0 {
+        log.record(
+            &Event::info("render", "removed what a stopped render left")
+                .with("bytes", swept.to_string()),
+        );
+    }
     let policy = &crate::audio::AudioPolicy {
         trim: spoonstill_media::audio::Trim {
             head_seconds: project.settings.trim_head,
@@ -3332,6 +3345,15 @@ mod tests {
         assert_eq!(v, [("pitch".to_owned(), "+2Hz".to_owned())]);
         speed_setting(&mut v, "kokoro", 9.0);
         assert_eq!(v[1], ("speed".to_owned(), "2.00".to_owned()));
+        // Piper takes the multiple as Kokoro does (D-232); without this arm
+        // the window's speed would be dropped for it without a word.
+        speed_setting(&mut v, "piper", 0.9);
+        assert_eq!(v[1], ("speed".to_owned(), "0.90".to_owned()));
+        // A provider is found by its name in any case, so its speed is too.
+        speed_setting(&mut v, "Kokoro", 1.1);
+        assert_eq!(v[1], ("speed".to_owned(), "1.10".to_owned()));
+        speed_setting(&mut v, "EDGE", 1.1);
+        assert_eq!(v[1], ("rate".to_owned(), "+10%".to_owned()));
     }
 
     /// D-205: the warning must not promise an hour in the branch that waits

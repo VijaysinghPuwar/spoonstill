@@ -88,7 +88,7 @@ still doctor --install    # fetch what is missing
 By hand: `brew install ffmpeg` on macOS, `winget install Gyan.FFmpeg` on
 Windows.
 
-A **voice** is needed only if you want written lines read aloud. There are two
+A **voice** is needed only if you want written lines read aloud. There are three
 providers, covered under [Voices](#voices).
 
 ### Updates
@@ -192,6 +192,7 @@ trailing padding trimmed; your own recordings are never trimmed.
 |---|---|---|
 | `edge` (default) | Microsoft's online neural voices, about 310 of them | Internet; `still voices --install` |
 | `kokoro` | 15 voices that run on this computer: nine English, six Hindi | A one-time download of about 850 MB |
+| `piper` | 12 voices that run on this computer, in English, Spanish, French, German, Italian, Portuguese, Russian and Arabic | A one-time download of about 820 MB |
 
 ```bash
 still voices                              # the catalogue
@@ -201,6 +202,9 @@ still render ~/holiday --voice en-GB-OliverNeural --speed 1.1
 
 still voices --provider kokoro --install
 still render ~/holiday --provider kokoro --voice Atlas
+
+still voices --provider piper --install
+still render ~/holiday --provider piper --voice es_ES-davefx-medium
 ```
 
 `--voice`, `--provider` and `--speed` (0.5 to 2) apply to one run and never
@@ -211,9 +215,20 @@ languages are covered. A line goes to the voice for the script most of its
 letters are in, so one Greek letter in an English sentence does not switch the
 voice.
 
-The on-computer install also fetches the models the renderer uses to time
+The Kokoro install also fetches the models the renderer uses to time
 word-by-word subtitles by ear and to read pictures for the Recap camera. The
 app offers it the first time the Voice screen opens without it.
+
+Piper is for narration offline in a language Kokoro does not read. Its voices
+were chosen for licences that allow a published film: their recordings are
+public domain, CC0 or CC BY. The three CC BY voices (`en_GB-cori-medium`,
+`fr_FR-siwis-medium`, `ar_JO-clartts-medium`) say so in `still voices`, and
+want a credit where you publish. With no voice named, a line in Cyrillic or
+Arabic script gets the Russian or Arabic voice; a line in Latin letters gets
+`en_US-john-medium`, because the script cannot tell Spanish from English, so
+name the voice for a Spanish, French, German, Italian or Portuguese project.
+Piper itself (GPL-3.0) is installed from PyPI into its own folder and run as a
+separate program; spoonstill does not include it.
 
 The online service is free and has limits: it sometimes answers with silence,
 and it stops answering after a few hundred new lines. A render retries the
@@ -457,7 +472,7 @@ defaults:
   zoom_amount: 0.10
 
 tts:
-  provider: edge        # or kokoro
+  provider: edge        # or kokoro, or piper
   voice: default        # default lets each line's script choose
   trim_head: 0.10       # padding kept on synthesized speech
   trim_tail: 0.25
@@ -556,7 +571,7 @@ flowchart TD
 |---|---|
 | `spoonstill-core` | The domain model: motion, geometry, timing, scenes, caption layout, validation rules. No dependencies. |
 | `spoonstill-media` | The process boundary. The only place a process is spawned; probing, scene rendering, audio normalization, the join, the caption and depth drawers. |
-| `spoonstill-tts` | Voice providers: Edge, and Kokoro with its helper. |
+| `spoonstill-tts` | Voice providers: Edge online; Kokoro and Piper on this computer, each with its helper. |
 | `spoonstill-state` | The event log, the machine-wide `runs.csv`, the diagnostics bundle. |
 | `spoonstill-app` | Import, caches, worker pools, capacity planning, the film. |
 | `spoonstill-cli` | `still`: arguments in, `spoonstill-app` calls out. |
@@ -600,11 +615,11 @@ It runs 40 checks and prints pass or fail for each. Before a pull request:
 
 | | |
 |---|---|
-| Rust | **~69,500 lines** across 6 crates and a Tauri app |
+| Rust | **~71,900 lines** across 6 crates and a Tauri app |
 | UI | ~6,100 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1008 `#[test]` functions**, 23 integration suites |
+| Tests | **1025 `#[test]` functions**, 23 integration suites |
 | Exit gates | 40, in three scripts |
-| Decisions | 198 numbered decisions in `decisions.md` |
+| Decisions | 199 numbered decisions in `decisions.md` |
 
 **CI** runs eight jobs on every push: the dependency audit, format, clippy and
 the full test suite on macOS and on Windows, both installer scripts executed
@@ -616,7 +631,7 @@ well; the cancellation gate is skipped there.
 
 | | |
 |---|---|
-| [`decisions.md`](decisions.md) | 198 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 199 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones, each with exit gates that are runnable commands. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks on real hardware, with reproduction commands. |
 | [`PROCESS.md`](PROCESS.md) | How work is done here: reproduce, fix, prove the test fails without the fix. |

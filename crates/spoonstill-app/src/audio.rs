@@ -311,6 +311,129 @@ impl AudioCache {
             && key.len() == 16
             && key.bytes().all(|b| b.is_ascii_hexdigit())
     }
+
+    /// Remove the temporaries a voice provider left here when its process was
+    /// killed outright, and say how many bytes that freed (D-232).
+    ///
+    /// Every provider writes its line and its take under a temporary name and
+    /// removes or renames it when it finishes, fails or is stopped. A crash, a
+    /// force quit or a power cut runs none of that: on 2026-12-19 one hard
+    /// kill of a Piper render left eight scripts and six takes here, and
+    /// nothing ever looked at them again. The scripts are the operator's own
+    /// words, which is a second reason they should not stay.
+    ///
+    /// Only the exact names the providers write are taken — see
+    /// [`abandoned_temporary`] — never a narration, never a derived file, never
+    /// a stranger's. One this process is still writing is left alone, and so
+    /// is any touched in the last minute, by the rule `sweep_partials` already
+    /// follows. **Never fails**: being unable to tidy is not a reason to
+    /// withhold a film.
+    pub fn sweep_abandoned(&self) -> u64 {
+        sweep_abandoned_settled_before(
+            &self.directory,
+            std::time::SystemTime::now(),
+            std::process::id(),
+        )
+    }
+}
+
+/// How long a temporary must have sat untouched before it counts as
+/// abandoned: the same minute `atomic::sweep_partials` waits.
+const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `spoken-` and sixteen hex digits, the name of a narration's raw take
+/// without its extension — what every provider temporary is named after.
+fn is_spoken_stem(stem: &str) -> bool {
+    stem.strip_prefix("spoken-")
+        .is_some_and(|key| key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// `<digits>-<digits>`, a process id and a counter, and the process id.
+fn pid_and_counter(text: &str) -> Option<u32> {
+    let (pid, counter) = text.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(pid) && digits(counter)).then(|| pid.parse().ok())?
+}
+
+/// Whether `name` is a temporary a voice provider writes in this cache, and
+/// if so the process that wrote it, when the name says.
+///
+/// `None` is "not ours, leave it". `Some(None)` is ours with no process in
+/// its name. The shapes, each the exact one its writer produces:
+///
+/// - `atomic::partial_path` of a narration or of a file beside one —
+///   `.spoken-<key>.spoken.partial-<pid>-<n>.spoken`, and `.txt`, `.srt` and
+///   `.partN.mp3` beside it: Edge's and Piper's;
+/// - `spoken-<key>.text-<pid>-<n>`: the line Kokoro speaks from;
+/// - `spoken-<key>.spoken.partial`: the take Kokoro's helper writes;
+/// - `<kind>-<key>.align-<pid>-<n>.txt` and `.tsv`: a word timing's caption
+///   and answer, beside the narration it times.
+fn abandoned_temporary(name: &str) -> Option<Option<u32>> {
+    if let Some(dotted) = name.strip_prefix('.') {
+        let (destination, after) = dotted.split_once(".partial-")?;
+        let (stem, _) = destination.split_once('.')?;
+        if !is_spoken_stem(stem) || !spoonstill_media::atomic::is_partial_of(name, destination) {
+            return None;
+        }
+        let ids = after.rsplit_once('.').map_or(after, |(ids, _)| ids);
+        return Some(Some(pid_and_counter(ids)?));
+    }
+    let (stem, rest) = name.split_once('.')?;
+    if is_spoken_stem(stem) {
+        if rest == format!("{SPOKEN_EXT}.partial") {
+            return Some(None);
+        }
+        return Some(Some(pid_and_counter(rest.strip_prefix("text-")?)?));
+    }
+    let (kind, key) = stem.split_once('-')?;
+    let ids = rest
+        .strip_prefix("align-")?
+        .strip_suffix(".txt")
+        .or_else(|| rest.strip_prefix("align-")?.strip_suffix(".tsv"))?;
+    let derived = !kind.is_empty()
+        && kind.bytes().all(|b| b.is_ascii_lowercase())
+        && key.len() == 16
+        && key.bytes().all(|b| b.is_ascii_hexdigit());
+    derived.then_some(())?;
+    Some(Some(pid_and_counter(ids)?))
+}
+
+/// [`AudioCache::sweep_abandoned`] with the clock and the process supplied,
+/// so the age rule is testable without waiting a minute.
+fn sweep_abandoned_settled_before(dir: &Path, now: std::time::SystemTime, own: u32) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut freed = 0;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        let Some(writer) = abandoned_temporary(&name) else {
+            continue;
+        };
+        if writer == Some(own) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let recent = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_none_or(|age| age < ABANDONED_AFTER);
+        if recent {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            freed += meta.len();
+        }
+    }
+    freed
 }
 
 /// The sample line a voice audition speaks when the operator has not written
@@ -1080,6 +1203,108 @@ mod tests {
                 !AudioCache::is_derived_name(name),
                 "{name:?} is not ours and the sweep would have taken it"
             );
+        }
+    }
+
+    /// D-232. What a killed render leaves is swept on the next one, and
+    /// nothing else is: the names are the ones the providers really write,
+    /// made by the same functions, so a rename on either side fails here.
+    #[test]
+    fn a_killed_renders_temporaries_are_swept_and_nothing_else_is() {
+        let dir =
+            std::env::temp_dir().join(format!("spoonstill-sweep-abandoned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let cache = AudioCache {
+            directory: dir.clone(),
+            measured: Arc::default(),
+        };
+        let spoken = cache.spoken_path(0x0123_4567_89ab_cdef);
+        let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        let partial = spoonstill_media::atomic::partial_path;
+        // Written by another process: the pid in a partial is this one's, so
+        // it is rewritten to one that is not.
+        let elsewhere = |n: String| n.replace(&format!("-{}-", std::process::id()), "-1-");
+
+        let abandoned = [
+            elsewhere(name(&partial(&spoken))),
+            elsewhere(name(&partial(&spoken.with_extension("txt")))),
+            elsewhere(name(&partial(&spoken.with_extension("srt")))),
+            elsewhere(name(&partial(&spoken.with_extension("part0.mp3")))),
+            "spoken-0123456789abcdef.text-1-2".to_owned(),
+            "spoken-0123456789abcdef.spoken.partial".to_owned(),
+            "tts-0123456789abcdef.align-1-2.txt".to_owned(),
+            "tts-0123456789abcdef.align-1-2.tsv".to_owned(),
+        ];
+        let kept = [
+            // The narration itself, and what is derived from it.
+            name(&spoken),
+            name(&cache.path_for("tts", 0x0123_4567_89ab_cdef)),
+            // Ours, but this process is still writing it.
+            name(&partial(&spoken)),
+            // Strangers and near misses.
+            "notes.txt".to_owned(),
+            ".spoken-0123456789abcdef.spoken.partial-backup".to_owned(),
+            ".spoken-0123456789abcdeg.spoken.partial-1-2.spoken".to_owned(),
+            ".holiday.wav.partial-1-2.wav".to_owned(),
+            "spoken-0123456789abcdef.text-1".to_owned(),
+            "spoken-0123456789abcdef.text-x-2".to_owned(),
+            "tts-0123456789abcdef.align-1-2.wav".to_owned(),
+            "tts-0123456789abcdef.align-1-2.txt.bak".to_owned(),
+        ];
+        for file in abandoned.iter().chain(&kept) {
+            std::fs::write(dir.join(file), b"12345").expect("written");
+        }
+
+        // A minute has not passed: everything stays.
+        let now = std::time::SystemTime::now();
+        assert_eq!(
+            sweep_abandoned_settled_before(&dir, now, std::process::id()),
+            0
+        );
+        // Two minutes on, exactly the abandoned ones go.
+        let later = now + std::time::Duration::from_secs(120);
+        let freed = sweep_abandoned_settled_before(&dir, later, std::process::id());
+        assert_eq!(freed, 5 * abandoned.len() as u64);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .expect("listed")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut expected = kept.to_vec();
+        expected.sort();
+        assert_eq!(left, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The name rules on their own, including the ones a folder on Windows or
+    /// macOS cannot hold side by side with their twin (a name differing only
+    /// in case is the same file there).
+    #[test]
+    fn only_the_exact_temporary_shapes_count_as_abandoned() {
+        assert_eq!(
+            abandoned_temporary(".spoken-0123456789abcdef.spoken.partial-42-7.spoken"),
+            Some(Some(42))
+        );
+        assert_eq!(
+            abandoned_temporary("spoken-0123456789abcdef.spoken.partial"),
+            Some(None)
+        );
+        assert_eq!(
+            abandoned_temporary("tts-0123456789abcdef.align-9-1.tsv"),
+            Some(Some(9))
+        );
+        for name in [
+            "TTS-0123456789abcdef.align-1-2.txt",
+            "spoken-0123456789ABCDEF.text-1-2x",
+            "spoken-0123456789abcdef.spoken",
+            "tts-0123456789abcdef.wav",
+            ".spoken-0123456789abcdef.spoken.partial-1-.spoken",
+            ".spoken-0123456789abcdef",
+            "spoken-0123456789abcdef",
+            "",
+        ] {
+            assert_eq!(abandoned_temporary(name), None, "{name:?}");
         }
     }
 
