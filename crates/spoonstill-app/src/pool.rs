@@ -73,10 +73,51 @@ pub const SEGMENT_MEMORY_BYTES: u64 = 780 * 1024 * 1024;
 /// for the machine its operator is also using.
 #[must_use]
 pub fn default_jobs() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .div_euclid(2)
-        .clamp(1, MAX_AUTO_JOBS)
+    default_jobs_within(cores(), MAX_AUTO_JOBS)
+}
+
+/// The cap on [`MAX_AUTO_JOBS`]'s rule when a graphics card encodes (D-234).
+///
+/// Four was measured for x264, which threads inside each worker. With the
+/// card encoding, a worker's processor share is the picture — zoompan, or a
+/// living picture drawn on one thread (D-225) — and four of them left half of
+/// an eight-core Ryzen 7 7700X idle. Measured there, 30 scenes of the
+/// author's project, every scene rendered:
+///
+/// | encoder, camera, size | 4 at once | 8 at once | |
+/// |---|---|---|---|
+/// | NVENC, recap, 1440p | 73.0 s, CPU 48% | 54.1 s, CPU 79% | 1.35x |
+/// | AMF, recap, 1440p | 75.6 s | 64.2 s | 1.18x |
+/// | NVENC, classic, 1080p | 26.1 s | 22.4 s | 1.17x |
+///
+/// Eight, not one per two cores without end: a consumer NVIDIA card opens at
+/// most eight encoder sessions at once on current drivers. A scene refused a
+/// session is encoded on the processor (D-199) — slower, never lost. Memory
+/// still has the last word (D-144): this widens the core rule, not the budget.
+pub const MAX_AUTO_JOBS_GRAPHICS: usize = 8;
+
+/// How many workers to start when nobody said, for a render whose video is
+/// encoded by `graphics` (a card) or by the processor.
+#[must_use]
+pub fn default_jobs_for(graphics: bool) -> usize {
+    default_jobs_within(
+        cores(),
+        if graphics {
+            MAX_AUTO_JOBS_GRAPHICS
+        } else {
+            MAX_AUTO_JOBS
+        },
+    )
+}
+
+/// One per two `cores`, never more than `cap`, never zero.
+#[must_use]
+pub fn default_jobs_within(cores: usize, cap: usize) -> usize {
+    cores.div_euclid(2).clamp(1, cap.max(1))
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 /// What a worker did, or why it did not.
@@ -695,6 +736,19 @@ mod tests {
     fn the_default_is_at_least_one_and_never_runaway() {
         let jobs = default_jobs();
         assert!((1..=MAX_AUTO_JOBS).contains(&jobs), "{jobs}");
+    }
+
+    /// D-234. The processor keeps D-076's four; a card lifts the cap to eight,
+    /// and the rule is still one worker per two cores below that.
+    #[test]
+    fn a_graphics_card_lifts_the_cap_and_the_processor_keeps_four() {
+        assert_eq!(default_jobs_within(16, MAX_AUTO_JOBS), 4);
+        assert_eq!(default_jobs_within(16, MAX_AUTO_JOBS_GRAPHICS), 8);
+        assert_eq!(default_jobs_within(64, MAX_AUTO_JOBS_GRAPHICS), 8);
+        assert_eq!(default_jobs_within(8, MAX_AUTO_JOBS_GRAPHICS), 4);
+        assert_eq!(default_jobs_within(1, MAX_AUTO_JOBS_GRAPHICS), 1);
+        assert_eq!(default_jobs_for(false), default_jobs());
+        assert!(default_jobs_for(true) >= default_jobs_for(false));
     }
 
     /// The property `pipeline` exists for (D-146): stage two starts on an item

@@ -462,12 +462,16 @@ impl VideoEncoder {
                 "-global_quality".into(),
                 quantizer,
             ],
-            // Media Foundation exposes no quantizer — only a quality scale.
+            // Media Foundation exposes no quantizer — only a quality scale,
+            // 0-100 and *upwards* better. It was handed the CRF as it stands,
+            // so `crf 18` asked for quality 18: SSIM 0.945 against a lossless
+            // copy of a 1440p pan, a quarter of the bytes, where x264 measured
+            // 0.992 (D-234). See [`media_foundation_quality`].
             "h264_mf" => vec![
                 "-rate_control".into(),
                 "quality".into(),
                 "-quality".into(),
-                quantizer,
+                media_foundation_quality(crf).to_string(),
             ],
             // VideoToolbox: `-q:v` runs 1-100 and *upwards* is better, which is
             // the opposite direction to CRF. Inverted here so that lowering the
@@ -504,6 +508,17 @@ fn nvenc_preset(preset: &str) -> &'static str {
     }
 }
 
+/// A CRF quantizer as a Media Foundation `-quality` value (D-234).
+///
+/// Higher is better, so the scale is turned round, and steeper than
+/// VideoToolbox's: measured against a lossless copy of a 1440p pan, `crf 18`
+/// is SSIM 0.992 on x264 and Media Foundation needs **90** to reach 0.990 —
+/// 65, VideoToolbox's mapping, gave 0.982, and 82 gave 0.988. So `crf 18`
+/// maps to 90, and each step of CRF costs five ninths of a step here.
+fn media_foundation_quality(crf: u32) -> u32 {
+    (100 - crf.min(51) * 5 / 9).clamp(1, 100)
+}
+
 /// A CRF quantizer as a VideoToolbox `-q:v` value.
 ///
 /// CRF is 0-51 and lower is better; `-q:v` is 1-100 and higher is better. The
@@ -515,6 +530,23 @@ fn videotoolbox_quality(crf: u32) -> u32 {
     let crf = crf.min(51);
     (100 - (crf * 100 / 51)).clamp(1, 100)
 }
+
+/// The one encoder that works and is still never chosen on its own (D-234).
+///
+/// Windows' Media Foundation is the encoder a machine has when it has no
+/// NVIDIA, AMD or Intel one that works. It is **slower than the processor**:
+/// 30 scenes of a real project on a Ryzen 7 7700X, every scene rendered, two
+/// rounds each —
+///
+/// | size | libx264 | `h264_mf` |
+/// |---|---|---|
+/// | 1080p | 44.4 s, 45.3 s | 46.2 s, 48.0 s |
+/// | 1440p | 75.7 s, 77.7 s | 80.6 s, 78.4 s |
+///
+/// — and its picture is the weakest of the four even at its best setting.
+/// Picking it because it is "the graphics card" would make such a machine's
+/// renders slower and softer at once. It can still be asked for by name.
+pub const NEVER_AUTOMATIC: &str = "h264_mf";
 
 /// The best hardware encoder this machine can actually run, if any.
 ///
@@ -530,6 +562,7 @@ fn videotoolbox_quality(crf: u32) -> u32 {
 pub fn best_hardware(detected: &[Detected]) -> Option<VideoEncoder> {
     detected
         .iter()
+        .filter(|entry| entry.candidate.encoder != NEVER_AUTOMATIC)
         .find(|entry| entry.support.is_usable())
         .map(|entry| VideoEncoder::Hardware(entry.candidate.encoder.to_string()))
 }
@@ -660,6 +693,36 @@ mod tests {
         let none = vec![entry("h264_nvenc", Support::Absent)];
         assert_eq!(best_hardware(&none), None);
         assert_eq!(best_hardware(&[]), None);
+
+        // D-234. A machine whose only working encoder is Media Foundation
+        // renders on the processor, which measured faster and sharper.
+        let only_windows = vec![
+            entry("h264_nvenc", Support::Absent),
+            entry("h264_mf", Support::Usable),
+        ];
+        assert_eq!(best_hardware(&only_windows), None);
+    }
+
+    #[test]
+    fn media_foundation_is_asked_for_a_picture_as_good_as_the_crf_says() {
+        // Upwards is better on its scale: the project's 18 is 90, never 18.
+        let mf = VideoEncoder::Hardware("h264_mf".into());
+        assert_eq!(
+            mf.quality_args("medium", 18),
+            vec!["-rate_control", "quality", "-quality", "90"]
+        );
+        let mut last = u32::MAX;
+        for crf in 0..=51 {
+            let quality = media_foundation_quality(crf);
+            assert!((1..=100).contains(&quality), "crf {crf} gave {quality}");
+            assert!(
+                quality <= last,
+                "a lower crf must never ask for less quality"
+            );
+            last = quality;
+        }
+        assert_eq!(media_foundation_quality(0), 100);
+        assert_eq!(media_foundation_quality(99), media_foundation_quality(51));
     }
     #[test]
     fn every_candidate_names_an_h264_encoder() {

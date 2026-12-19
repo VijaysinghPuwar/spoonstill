@@ -12306,3 +12306,181 @@ CLI-only by accident.
 - Not done: the window was not clicked. The Piper button, its Install and its
   voice list go through the same `provider_status`, `voices` and
   `install_tool` commands every provider uses, which the CLI exercised above.
+
+### D-233 — A folder opens once, however often it is clicked, and stays known across restarts · Accepted
+
+**Reported 2026-12-19 by the author, on Windows:** *"when i am trying to open
+the project or open the folder it takes a lot of time"*.
+
+#### What the log said
+
+The author's `runs.csv` holds three bursts of `validate_project` for the
+720-scene `firescale 1`: **18** reads finishing within one second at 20:23,
+**7** at 20:50 and **9** at 22:12 — each one 25–55 s after the window had
+started. A read of a folder that shows nothing for a while is clicked again,
+and every click was a full read running beside the others.
+
+Measured on a copy of that project (720 pictures, 720 texts):
+
+| | time |
+|---|---|
+| one read, nothing remembered, machine busy rendering | 14.2–22.1 s |
+| nine reads at once, as at 22:12 | **95.0 s** |
+| one read, nothing remembered, machine idle, in the window | 6.9 s |
+
+Four causes, all in the window:
+
+1. **Coming back to the window forgot everything.** D-226's focus check
+   called `load(root, true)`, and `true` cleared D-194's probe memo — so
+   every click back into the window probed all 720 pictures again, from
+   cold. Closing the Open dialog refocuses the window, and so does coming
+   back from Explorer after *Show in Finder*.
+2. **Overlapping reads could show the wrong folder.** Choosing a folder in
+   the Open dialog started its read while the refocus re-read the folder
+   being left; whichever finished last became `project`.
+3. **Nothing stopped a second read** of the same folder from probing every
+   file again beside the first.
+4. **The memo died with the window,** so the first open of every session paid
+   for every picture.
+
+#### What changed
+
+- **The focus check is an ordinary read**, which probes only files new or
+  changed since (D-194's key: path, role, size, modification time), and asks
+  nothing while a read is running.
+- **Only the newest read changes the screen** (`loadSerial`), and a read that
+  is stopped or fails after a newer one began says nothing.
+- **Reads take turns** (`Session::take_read_turn`): a second read of the same
+  folder waits and then answers from memory; a read of another folder stops
+  the one before it, through `import::load`'s existing `Cancel` (D-186).
+- **The memo is kept on disk** (`probes.tsv` beside `runs.csv`, one line per
+  file, at most 50,000). Only usable answers are in it (D-194), so a picture
+  that once failed is always looked at again; answers for the project just
+  read whose file has since changed are dropped when it is written.
+- **The four commands that open Explorer or the browser are `async`.** A
+  plain Tauri command runs on the window's thread, and Explorer can take a
+  second to answer; the opener plugin's own commands are `async` for that
+  reason, and it initialises COM itself.
+- **The busy pointer shows while a folder is read**, and the window says
+  *File Explorer* and *Ctrl+Z* on Windows: three buttons said *Show in
+  Finder* and the undo link said *⌘Z* on every platform.
+
+#### Verified
+
+- In the window, a copy of the 720-scene project opened from the command
+  line: **6.9 s** with nothing remembered, then **0.5 s and 0.4 s** on the
+  next two starts, window start-up included; `probes.tsv` held 720 answers.
+- `scripts/ui-open-race.mjs` runs the window's own script against a page
+  whose reads answer in the order the test says. Against v0.1.34's script it
+  fails three ways — *an older read finishing last put C:/films/left on
+  screen*, *a stopped read of a folder left behind closed the project now
+  open*, *coming back to the window forgot every probe answer (fresh: true)* —
+  and passes against this one. It runs in `make` and in CI.
+- `reads_take_turns_and_a_read_of_a_folder_left_behind_is_stopped` fails
+  with the stop removed and with the turn removed, each with its own message.
+- `no_mac_only_words_reach_a_windows_window` fails naming the button when one
+  is left out of the relabelling.
+
+### D-234 — With a graphics card, more scenes at once, as many as memory free allows; Media Foundation is never chosen on its own · Accepted
+
+**Asked 2026-12-19 by the author, on Windows (Ryzen 7 7700X, RTX 3060, 15.2
+GB):** *"i have gpu its not using GPU automatically while rendering … which
+ever is fast render it automatically switch to that and it different from
+system to system"*.
+
+#### What the log said
+
+Every one of the author's `firescale 1` renders already used the card:
+`encoder=h264_nvenc` on all ten. The card encodes; the picture — zoompan, or
+a living picture drawn in Rust on one thread (D-225) — is made on the
+processor, so Task Manager's default *3D* graph stays flat while the
+processor runs at 97%. The last render, 720 scenes at 1440p with the Recap
+camera and Kokoro's Rex, resolved **4–10 scenes a minute** while Kokoro
+spoke 25–43 lines a minute: the pictures were the slow part.
+
+#### Measured: four at once leaves the processor half idle
+
+30 scenes of that project, every scene rendered, narration cached:
+
+| encoder, camera, size | 4 at once | 6 | 8 |
+|---|---|---|---|
+| NVENC, recap, 1440p | 73.0 s, CPU 48% | 61.8 s, 61% | **54.1 s, 79%** |
+| AMF, recap, 1440p | 75.6 s | — | 64.2 s |
+| NVENC, classic, 1080p | 26.1 s | — | 22.4 s |
+| x264, recap, 1440p | 97.8 s, CPU 84% | 94.1 s, 91%, **all 15.2 GB** | — |
+
+D-076's cap of four was measured with x264, which threads inside each
+worker, and it is right there. With a card it is not: `MAX_AUTO_JOBS_GRAPHICS`
+is **8** — the number of encoder sessions a consumer NVIDIA card opens at once
+on current drivers; a scene refused one is encoded on the processor (D-199).
+
+#### The first stress run ran the machine out of memory
+
+The full 720 scenes with eight workers: the machine ran critically low on
+memory **seven seconds** after the scenes began, and the run was killed. The
+30-scene runs had not shown it, because their narration was cached and
+Kokoro was not running beside them. Measured per part, four workers, cold:
+
+| part | peak |
+|---|---|
+| Kokoro speaking and the depth model | 2.9 GB (3.3 GB over 720 scenes) |
+| a worker, NVENC, 1440p (`ffmpeg`) | 516–530 MB |
+| a worker, x264, 1440p | 1342–1405 MB |
+| free before starting, the author's other programs open | 7.8 of 15.2 GB |
+
+D-144 budgets 70% of *total* memory, 10.6 GB here — more than was free.
+So the count is now the lowest of three answers: the core rule, D-144's
+budget, and **memory free now less a reserve** for what runs beside the
+workers — 3.5 GB when a model runs on this computer (an on-computer voice, or
+the Recap camera's depth), 0.5 GB otherwise. A card's worker is costed at
+half of D-144's model, which is above every NVENC measurement: 375 MB at
+1080p against 416 modelled, 530 at 1440p against 666, 1087 at 4K against
+1378. D-144 chose total memory so that two runs would pick the same count;
+the count changes no pixel (the `--jobs` gate), and the log now records what
+decided it: `jobs_by=cores 8, budget 16, free 7`.
+
+#### The encoder: measured, not guessed — and not by a quick trial
+
+Real renders rank the encoders on this machine, every time, at both sizes:
+
+| | 1080p (two rounds) | 1440p (two rounds) |
+|---|---|---|
+| NVENC | 29.4, 28.9 s | 47.7 s |
+| AMF (the Ryzen's own Radeon) | 40.6, 43.7 s | 66.4, 66.2 s |
+| x264 | 44.4, 45.3 s | 75.7, 77.7 s |
+| Media Foundation | **46.2, 48.0 s** | **80.6, 78.4 s** |
+
+A short self-test that each machine could run once was built and dropped:
+three versions of it, the last with the real encoder settings, ranked the
+encoders **in a different order from real renders every time** — AMF or
+Media Foundation first, NVENC behind them. A self-test that moves a machine
+onto a slower encoder is worse than none. What the measurements do support:
+
+- **Media Foundation is never chosen on its own** (`NEVER_AUTOMATIC`). It is
+  what a machine has when it has no NVIDIA, AMD or Intel encoder that works,
+  and it is slower than the processor at both sizes. Such a machine now
+  renders on the processor. It can still be named with `--encoder h264_mf`.
+- **Media Foundation's quality was asked for backwards.** Its scale runs
+  upwards; it was handed the CRF, so `crf 18` asked for quality 18: SSIM
+  **0.945** against a lossless copy of a 1440p pan, where x264 measured 0.992,
+  NVENC 0.993 and AMF 0.989. `crf 18` now asks for 90: SSIM 0.990.
+- The card order stays NVIDIA, AMD, Intel: NVENC beat AMF by 1.39x at 1440p.
+
+#### Verified
+
+- **The 720 scenes, end to end**, Kokoro's Rex, Recap, `pop` subtitles,
+  1440p, nothing passed on the command line about encoder or workers: the
+  render chose NVENC and 7 workers (`free 7`), spoke the 536 lines not yet
+  cached on the way, and finished in **2433 s** — a 3668.555 s film for
+  3668.533 s expected, 2560x1440, that decodes end to end without an error;
+  no scene failed, none fell back to the processor, no temporary was left,
+  and memory free never went below **2.1 GB**. The author's own run of the
+  same settings resolved 4–10 scenes a minute; this one 12–14 while Kokoro
+  spoke and about 22 after. The reserve was raised from 3 to 3.5 GB after
+  this run, because Kokoro alone reached 3.3 GB in it.
+- With nothing passed, 30 scenes at 1440p: NVENC with 8 workers in 54.2 s
+  (73.0 s before); `--encoder off` still 4 workers.
+- `workers_fit_in_what_is_free_after_the_voice_is_kept_its_share` fails
+  with the free-memory limit removed; `best_hardware_takes_the_first_usable…`
+  fails with Media Foundation allowed back in; the quality test fails with
+  the CRF passed through as it was.

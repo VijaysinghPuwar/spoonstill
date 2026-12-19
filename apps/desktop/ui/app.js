@@ -40,6 +40,21 @@ document.documentElement.dataset.os = /Mac|iPhone|iPad/.test(navigator.userAgent
     : "other";
 
 const el = (id) => document.getElementById(id);
+
+// D-233. index.html is written in the Mac's words, and a Windows window said
+// "Show in Finder" on three buttons and "Undo (⌘Z)" in the status line. The
+// words follow the machine the window is on, as the platform class above does.
+const ON_MAC = document.documentElement.dataset.os === "macos";
+const FILE_MANAGER = ON_MAC
+  ? "Finder"
+  : document.documentElement.dataset.os === "windows"
+    ? "File Explorer"
+    : "the file manager";
+const UNDO_KEYS = ON_MAC ? "⌘Z" : "Ctrl+Z";
+for (const id of ["reveal", "reveal-2", "activity-reveal"]) {
+  el(id).textContent = `Show in ${FILE_MANAGER}`;
+}
+
 const MEDIA = [
   "jpg", "jpeg", "png", "webp", "tif", "tiff", "bmp", "heic",
   "mp3", "m4a", "wav", "aac", "flac", "ogg", "opus", "wma",
@@ -856,18 +871,43 @@ async function openProject() {
   if (typeof chosen === "string") await load(chosen);
 }
 
-async function load(path, fresh = false) {
-  setStatus("Reading the folder…");
-  const opening = project?.root !== path;
+// D-233. Reads of a project can overlap: a second click on a folder that is
+// slow to open, or the window coming back to the front while a folder chosen in
+// the Open dialog is still being read. Only the newest may change the screen —
+// an older one finishing last used to put the folder the operator had just left
+// back in front of them — and Rust stops an older read of another folder, which
+// answers "cancelled": that is not news, and it is not shown.
+let loadSerial = 0;
+let reading = 0;
+
+async function load(path) {
+  const serial = ++loadSerial;
+  reading += 1;
+  document.body.classList.add("reading");
   try {
-    project = await invoke("validate_project", { path, fresh });
+    await loadNewest(path, serial);
+  } finally {
+    reading -= 1;
+    if (reading === 0) document.body.classList.remove("reading");
+  }
+}
+
+async function loadNewest(path, serial) {
+  setStatus("Reading the folder…");
+  let read;
+  try {
+    read = await invoke("validate_project", { path });
   } catch (error) {
+    if (serial !== loadSerial) return;
     project = null;
     show("start");
     setStatus(String(error));
     loadHome();
     return;
   }
+  if (serial !== loadSerial) return;
+  const opening = project?.root !== path;
+  project = read;
 
   el("t-name").textContent = project.name;
   el("t-path").textContent = project.root;
@@ -3040,7 +3080,7 @@ function sayWithUndo(said) {
   status.textContent = said + " ";
   const button = document.createElement("button");
   button.className = "link undo";
-  button.textContent = "Undo (⌘Z)";
+  button.textContent = `Undo (${UNDO_KEYS})`;
   button.addEventListener("click", () => { logUsage("undo", "button"); guard(undoPicture()); });
   status.appendChild(button);
 }
@@ -3600,13 +3640,18 @@ el("notes-toggle").addEventListener("click", () => { notesOpen = !notesOpen; dra
 el("render").addEventListener("click", render);
 el("cancel").addEventListener("click", cancel);
 // D-226. The folder is checked again whenever the window comes back to the
-// front — files added in Finder show up without a Re-check button.
+// front — files added in Finder show up without a Re-check button. D-233: it
+// asks for an ordinary read, which probes only files that are new or changed —
+// it used to forget every answer and probe all 720 pictures of a project again
+// each time the window was clicked back into — and it asks nothing while a
+// read is already running, which is how closing the Open dialog used to start
+// a read of the folder being left.
 let lastFocusCheck = 0;
 window.addEventListener("focus", () => {
-  if (!project || rendering || Date.now() - lastFocusCheck < 2000) return;
+  if (!project || rendering || reading > 0 || Date.now() - lastFocusCheck < 2000) return;
   if (!el("kit-dialog").hidden || !el("silent-dialog").hidden) return;
   lastFocusCheck = Date.now();
-  guard(load(project.root, true));
+  guard(load(project.root));
 });
 // Where the voices come from, as two buttons (D-226).
 for (const button of document.querySelectorAll("[data-provider]")) {

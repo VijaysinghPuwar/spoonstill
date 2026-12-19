@@ -218,10 +218,11 @@ struct RenderArgs {
 
     /// How many scenes to render at once (D-044).
     ///
-    /// Defaults to one per two cores, capped at 4 — measured, not guessed:
-    /// the curve flattens at three because x264 already threads internally,
-    /// while memory keeps climbing at about 780 MB per concurrent segment.
-    /// Higher values are allowed; they are a decision about memory.
+    /// Defaults to one per two cores, capped at 4 when the processor encodes
+    /// — the curve flattens at three because x264 already threads internally
+    /// — and at 8 when a graphics card does, where four left half the
+    /// processor idle (D-234). Never more than memory affords at the size
+    /// rendered. Higher values are allowed; they are a decision about memory.
     #[arg(long, short = 'j', value_name = "N")]
     jobs: Option<usize>,
 

@@ -1529,6 +1529,8 @@ button.thumb-missing:focus-visible, button.thumb-button:focus-visible { outline:
 /* While a picture is being dragged between rows nothing else is selected, and
    the pointer says what is happening. */
 body.moving-picture, body.moving-picture * { user-select: none; cursor: grabbing !important; }
+/* D-233. A folder being read says so under the pointer, wherever it is. */
+body.reading, body.reading * { cursor: progress !important; }
 button.thumb-button img { pointer-events: none; -webkit-user-drag: none; }
 .drop-label.warn { background: var(--warn); color: var(--on-accent); }
 #status button.undo { padding: 0 4px; font-size: inherit; text-decoration: underline; }

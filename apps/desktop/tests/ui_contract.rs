@@ -1591,3 +1591,46 @@ fn the_bar_is_handed_back_to_the_film_when_narration_starts() {
          passes, so it sits full until the first scene is written: {body}"
     );
 }
+
+/// D-233. index.html names the Mac's file manager and the Mac's keys. The
+/// window relabels every "Show in Finder" button by id for the machine it is
+/// on, so a new one added to the page without its id in that list would say
+/// Finder on Windows again — which is what three of them did.
+#[test]
+fn no_mac_only_words_reach_a_windows_window() {
+    let page = read("index.html");
+    let js = code_only(&read("app.js"));
+    let relabel = js
+        .find("for (const id of [\"reveal\"")
+        .map(|at| &js[at..js.len().min(at + 200)])
+        .expect("app.js relabels the file-manager buttons");
+    let mut found = 0;
+    for chunk in page.split("<button").skip(1) {
+        let Some(text) = chunk.split('>').nth(1) else {
+            continue;
+        };
+        if !text.starts_with("Show in Finder") {
+            continue;
+        }
+        found += 1;
+        let id = chunk
+            .split("id=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("a Show in Finder button with no id cannot be relabelled");
+        assert!(
+            relabel.contains(&format!("\"{id}\"")),
+            "#{id} says Show in Finder and app.js never relabels it: {relabel}"
+        );
+    }
+    assert!(
+        found >= 3,
+        "expected the three file-manager buttons, found {found}"
+    );
+    for line in js.lines().filter(|line| line.contains('⌘')) {
+        assert!(
+            line.contains("ON_MAC"),
+            "a ⌘ shortcut is shown on every platform: {line}"
+        );
+    }
+}

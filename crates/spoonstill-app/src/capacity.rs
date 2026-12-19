@@ -71,6 +71,66 @@ pub fn segment_memory_bytes(output: OutputSpec) -> u64 {
     SEGMENT_BASE_BYTES + pixels * SEGMENT_BYTES_PER_PRESCALE_PIXEL
 }
 
+/// What one worker costs when a graphics card encodes: half of
+/// [`segment_memory_bytes`] (D-234).
+///
+/// Most of a processor worker is x264's look-ahead, which a card does not
+/// keep. Measured on Windows, a Ryzen 7 7700X with an RTX 3060, four workers
+/// at once, the FFmpeg children's summed peak working set divided by four,
+/// and the drawing in `still` itself added for a living picture:
+///
+/// | output | x264 | NVENC | this model | headroom |
+/// |---|---|---|---|---|
+/// | 1080p, classic | — | 375 MB | 416 MB | +11% |
+/// | 1440p, classic | 1342 MB | 530 MB | 666 MB | +26% |
+/// | 1440p, recap | 1405 MB | 516 MB | 666 MB | +29% |
+/// | 4K, classic | — | 976 MB | 1378 MB | +41% |
+/// | 4K, recap | — | 1087 MB | 1378 MB | +27% |
+///
+/// The x264 rows agree with [`segment_memory_bytes`]' own 1331 MB at 1440p,
+/// measured on macOS, which is the reason to trust the other rows.
+#[must_use]
+pub fn worker_memory_bytes(output: OutputSpec, graphics: bool) -> u64 {
+    let processor = segment_memory_bytes(output);
+    if graphics { processor / 2 } else { processor }
+}
+
+/// Memory kept back from the scene workers for the programs a render starts
+/// beside them, when one of them runs a model on this computer (D-234).
+///
+/// Kokoro speaking and the depth model reading pictures — the start of a
+/// first render with the Recap camera and an on-computer voice — measured at
+/// **2.9 GB** together over 30 scenes, and Kokoro's eight speakers alone at
+/// **3.3 GB** over 720. Without a reserve, eight workers began beside them on
+/// a machine with 7.8 GB free and the machine ran out of memory within seven
+/// seconds. 3.5 GB is above both, as every number in this module is above
+/// what it was measured at.
+pub const LOCAL_MODEL_RESERVE_BYTES: u64 = 3584 * 1024 * 1024;
+
+/// The same for a render whose voice is a service: edge-tts and the
+/// normalising FFmpeg are small, and something must stay for the window.
+pub const SERVICE_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Memory free on this machine now, if it can be read.
+///
+/// D-144 sized the pool from *total* memory, so that two runs of a project
+/// chose the same count. That held while four workers was the most it would
+/// choose. It does not hold when other programs already use half the machine:
+/// the author's window, browser and the rest held 7.4 of 15.2 GB, D-144's
+/// budget assumed 10.6 GB were the render's, and the first render to use
+/// eight workers took the machine down (D-234). The count still changes no
+/// pixel — a gate proves `--jobs 1` and `--jobs 4` films byte-identical — so
+/// what varies between two runs is their speed, and that is said in the log.
+#[must_use]
+pub fn free_memory_bytes() -> Option<u64> {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    match system.available_memory() {
+        0 => None,
+        bytes => Some(bytes),
+    }
+}
+
 /// This machine's total physical memory, if it can be read.
 ///
 /// Total rather than *available*: available fluctuates second to second, so
@@ -131,26 +191,50 @@ pub struct Capacity {
     pub per_worker: u64,
     /// The budget that cost was measured against.
     pub budget: Option<u64>,
+    /// What memory free now, less the reserve, would have said (D-234).
+    pub by_free: Option<usize>,
 }
 
 impl Capacity {
     /// Whether the memory budget, not the core count, decided this.
     #[must_use]
     pub fn limited_by_memory(&self) -> bool {
-        self.by_memory.is_some_and(|memory| memory < self.by_cores)
+        self.by_memory
+            .into_iter()
+            .chain(self.by_free)
+            .any(|memory| memory < self.by_cores)
     }
 }
 
-/// Decide the automatic worker count for a render at this geometry.
+/// Decide the automatic worker count for a render at this geometry, encoded
+/// on a graphics card or on the processor (D-234).
 ///
-/// The lower of D-076's core-derived answer and what the memory budget affords,
-/// never below one. One worker may exceed the budget on a small machine at a
+/// The lowest of D-076's core-derived answer, what the memory budget affords,
+/// and what is free now once `reserve` is set aside — never below one. One worker may exceed the budget on a small machine at a
 /// large geometry — that is reported by [`pressure`] rather than refused,
 /// because refusing to render at all is worse than rendering slowly, and the
 /// operator may have closed everything else.
+///
+/// `reserve` is what the programs started beside the workers need
+/// ([`LOCAL_MODEL_RESERVE_BYTES`] or [`SERVICE_RESERVE_BYTES`]). An operator
+/// who set [`BUDGET_ENV`] has said how much the render may have, and is not
+/// second-guessed by what happens to be free.
 #[must_use]
-pub fn plan(output: OutputSpec) -> Capacity {
-    plan_within(output, budget_bytes(), crate::pool::default_jobs())
+pub fn plan(output: OutputSpec, graphics: bool, reserve: u64) -> Capacity {
+    let operator_said =
+        std::env::var(BUDGET_ENV).is_ok_and(|v| v.trim().parse::<u64>().is_ok_and(|mb| mb > 0));
+    let free = if operator_said {
+        None
+    } else {
+        free_memory_bytes().map(|free| free.saturating_sub(reserve))
+    };
+    plan_measured(
+        output,
+        graphics,
+        budget_bytes(),
+        free,
+        crate::pool::default_jobs_for(graphics),
+    )
 }
 
 /// [`plan`], with the machine stated rather than measured.
@@ -163,10 +247,27 @@ pub fn plan(output: OutputSpec) -> Capacity {
 /// input that cannot exhibit the defect, and pass forever.
 #[must_use]
 pub fn plan_within(output: OutputSpec, budget: Option<u64>, by_cores: usize) -> Capacity {
-    let per_worker = segment_memory_bytes(output);
-    let by_memory = budget.map(|budget| usize::try_from(budget / per_worker).unwrap_or(usize::MAX));
+    plan_measured(output, false, budget, None, by_cores)
+}
+
+/// [`plan`] with everything about the machine stated: the encoder, the
+/// budget, memory free after the reserve, and the core rule's answer.
+#[must_use]
+pub fn plan_measured(
+    output: OutputSpec,
+    graphics: bool,
+    budget: Option<u64>,
+    free: Option<u64>,
+    by_cores: usize,
+) -> Capacity {
+    let per_worker = worker_memory_bytes(output, graphics);
+    let fit = |bytes: u64| usize::try_from(bytes / per_worker).unwrap_or(usize::MAX);
+    let by_memory = budget.map(fit);
+    let by_free = free.map(fit);
     let jobs = by_memory
-        .map_or(by_cores, |memory| by_cores.min(memory))
+        .into_iter()
+        .chain(by_free)
+        .fold(by_cores, usize::min)
         .max(1);
     Capacity {
         jobs,
@@ -174,6 +275,7 @@ pub fn plan_within(output: OutputSpec, budget: Option<u64>, by_cores: usize) -> 
         by_memory,
         per_worker,
         budget,
+        by_free,
     }
 }
 
@@ -196,15 +298,26 @@ pub struct Pressure {
 /// has — a warning nobody can act on is noise, and this one is only worth
 /// printing when it names a smaller number to pass.
 #[must_use]
-pub fn pressure(output: OutputSpec, jobs: usize) -> Option<Pressure> {
-    pressure_within(output, budget_bytes(), jobs)
+pub fn pressure(output: OutputSpec, jobs: usize, graphics: bool) -> Option<Pressure> {
+    pressure_measured(output, graphics, budget_bytes(), jobs)
 }
 
 /// [`pressure`], with the budget stated rather than measured.
 #[must_use]
 pub fn pressure_within(output: OutputSpec, budget: Option<u64>, jobs: usize) -> Option<Pressure> {
+    pressure_measured(output, false, budget, jobs)
+}
+
+/// [`pressure_within`] for either encoder (D-234).
+#[must_use]
+pub fn pressure_measured(
+    output: OutputSpec,
+    graphics: bool,
+    budget: Option<u64>,
+    jobs: usize,
+) -> Option<Pressure> {
     let budget = budget?;
-    let per_worker = segment_memory_bytes(output);
+    let per_worker = worker_memory_bytes(output, graphics);
     let needed = per_worker.saturating_mul(jobs as u64);
     if needed <= budget {
         return None;
@@ -395,7 +508,7 @@ mod tests {
     #[test]
     fn an_extravagant_request_is_reported_with_a_number_to_use_instead() {
         let output = spec(Resolution::Uhd2160);
-        let Some(pressure) = pressure(output, 512) else {
+        let Some(pressure) = pressure(output, 512, false) else {
             // Only reachable on a machine that will not report its memory.
             assert!(
                 budget_bytes().is_none(),
@@ -416,5 +529,65 @@ mod tests {
     fn memory_is_worded_the_way_an_operator_reads_it() {
         assert_eq!(gigabytes(2_630 * 1024 * 1024), "2.6 GB");
         assert_eq!(gigabytes(0), "0.0 GB");
+    }
+
+    /// D-234. A card's worker is half a processor's, and the model stays
+    /// above every NVENC measurement, at every size.
+    #[test]
+    fn a_graphics_worker_is_budgeted_above_what_was_measured() {
+        for (resolution, measured_mb) in [
+            (Resolution::Fhd1080, 375_u64),
+            (Resolution::Qhd1440, 530),
+            (Resolution::Uhd2160, 1087),
+        ] {
+            let modelled = worker_memory_bytes(spec(resolution), true) / (1024 * 1024);
+            assert!(
+                modelled >= measured_mb + measured_mb / 50,
+                "{resolution:?}: a card worker modelled at {modelled} MB against {measured_mb} MB measured"
+            );
+            assert_eq!(
+                worker_memory_bytes(spec(resolution), false),
+                segment_memory_bytes(spec(resolution))
+            );
+        }
+    }
+
+    /// **The defect.** The author's machine: 15.2 GB, of which 7.8 GB free,
+    /// an RTX 3060, sixteen threads. Eight card workers at 1440p began beside
+    /// Kokoro and the depth model and the machine ran out of memory. With the
+    /// reserve held back from what is free, the count fits; with memory to
+    /// spare, the card still gets its eight.
+    #[test]
+    fn workers_fit_in_what_is_free_after_the_voice_is_kept_its_share() {
+        let qhd = spec(Resolution::Qhd1440);
+        let budget = Some(15_200 * 1024 * 1024 / 100 * BUDGET_PERCENT);
+        let gb = |n: u64| n * 1024 * 1024 * 1024;
+        let busy = plan_measured(
+            qhd,
+            true,
+            budget,
+            Some(gb(7) + gb(8) / 10 - LOCAL_MODEL_RESERVE_BYTES),
+            8,
+        );
+        assert!(
+            u64::try_from(busy.jobs).expect("small") * busy.per_worker
+                <= gb(7) + gb(8) / 10 - LOCAL_MODEL_RESERVE_BYTES,
+            "{} workers at {} MB each do not fit in what was free",
+            busy.jobs,
+            busy.per_worker / (1024 * 1024)
+        );
+        assert!(busy.jobs < 8 && busy.limited_by_memory());
+        let idle = plan_measured(qhd, true, budget, Some(gb(12)), 8);
+        assert_eq!(
+            idle.jobs, 8,
+            "a machine with memory to spare gets the card's eight"
+        );
+        let unknown = plan_measured(qhd, true, budget, None, 8);
+        assert_eq!(
+            unknown.jobs, 8,
+            "a platform that will not say what is free keeps D-144's answer"
+        );
+        let starved = plan_measured(qhd, true, budget, Some(0), 8);
+        assert_eq!(starved.jobs, 1, "a render must always be possible");
     }
 }

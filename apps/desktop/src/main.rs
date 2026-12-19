@@ -37,6 +37,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![warn(missing_docs)]
 
+mod probe_store;
 mod update;
 
 use std::path::PathBuf;
@@ -938,6 +939,15 @@ struct Session {
     /// What the probe said about each file, while the file is unchanged
     /// (D-194). See [`RememberedProbe`].
     probes: Mutex<ProbeMemo>,
+    /// Whether the answers kept on disk have been read into `probes` (D-233).
+    restored: std::sync::OnceLock<()>,
+    /// One read of a project at a time (D-233). A second read of the same
+    /// folder waits for the first and then answers from `probes`, instead of
+    /// probing every file alongside it.
+    read_turn: Mutex<()>,
+    /// The folder being read and how to stop it, so opening another folder
+    /// ends a read nobody is waiting for any more (D-233).
+    reading: Mutex<Option<(PathBuf, Cancel)>>,
     /// The picture changes made in this window, newest last, for Undo
     /// (D-194). Kept with the project they were made in, so an undo can never
     /// reach into a project the window has since navigated away from.
@@ -963,10 +973,62 @@ fn remember_change(
     }
 }
 
-/// A file as the probe saw it: where, which role, how long, last modified.
-/// A change to any of them is a different file as far as a probe is concerned.
-type ProbeKey = (PathBuf, bool, u64, Option<std::time::SystemTime>);
-type ProbeMemo = std::collections::HashMap<ProbeKey, Option<spoonstill_core::SourceGeometry>>;
+type ProbeMemo = probe_store::Memo;
+
+impl Session {
+    /// Read the answers kept from earlier sessions into the memo, once.
+    fn restore_probes(&self) {
+        self.restored.get_or_init(|| {
+            let Some(file) = probe_store::path() else {
+                return;
+            };
+            let stored = probe_store::read(&file);
+            if let Ok(mut memo) = self.probes.lock() {
+                for (key, answer) in stored {
+                    memo.entry(key).or_insert(answer);
+                }
+            }
+        });
+    }
+
+    /// Wait for this read's turn, after stopping a read of another folder.
+    ///
+    /// Opening another folder stops a read of the last one: nobody is waiting
+    /// for it, and it would hold the turn (D-233). A second read of the *same*
+    /// folder is not stopped — it is what a window coming back to the front
+    /// asks for — it waits, and then costs nothing, because every file it
+    /// would probe was just probed. Ten clicks on a slow folder are one read
+    /// and nine answers from memory, not ten reads fighting over one disk.
+    fn take_read_turn(&self, root: &std::path::Path) -> (Cancel, std::sync::MutexGuard<'_, ()>) {
+        let cancel = Cancel::new();
+        let earlier = self
+            .reading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace((root.to_path_buf(), cancel.clone()));
+        if let Some((folder, stop)) = earlier
+            && folder != root
+        {
+            stop.request();
+        }
+        let turn = self
+            .read_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (cancel, turn)
+    }
+
+    /// Keep the memo for the next session, if this read learned anything.
+    fn keep_probes(&self, known_before: usize, root: &std::path::Path) {
+        let snapshot = match self.probes.lock() {
+            Ok(memo) if memo.len() != known_before => memo.clone(),
+            _ => return,
+        };
+        if let Some(file) = probe_store::path() {
+            let _ = probe_store::write(&file, &snapshot, root);
+        }
+    }
+}
 
 /// The real probe, remembering every answer it gave about a file that has not
 /// changed since (D-194).
@@ -1017,17 +1079,10 @@ impl spoonstill_app::MediaCheck for RememberedProbe<'_> {
 #[tauri::command]
 async fn validate_project(
     path: String,
-    fresh: Option<bool>,
     app: tauri::AppHandle,
     session: State<'_, Session>,
 ) -> Result<ProjectView, String> {
     let root = PathBuf::from(&path);
-    // Re-check means look again at everything (D-194).
-    if fresh.unwrap_or(false)
-        && let Ok(mut memo) = session.probes.lock()
-    {
-        memo.clear();
-    }
     let outcome = validate_project_inner(path, app, session).await;
     journalled("validate_project", Some(&root), outcome)
 }
@@ -1041,18 +1096,21 @@ async fn validate_project_inner(
     let view = tauri::async_runtime::spawn_blocking(move || -> Result<ProjectView, String> {
         let root = PathBuf::from(&path);
         let session = handle.state::<Session>();
-        // Opening a project is not a render and the window offers no way to
-        // stop one; it runs on a blocking thread, so the window stays live
-        // while it reads (D-186).
+        session.restore_probes();
+        // On a blocking thread, so the window stays live while it reads
+        // (D-186); and in turn (D-233).
+        let (cancel, _turn) = session.take_read_turn(&root);
+        let known_before = session.probes.lock().map_or(0, |memo| memo.len());
         let project = spoonstill_app::import::load(
             &root,
             &RememberedProbe {
                 inner: spoonstill_app::ProbeCheck::from_env(),
                 memo: &session.probes,
             },
-            &Cancel::new(),
+            &cancel,
         )
         .map_err(|e| e.to_string())?;
+        session.keep_probes(known_before, &project.root);
 
         let scenes: Vec<SceneView> = project
             .scenes
@@ -2483,7 +2541,7 @@ async fn render_project_inner(
 /// window produced, which is why the capability file grants the shell no
 /// filesystem scope at all: there is no argument here to point somewhere else.
 #[tauri::command]
-fn open_film(app: tauri::AppHandle, session: State<'_, Session>) -> Result<(), String> {
+async fn open_film(app: tauri::AppHandle, session: State<'_, Session>) -> Result<(), String> {
     journalled("open_film", None, open_film_inner(app, session))
 }
 
@@ -2527,7 +2585,7 @@ fn activity_log() -> Result<ActivityView, String> {
 /// a directory nor a file, so there is nothing here for a webview to point
 /// somewhere else (D-085's rule, applied again).
 #[tauri::command]
-fn open_activity_log(app: tauri::AppHandle, reveal: bool) -> Result<(), String> {
+async fn open_activity_log(app: tauri::AppHandle, reveal: bool) -> Result<(), String> {
     journalled(
         "open_activity_log",
         None,
@@ -2552,8 +2610,14 @@ fn open_activity_log_inner(app: tauri::AppHandle, reveal: bool) -> Result<(), St
 }
 
 /// Show the open project in the system file manager. Also takes no path.
+///
+/// This and the three commands like it are `async` for one reason: a plain
+/// command runs on the window's own thread, and Explorer can take a second or
+/// more to answer `SHOpenFolderAndSelectItems` — a second in which the window
+/// cannot redraw or take a click (D-233). The opener plugin's own commands are
+/// `async` for the same reason.
 #[tauri::command]
-fn reveal_project(app: tauri::AppHandle, session: State<'_, Session>) -> Result<(), String> {
+async fn reveal_project(app: tauri::AppHandle, session: State<'_, Session>) -> Result<(), String> {
     journalled("reveal_project", None, reveal_project_inner(app, session))
 }
 
@@ -2678,7 +2742,7 @@ async fn update_install_inner(
 /// constant in Rust: the page asks for "the downloads page" and cannot say
 /// which page that is.
 #[tauri::command]
-fn open_releases(app: tauri::AppHandle) -> Result<(), String> {
+async fn open_releases(app: tauri::AppHandle) -> Result<(), String> {
     journalled(
         "open_releases",
         None,
@@ -3098,6 +3162,58 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-233. The user's log held eighteen reads of one 720-scene folder
+    /// finishing within a second: each click on a folder slow to open started
+    /// a full read beside the others, and nine at once measured 95 s against
+    /// 14 s for one. A read now waits for the one before it; one of the same
+    /// folder is left to finish, one of another folder is stopped.
+    #[test]
+    fn reads_take_turns_and_a_read_of_a_folder_left_behind_is_stopped() {
+        let session = std::sync::Arc::new(Session::default());
+        let first = std::path::Path::new("C:/films/first");
+        let (first_cancel, turn) = session.take_read_turn(first);
+
+        let (sent, waited) = std::sync::mpsc::channel();
+        let same = std::sync::Arc::clone(&session);
+        let second = std::thread::spawn(move || {
+            let (cancel, _turn) = same.take_read_turn(std::path::Path::new("C:/films/first"));
+            sent.send(cancel.is_requested())
+                .expect("the test is listening");
+        });
+        assert!(
+            waited
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a second read of the folder started while the first still had the turn"
+        );
+        assert!(
+            !first_cancel.is_requested(),
+            "a read of the same folder was stopped"
+        );
+        drop(turn);
+        assert_eq!(
+            waited.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(false)
+        );
+        second.join().expect("the second read finished");
+
+        let (left_behind, turn) = session.take_read_turn(first);
+        let other = std::sync::Arc::clone(&session);
+        let third = std::thread::spawn(move || {
+            drop(other.take_read_turn(std::path::Path::new("C:/films/second")));
+        });
+        let stopped = std::time::Instant::now();
+        while !left_behind.is_requested() {
+            assert!(
+                stopped.elapsed() < std::time::Duration::from_secs(5),
+                "opening another folder did not stop the read of this one"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(turn);
+        third.join().expect("the read of the other folder finished");
     }
 
     /// D-210, from the Mac's log of 2026-10-22: the open project's folder was

@@ -72,7 +72,8 @@ ui: ## Check the window's JavaScript parses and starts — a webview fails in si
 	@# it was checked by hand with `node --check` or not at all.
 	@if command -v node >/dev/null 2>&1; then \
 	  for f in apps/desktop/ui/*.js; do node --check "$$f" || exit 1; done && \
-	  node scripts/ui-smoke.mjs apps/desktop/ui/app.js && echo "  window scripts OK"; \
+	  node scripts/ui-smoke.mjs apps/desktop/ui/app.js && \
+	  node scripts/ui-open-race.mjs apps/desktop/ui/app.js && echo "  window scripts OK"; \
 	else \
 	  echo "  node is not installed — the window's JavaScript was NOT checked."; \
 	  echo "  brew install node   (or see https://nodejs.org)"; \

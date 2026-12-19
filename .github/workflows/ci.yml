@@ -80,6 +80,8 @@ jobs:
         run: |
           node --check apps/desktop/ui/app.js
           node scripts/ui-smoke.mjs apps/desktop/ui/app.js
+          # D-233: folders opened over each other show the one chosen.
+          node scripts/ui-open-race.mjs apps/desktop/ui/app.js
 
       # The release's asset names are a contract across three files that
       # nothing type-checks (D-125). Explicit, because a failure here means the

@@ -673,10 +673,19 @@ pub fn render_project(
     // The geometry is final, so the cost of a worker is knowable and the pool
     // can be sized against it (D-144). This is the earliest point it could be:
     // `apply_geometry_override` decided the output spec four lines up.
-    let capacity = capacity::plan(project.settings.output_spec);
+    // With a card encoding, more scenes run at once, and every count fits in
+    // what is free once the voice and the depth model have their share
+    // (D-234).
+    let graphics = options.encoder.as_ref().is_some_and(|e| !e.is_software());
+    let reserve = if runs_a_local_model(&project, options) {
+        capacity::LOCAL_MODEL_RESERVE_BYTES
+    } else {
+        capacity::SERVICE_RESERVE_BYTES
+    };
+    let capacity = capacity::plan(project.settings.output_spec, graphics, reserve);
     let jobs = options.jobs.map_or(capacity.jobs, |asked| asked.max(1));
     let audio_jobs = options.audio_jobs.max(1);
-    let pressure = capacity::pressure(project.settings.output_spec, jobs);
+    let pressure = capacity::pressure(project.settings.output_spec, jobs, graphics);
 
     let out = destination(&project, options)?;
 
@@ -708,6 +717,19 @@ pub fn render_project(
                 ),
             )
             .with("worker_memory", capacity::gigabytes(capacity.per_worker))
+            .with(
+                "jobs_by",
+                format!(
+                    "cores {}, budget {}, free {}",
+                    capacity.by_cores,
+                    capacity
+                        .by_memory
+                        .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+                    capacity
+                        .by_free
+                        .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+                ),
+            )
             // The look of this run, overrides included, so a log can say what
             // a film was asked to be (D-220).
             .with(
@@ -1157,6 +1179,23 @@ fn prune(
 /// Applied to the loaded model rather than to the file, and applied before the
 /// cache key is computed — so switching voices is a cache miss, as it must be,
 /// and switching back is a hit (D-043).
+/// Whether this render can start a model on this computer beside its scene
+/// workers: an on-computer voice for any scene, or the Recap camera, whose
+/// living pictures read depth with the same kit (D-225). Asked after the
+/// overrides, so it sees the provider each scene will actually use.
+fn runs_a_local_model(project: &crate::import::Project, options: &RenderProjectOptions) -> bool {
+    let recap =
+        options.camera.unwrap_or(project.settings.camera) == spoonstill_core::motion::Camera::Recap;
+    recap
+        || project.scenes.iter().any(|scene| {
+            matches!(
+                &scene.spec.source,
+                spoonstill_core::AudioSource::Tts { provider, .. }
+                    if !provider.0.eq_ignore_ascii_case(spoonstill_tts::edge::ID)
+            )
+        })
+}
+
 fn apply_voice_override(project: &mut crate::import::Project, options: &RenderProjectOptions) {
     if options.voice.is_none()
         && options.provider.is_none()
@@ -5042,7 +5081,9 @@ mod tests {
              constructor has not seen (D-144)"
         );
         let hd = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).expect("1080p");
-        let resolved = capacity::plan(hd).jobs;
+        let resolved = capacity::plan(hd, false, 0)
+            .jobs
+            .max(capacity::plan(hd, true, 0).jobs);
         assert!(resolved >= 1);
         assert!(
             options.audio_jobs >= resolved,

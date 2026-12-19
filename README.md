@@ -395,11 +395,16 @@ The measurements are in `ffmpeg-findings.md` and `decisions.md`, with the
 commands that reproduce them.
 
 **Graphics card.** Renders use a hardware encoder when `still doctor` has
-proved one works by encoding a frame with it. It is worth about 1.2× on a
-desktop GPU and 1.67× on a slow laptop, saves no memory, and bands slightly on
-smooth gradients. `--encoder off` (one run) or `still doctor --graphics off`
-(always) renders with libx264. Each encoder keys its own segments, so switching
-loses no work.
+proved one works by encoding a frame with it. The card encodes; the picture is
+still drawn on the processor, so a card also lets more scenes run at once — up
+to 8 instead of 4, as many as the memory free at the start allows once an
+on-computer voice has its share. Measured on a Ryzen 7 7700X with an RTX 3060,
+30 scenes at 1440p: 54 s against 98 s on the processor. Windows' Media
+Foundation encoder is never chosen on its own, because it measured slower
+than the processor. The card bands slightly on smooth gradients;
+`--encoder off` (one run) or `still doctor --graphics off` (always) renders
+with libx264. Each encoder keys its own segments, so switching loses no
+work.
 
 ---
 
@@ -617,9 +622,9 @@ It runs 40 checks and prints pass or fail for each. Before a pull request:
 |---|---|
 | Rust | **~71,900 lines** across 6 crates and a Tauri app |
 | UI | ~6,100 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1025 `#[test]` functions**, 23 integration suites |
+| Tests | **1035 `#[test]` functions**, 23 integration suites |
 | Exit gates | 40, in three scripts |
-| Decisions | 199 numbered decisions in `decisions.md` |
+| Decisions | 201 numbered decisions in `decisions.md` |
 
 **CI** runs eight jobs on every push: the dependency audit, format, clippy and
 the full test suite on macOS and on Windows, both installer scripts executed
@@ -631,7 +636,7 @@ well; the cancellation gate is skipped there.
 
 | | |
 |---|---|
-| [`decisions.md`](decisions.md) | 199 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 201 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones, each with exit gates that are runnable commands. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks on real hardware, with reproduction commands. |
 | [`PROCESS.md`](PROCESS.md) | How work is done here: reproduce, fix, prove the test fails without the fix. |
