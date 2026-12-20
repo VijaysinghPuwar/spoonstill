@@ -21,16 +21,16 @@ Turn a folder of pictures and narration into one finished MP4.
 
 spoonstill shows each picture for exactly as long as its narration lasts, moves
 a camera over it, and joins the scenes into one film. It is made for narrated
-story videos, such as comic and manhwa recaps, explainers and audiobook-style
-films, with hundreds of scenes. It comes as a desktop app for macOS and Windows
-and as a command-line tool, `still`. Both run the same engine.
+story videos of hundreds of scenes: comic and manhwa recaps, explainers,
+audiobook-style films. It comes as a desktop app for macOS and Windows and as a
+command-line tool, `still`. Both run the same engine.
 
 - **Narration**: your own recordings, text read by a neural voice (online or
   offline), or silence. Mix them in one film.
 - **Camera**: classic Ken Burns, or a recap camera with eased moves, punch,
   whip and dissolve cuts, and depth parallax.
-- **Subtitles**: 19 styles, 7 of them highlighted word by word, and an
-  optional `.srt`.
+- **Subtitles**: 19 styles, 7 of them timed word by word, and an optional
+  `.srt`.
 - **Output**: H.264 and AAC in MP4, at 16:9, 9:16 or 1:1, from 720p to 4K.
 - **Caching**: scenes render in parallel and are cached by content, so a
   second render only encodes what changed.
@@ -55,8 +55,12 @@ Download from the [latest release](https://github.com/VijaysinghPuwar/spoonstill
 | macOS (Apple Silicon or Intel) | `spoonstill-macOS.dmg` | `still-macOS-AppleSilicon.tar.gz` or `still-macOS-Intel.tar.gz` |
 | Windows 10 or 11, 64-bit | `spoonstill-Windows-Installer.exe` | `still-Windows.zip` |
 
-Or use the install script. It installs both, verifies the SHA-256, puts `still`
-on your `PATH` and offers to fetch FFmpeg. It needs no admin rights.
+Or use the install script. It verifies the download against the release's
+SHA-256 sums, installs FFmpeg through Homebrew or winget if it is missing, and
+needs no admin rights. On macOS it installs `still` into `~/.local/bin` (and
+tells you the line to add if that is not on your `PATH`) and the app into
+Applications. On Windows it installs `still` and adds it to your `PATH`; the
+app comes from the installer above.
 
 ```bash
 # macOS
@@ -79,8 +83,8 @@ irm https://raw.githubusercontent.com/VijaysinghPuwar/spoonstill/master/scripts/
 
 ### Unsigned builds
 
-The builds are not code-signed yet, so a browser download shows a warning. The
-install script avoids it. Otherwise:
+The builds are not code-signed yet, so a browser download shows a warning. On
+macOS the install script avoids it. Otherwise:
 
 - macOS: click **Done**, then **System Settings › Privacy & Security › Open
   Anyway**. Or run `xattr -dr com.apple.quarantine /Applications/spoonstill.app`.
@@ -127,11 +131,13 @@ holiday/
 └── .spoonstill/     cache, logs and the render lock; safe to delete
 ```
 
-Files that share a number make one scene, and the numbers set the order.
+Files with the same name apart from the extension, such as `001.jpg` and
+`001.m4a`, make one scene. Scenes play in name order, with numbers compared as
+numbers.
 
 | | Extensions |
 |---|---|
-| Pictures | `jpg` `jpeg` `png` `webp` `tif` `tiff` `bmp` `heic` |
+| Pictures | `jpg` `jpeg` `png` `webp` `tif` `tiff` `bmp`, and `heic` if your FFmpeg can decode it |
 | Audio | `mp3` `m4a` `wav` `aac` `flac` `ogg` `opus` `wma` |
 | Text | `txt`, and `md` when its name matches a picture |
 
@@ -168,7 +174,7 @@ else onto the next scene that has no narration.
 
 | Provider | Voices | Needs |
 |---|---|---|
-| `edge` (default) | About 310 Microsoft neural voices | Internet, and `still voices --install` |
+| `edge` (default) | About 310 Microsoft neural voices | Internet; set up with `still voices --install` |
 | `kokoro` | 15 offline: 9 English, 6 Hindi | A one-time download of about 850 MB |
 | `piper` | 12 offline: English, Spanish, French, German, Italian, Portuguese, Russian, Arabic | A one-time download of about 820 MB |
 
@@ -184,16 +190,16 @@ still render holiday --provider kokoro --voice Atlas
 `--voice`, `--provider` and `--speed` (0.5 to 2) apply to one run and never
 edit `project.yaml`.
 
-With no voice set, each line is read by a voice for its script: English for
-Latin text, and a native voice for 21 other languages, such as Hindi, Arabic
-and Japanese. The script is the one most of the letters are in, so one Greek
-letter in an English sentence does not switch the voice.
+With no voice set, each line is read by a voice for its script. On `edge` that
+is English for Latin text and a native voice for 21 other languages, such as
+Hindi, Arabic and Japanese. The script is the one most of the letters are in,
+so one Greek letter in an English sentence does not switch the voice.
 
 - **edge** talks to Microsoft's free online service through `edge-tts`, which
   `still voices --install` sets up. The service is rate-limited. When it stops
-  answering, the render waits (up to an hour) while it encodes what is already
-  spoken, and a line that keeps failing is retried after the others. Stopping
-  loses nothing. Keep `edge-tts` at 7.4 or newer (**Update voice tool** in
+  answering, the render waits for it while it encodes what is already spoken,
+  and a line that keeps failing is retried after the others. Stopping loses
+  nothing. Keep `edge-tts` at 7.4 or newer (**Update voice tool** in
   Settings).
 - **kokoro** also brings the models the recap camera uses to read pictures and
   the one that times word-by-word subtitles to the frame.
@@ -225,15 +231,15 @@ still render holiday --no-subtitles --srt        # clean picture, .srt beside th
 - The words come from the scene's text: the `.txt` it speaks, a `.txt` beside
   a recording, or the `caption` column. Recordings are not transcribed.
 - Lines change on the pauses in the audio, so your recordings are timed the
-  same way as synthesized speech. With the Kokoro install, a word-by-word style
-  lights each word on the frame it is heard; without it, words are placed from
+  same way as synthesized speech. With the Kokoro install, word-by-word styles
+  are timed to the frame each word is heard; without it, words are placed from
   the pauses, usually within a tenth of a second.
 - Sizes are fractions of the frame, so a style looks the same at 720p, at 4K
   and in a vertical film.
 - spoonstill draws the text itself, so FFmpeg needs no `libass` or
   `libfreetype`. Latin, Greek, Cyrillic and Devanagari are supported. Other
-  scripts (Arabic, Chinese, Bengali, Tamil, emoji) are not drawn yet, and
-  `still validate` names the characters it cannot draw.
+  scripts (Arabic, Chinese, Bengali, Tamil, emoji) are not drawn yet; with
+  subtitles on, `still validate` names the characters it cannot draw.
 
 ## Camera
 
@@ -278,9 +284,9 @@ letterboxed. If your pictures are smaller than the frame, `validate` and
 
 - Scenes render in parallel: one worker per two CPU cores, up to 4 (up to 8
   when a graphics card encodes), and fewer if free memory is short. `--jobs`
-  overrides it. A scene starts encoding as soon as its narration is ready. The
-  worker count never changes the output: `--jobs 1` and `--jobs 4` give
-  byte-identical files.
+  overrides it. A scene starts encoding as soon as its narration is ready.
+  With the processor encoding, `--jobs 1` and `--jobs 4` give byte-identical
+  files.
 - Every narration and every finished scene is cached under a hash of its
   inputs. An unchanged project encodes nothing, a stopped render resumes, and
   changing one line in a 500-scene film re-encodes one scene. The cache also
@@ -288,16 +294,16 @@ letterboxed. If your pictures are smaller than the frame, `validate` and
   voice and back is free (`--keep-cache` keeps everything).
 - A damaged cached scene is caught when the film is joined and discarded; the
   next render rebuilds it.
-- When a hardware encoder (NVENC, AMF or Quick Sync) passes a one-frame test,
-  renders use it. Frames are still drawn on the CPU; the card only encodes.
+- When a hardware encoder (VideoToolbox on macOS; NVENC, AMF or Quick Sync on
+  Windows) passes a one-frame test, renders use it. Frames are still drawn on the CPU; the card only encodes.
   Windows Media Foundation is never picked on its own, because it measured
   slower than the CPU. Hardware encoders band slightly on smooth gradients:
   `--encoder off` uses libx264 for one run, `still doctor --graphics off` for
   every run.
 
-Measured: 500 classic scenes at 1080p (a 1000-second film) in about 2.5 minutes
-on Apple Silicon. 30 recap scenes at 1440p in 54 s with an RTX 3060, against
-98 s on the Ryzen 7 7700X's CPU alone. The numbers, and the commands that
+Measured: 500 classic scenes at 1080p in about 2.5 minutes on Apple Silicon,
+encoding on the processor. 30 recap scenes at 1440p in 54 s with an RTX 3060,
+against 98 s on the Ryzen 7 7700X's CPU alone. The numbers, and the commands that
 reproduce them, are in [`ffmpeg-findings.md`](ffmpeg-findings.md) and
 [`decisions.md`](decisions.md).
 
@@ -346,7 +352,8 @@ Every command takes `--help`.
 ### `project.yaml`
 
 The file and every key in it are optional. An unknown key is an error. These
-are the defaults, except `motion_seed`, which `still new` writes:
+are the defaults, except `motion_seed`, which `still new` writes (with
+`tts.voice`, if this machine has a default voice):
 
 ```yaml
 output: out.mp4
@@ -354,7 +361,7 @@ aspect: 16:9            # 16:9 · 9:16 · 1:1
 resolution: 1080p       # 720p · 1080p · 1440p · 2160p  (or short_edge: 1080)
 fps: 30
 camera: classic         # or recap
-manifest: scenes.csv    # scene list to use instead of scanning the folder
+# manifest: shots.csv   # a scene list under another name; scenes.csv is found without this
 motion_seed: v2         # v2 ties each move to its picture, so reordering re-encodes nothing
 
 defaults:
@@ -400,7 +407,8 @@ symlink or otherwise, is refused.
 ### Output format
 
 H.264 (`yuv420p`, BT.709, limited range) and AAC-LC (192 kbps, 48 kHz,
-stereo) in MP4, encoded at `-preset medium -crf 18` by default. Every scene
+stereo) in MP4. On the processor, libx264 runs at `-preset medium -crf 18` by
+default. Every scene
 and the finished film are checked against this profile before they are
 accepted, because FFmpeg's concat joins mismatched segments without a warning.
 
@@ -414,12 +422,12 @@ still diagnostics export --project holiday --out report.txt
 
 | Message | What to do |
 |---|---|
-| *no scenes* | No pictures were found, or FFmpeg is missing and every picture failed its check. Run `still doctor`. |
+| *no scenes* | The folder has no pictures, or `scenes.csv` has no rows. |
 | *2 files claim to be this scene's image* | Two files with one number do the same job, such as `001.jpg` and `001.png`. Rename or remove one. |
 | *2 audio sources* | A `scenes.csv` row fills in more than one of `text`, `audio_file` and `duration`. Keep one. |
 | *N files are part-way through a rename* | A move or remove was interrupted. Any `still move` or `still remove` on the project puts the files back. |
 | *characters no bundled font can draw* | The subtitle uses a script that is not drawn yet. |
-| *edge does not offer a voice called …* | Microsoft's list changes. Pick one from `still voices`. |
+| *edge does not offer a voice called …* | `still voices --use` was given a voice Microsoft's list no longer has. Pick one from `still voices`. |
 | *the film is missing scene N* | A cached scene was damaged and has been discarded. Render again. |
 
 A failed or stopped render never leaves a broken film: the output is written to
@@ -465,7 +473,7 @@ re-encoding.
 | `spoonstill-state` | Event log, the machine-wide `runs.csv`, the diagnostics report. |
 | `spoonstill-app` | Import, caches, worker pools, capacity planning, the film. |
 | `spoonstill-cli` | `still`: parses arguments and calls `spoonstill-app`. |
-| `apps/desktop` | The Tauri 2 app. No logic of its own; every control calls `spoonstill-app`. |
+| `apps/desktop` | The Tauri 2 app: the window and its self-updater. Every project and render action calls `spoonstill-app`. |
 
 Rules the code keeps, each enforced by a test:
 
@@ -503,9 +511,10 @@ make demo       # rebuild the animation at the top of this page
 It runs 40 checks and prints pass or fail for each. Before pushing a change,
 run `make lint && make test && make gates`.
 
-CI runs on every push: dependency audit, format, clippy and the full test suite
-on macOS and Windows, both install scripts, the app updating itself on both
-systems, and the 40 `make gates` checks.
+CI runs on every push to `master` and on pull requests: a dependency audit;
+format, clippy and the full test suite on macOS and on Windows; both install
+scripts; the app updating itself on both systems; and, on macOS, the
+40 `make gates` checks.
 
 | | |
 |---|---|

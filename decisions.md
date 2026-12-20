@@ -12484,3 +12484,112 @@ onto a slower encoder is worse than none. What the measurements do support:
   with the free-memory limit removed; `best_hardware_takes_the_first_usable…`
   fails with Media Foundation allowed back in; the quality test fails with
   the CRF passed through as it was.
+
+### D-235 — The README rewritten for a first-time reader, and checked again; its demo is a real project, rendered · Accepted
+
+**Asked 2026-12-21:** *"update the readme make it clean technical easy to
+understand … NO AI slop … only explain what needed"*, and, while it was being
+written, *"remake the GIF with something which is original … from this
+folder, as the one you have it does not prove anything"* — pointing at the
+author's 720-scene project.
+
+#### The demo
+
+D-134's GIF rendered abstract shapes, so that the page would show a real
+render without showing anyone's pictures. It proved the pipeline runs; it did
+not show what the program is for. The new one is six scenes of the author's
+project — a boy builds a raft, leaves a tiger behind, is caught by a storm and
+washes up on a beach — rendered with the recap camera, Kokoro's Atlas and the
+`pop` subtitles. Most of that project's scenes name and show characters that
+belong to other people; these six name no one and show no one a reader would
+recognise, and between them they exercise what the recap camera does: the
+film opening out of black, a push into a thought bubble, an action shot, a
+dissolve.
+
+The six stills and their lines are committed under `assets/demo/scenes/`
+(2.3 MB), so `make demo` still rebuilds the animation from the repository
+alone: `still new`, `still render`, one FFmpeg encode. `scripts/gen-demo.py`
+and the GIF are gone. The recipe removes `$(DEMO_DIR)/project`, never
+`$(DEMO_DIR)` itself, because `still new` refuses a folder that already holds
+a project and a `DEMO_DIR` given on the command line is not ours to delete.
+
+**AVIF, not GIF.** Every frame of a recap render moves — the camera and the
+depth parallax — so a GIF finds nothing to reuse between frames:
+
+| the whole 28.8 s film as | size |
+|---|---|
+| GIF, 640 px, 10 fps, 128 colours | 25.6 MB |
+| GIF, 560 px, 10 fps, 192 colours | 22.3 MB |
+| animated WebP, 640 px, 15 fps, quality 70 | 16.1 MB |
+| **animated AVIF (SVT-AV1, CRF 34), 1024×576, 30 fps** | **2.6 MB** |
+
+AV1 predicts between frames and neither GIF nor WebP does. The AVIF is
+smaller than the 3.5 MB GIF it replaces at two and a half times its pixels and three
+times its frame rate. GitHub serves it as `image/avif`, and current Chrome,
+Firefox and Safari play it. `make demo` checks for `libsvtav1` before it
+starts.
+
+#### The README
+
+Checked a line at a time against the binary and the source, then read by two
+reviewers who had not written it: one holding every claim to the code, one
+reading as a stranger. Each finding was checked again before it was acted on.
+What was wrong in the page as it stood, most of it since before D-230:
+
+- *"It installs both … puts `still` on your PATH … offers to fetch FFmpeg"*:
+  `install.ps1` installs `still` only, never the app; `install.sh` prints the
+  line to add `~/.local/bin` to `PATH` rather than adding it; both install
+  FFmpeg without asking. The script avoids the unsigned-build warning on macOS
+  only.
+- *"Renders use a hardware encoder when `still doctor` has proved one works"*:
+  a render runs the one-frame test itself (`tooling::best_graphics`, once per
+  process). A render with a fresh settings folder chose NVENC with no doctor
+  run. And VideoToolbox, the only candidate on a Mac, was missing from the list.
+- *"`--jobs 1` and `--jobs 4` produce byte-identical films"*: the gate sets
+  `SPOONSTILL_GRAPHICS=off`. With a card, a scene refused an encoder session
+  falls back to the processor (D-234), so it holds for the processor only.
+- *no scenes* was blamed partly on a missing FFmpeg; since D-103 that is its
+  own problem and the scenes still resolve.
+- The `project.yaml` block, introduced as *the defaults*, set
+  `manifest: scenes.csv` — which is not a default, and makes the file
+  mandatory once written. `scenes.csv` is read without the key.
+- *A line that says time has passed dips to black*: it dips **or** dissolves
+  (`transition::plan`). *Seven looks lit word by word*: `storyglow` is timed
+  by the word and lights none.
+- The quick start's `~/Pictures/trip/*.jpg` does not work in PowerShell, which
+  hands `*.jpg` to a native program unexpanded; `still` answered *"skipped
+  *.jpg — no such file"*. It now passes a folder, which `still new` takes in
+  every shell.
+- Installing any voice needs Python — 3.10 to 3.14 for Kokoro and Piper — and
+  the page never said so. *"A 1000-second film"* had no source; the 500-scene
+  benchmark it described was encoded on the processor, and now says so.
+
+What the page lost: the milestone table (plan.md holds it), the per-worker
+memory table, the 19-row subtitle table (two rows and `still subtitles`), and
+`--force`, which does nothing. What it gained: what the program is for, that
+recordings are not transcribed, how a picture of another shape is fitted, the
+names `zoom_direction` and `zoom_anchor` take, the Tauri prerequisites, that
+`make` on Windows means Git Bash, and that there is no Linux build. 681 lines
+and 4,688 words to 547 and 3,903.
+
+`readme_claims` loses the milestone-table test with the table, and asks for
+the decision count at least once rather than exactly twice.
+
+Not changed here, and worth a later look: `still render --help` says the recap
+camera *"lands every cut with a zoom punch"*, where `transition.rs` punches
+most; and `still doctor` fails on a missing Piper as *"1 thing spoonstill
+needs is still missing"* though no project needs Piper, and still quotes the
+1.2x desktop figure that D-234's measurements have since passed.
+
+#### Verified
+
+- `make demo`'s commands, run by hand on Windows (this machine has no
+  `make`): 6 scenes, 28.755 s for 28.733 s expected, a 2.6 MB AVIF of 863
+  frames that FFmpeg decodes. The same project rendered again: 6 narrations
+  and 6 segments from the cache.
+- The page as GitHub renders it, in Chrome, from a branch pushed before
+  master: the AVIF loads as `image/avif` at 1024×576 and animates; all 38
+  in-page links reach a heading; the 12 tables, the escaped pipes and the
+  diagram render; no stray strikethrough; the external links answer 200.
+- `cargo fmt --check`, `cargo clippy -p spoonstill-cli --all-targets -D
+  warnings`, `cargo test -p spoonstill-cli`.
