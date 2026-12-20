@@ -86,19 +86,20 @@ fmt: ## Reformat the workspace in place
 brand: ## Regenerate every logo asset from its one description (D-079)
 	@python3 scripts/gen-brand.py
 
-demo: ## Rebuild README.md's demo GIF from a real render (D-134)
+demo: ## Rebuild README.md's demo from a real render of assets/demo/scenes (D-134, D-235)
 	@command -v ffmpeg >/dev/null || { echo "needs ffmpeg"; exit 1; }
-	python3 scripts/gen-demo.py $(DEMO_DIR)
-	cargo build --release -p spoonstill-cli
-	./target/release/still render $(DEMO_DIR) --out $(DEMO_DIR)/demo.mp4 \
-	  --subtitles boxed --voice en-US-AvaNeural
-	ffmpeg -hide_banner -loglevel error -y -i $(DEMO_DIR)/demo.mp4 \
-	  -vf "fps=10,scale=640:-1:flags=lanczos,palettegen=max_colors=96:stats_mode=diff" \
-	  $(DEMO_DIR)/palette.png
-	ffmpeg -hide_banner -loglevel error -y -i $(DEMO_DIR)/demo.mp4 -i $(DEMO_DIR)/palette.png \
-	  -lavfi "fps=10,scale=640:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" \
-	  assets/demo/render.gif
-	@ls -lh assets/demo/render.gif | awk '{print "  assets/demo/render.gif", $$5}'
+	@ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libsvtav1 \
+	  || { echo "needs an ffmpeg built with libsvtav1, for the AVIF"; exit 1; }
+	$(CARGO) build --release -p spoonstill-cli
+	rm -rf "$(DEMO_DIR)/project"
+	./target/release/still new "$(DEMO_DIR)/project" assets/demo/scenes/*
+	./target/release/still render "$(DEMO_DIR)/project" --out "$(DEMO_DIR)/demo.mp4" \
+	  --camera recap --provider kokoro --voice Atlas --subtitles pop --resolution 720p
+	ffmpeg -hide_banner -loglevel error -y -i "$(DEMO_DIR)/demo.mp4" -an \
+	  -vf "scale=1024:576:flags=lanczos,format=yuv420p" \
+	  -c:v libsvtav1 -preset 4 -crf 34 -g 300 -svtav1-params tune=0 -loop 0 \
+	  assets/demo/render.avif
+	@ls -lh assets/demo/render.avif | awk '{print "  assets/demo/render.avif", $$5}'
 
 fixtures: ## Generate the synthetic test fixtures (see scripts/gen-fixtures.sh)
 	@bash scripts/gen-fixtures.sh

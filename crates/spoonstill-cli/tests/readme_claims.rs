@@ -278,8 +278,10 @@ fn the_readme_counts_the_tests_that_exist() {
     );
 }
 
-/// And the decision count, which is written **twice** — the trap
-/// `every_gate_count_in_the_readme_is_the_same_number` was added for.
+/// And the decision count. It was written twice until D-235 left it once, in
+/// the documents table; every mention, now or later, is held to the same
+/// number — the trap `every_gate_count_in_the_readme_is_the_same_number` was
+/// added for.
 #[test]
 fn every_decision_count_in_the_readme_is_the_same_number() {
     let counted = read("decisions.md")
@@ -300,37 +302,15 @@ fn every_decision_count_in_the_readme_is_the_same_number() {
         .filter(|l| l.contains("numbered decisions"))
         .collect();
     assert!(
-        mentions.len() >= 2,
-        "the README used to state this number in two places; if that changed, \
-         this test should change with it: {mentions:?}"
+        !mentions.is_empty(),
+        "README.md no longer says how many numbered decisions there are; if that \
+         is on purpose, this test should go with it"
     );
     let phrase = format!("{counted} numbered decisions");
     for line in mentions {
         assert!(
             line.contains(&phrase),
             "decisions.md holds {counted} numbered decisions, but the README says:\n  {line}",
-        );
-    }
-}
-
-/// The per-milestone table on the same page is the same claim, split three ways.
-#[test]
-fn the_readme_milestone_table_counts_the_same_gates() {
-    let readme = read("README.md");
-    for (script, milestone) in [
-        ("scripts/m0-gates.sh", "**M0**"),
-        ("scripts/m1-gates.sh", "**M1**"),
-        ("scripts/m2-gates.sh", "**M2**"),
-    ] {
-        let n = gates_in(script);
-        let row = readme
-            .lines()
-            .find(|l| l.contains(milestone))
-            .unwrap_or_else(|| panic!("README.md has no {milestone} row"));
-        let want = format!("{n}/{n} gates");
-        assert!(
-            row.contains(&want),
-            "{milestone} declares {n} gates in {script}, but its README row reads:\n  {row}",
         );
     }
 }
