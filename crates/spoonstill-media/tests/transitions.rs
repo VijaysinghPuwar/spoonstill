@@ -8,6 +8,7 @@ mod common;
 
 use spoonstill_core::transition::{Side, Transition};
 use spoonstill_core::{Anchor, Aspect, Camera, MotionKind, MotionSpec, OutputSpec, SourceGeometry};
+use spoonstill_media::command::FfmpegCommand;
 use spoonstill_media::scene::{Cancel, PreviousShot, SceneRequest, TransitionIn, render_scene};
 
 const WIDTH: u32 = 640;
@@ -101,6 +102,45 @@ fn a_whip_carries_the_old_shot_out_to_the_left_and_is_gone_when_it_ends() {
     // And once the transition is over, this row is the new shot's black.
     for frame in frames as usize..rows.len() {
         assert_eq!(white(frame), 0, "frame {frame} still shows the old shot");
+    }
+}
+
+/// D-239: the whip's blur is switched off once the shot has landed, and no
+/// frame of the scene is different for it — at every frame rate, since what
+/// switches it off is a time and what it must match is a frame.
+#[test]
+fn a_whip_whose_blur_stops_when_it_lands_draws_the_same_frames() {
+    let dir = common::out_dir("whip-blur-stops");
+    let frames_of = |graph: &str, fps: u32, name: &str| {
+        let sums = dir.join(name);
+        let mut c = FfmpegCommand::new(common::tools().ffmpeg());
+        c.args(["-hide_banner", "-loglevel", "error", "-y"])
+            .arg("-filter_complex")
+            .arg(format!(
+                "testsrc2=s={WIDTH}x360:r={fps}:d=1.2,format=yuv420p[cam];\
+                 smptebars=s={WIDTH}x360:r={fps},format=yuv420p,trim=end_frame={0}[old];{graph}",
+                Transition::Whip(Side::Left).frames(fps, fps)
+            ))
+            .args(["-map", "[v]", "-f", "framemd5"])
+            .arg(&sums);
+        common::run(c);
+        std::fs::read_to_string(&sums).expect("the frame sums")
+    };
+    for fps in [24, 25, 30, 50, 60] {
+        let kind = Transition::Whip(Side::Left);
+        let graph = kind
+            .graph(kind.frames(fps, fps), fps, 360, "cam", Some("old"), "v")
+            .expect("a whip draws");
+        let (before, after) = graph.split_once(":enable='").expect("the blur is timed");
+        let always = format!("{before}{}", after.split_once('\'').expect("quoted").1);
+        assert!(!always.contains("enable"), "{always}");
+
+        let (timed, whole) = (
+            frames_of(&graph, fps, "timed.md5"),
+            frames_of(&always, fps, "always.md5"),
+        );
+        assert!(timed.lines().count() > fps as usize, "{timed}");
+        assert_eq!(timed, whole, "{fps} frames a second");
     }
 }
 

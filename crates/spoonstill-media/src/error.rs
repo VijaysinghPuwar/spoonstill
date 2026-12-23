@@ -126,6 +126,15 @@ pub enum MediaError {
     Geometry(spoonstill_core::GeometryError),
 }
 
+impl MediaError {
+    /// Whether this is the operator stopping the run rather than anything
+    /// going wrong (D-238).
+    #[must_use]
+    pub fn was_stopped(&self) -> bool {
+        matches!(self, MediaError::Cancelled { .. })
+    }
+}
+
 impl fmt::Display for MediaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

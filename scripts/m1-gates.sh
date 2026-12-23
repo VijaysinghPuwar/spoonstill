@@ -175,6 +175,34 @@ gate_five() {
     [ -e "$path" ] && leftovers=$((leftovers+1))
   done
   [ "$leftovers" -eq 0 ] || { ls -a "$WORK"; echo "a partial file was left"; return 1; }
+
+  # A whole project, stopped while scenes are encoding. Stopping is not
+  # failing: it used to print `FAILED 001: cancelled` and a 3 KB command line
+  # for every scene in progress (D-238).
+  cp -R fixtures/projects/renderable "$WORK/stopped" || return 1
+  rm -rf "$WORK/stopped/.spoonstill"
+  local said="$WORK/stopped.txt"
+  "$STILL" render "$WORK/stopped" --out "$WORK/stopped.mp4" >"$said" 2>&1 &
+  pid=$!
+  waited=0
+  while [ "$waited" -lt 1500 ]; do
+    for path in "$WORK"/stopped/.spoonstill/segments/.seg-*partial*; do
+      [ -e "$path" ] && break 2
+    done
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.02
+    waited=$((waited+1))
+  done
+  kill -INT "$pid" 2>/dev/null || {
+    echo "the project finished before it could be stopped"; return 1; }
+  wait "$pid" 2>/dev/null
+  [ $? -ne 0 ] || { echo "a stopped project reported success"; return 1; }
+  [ ! -f "$WORK/stopped.mp4" ] || { echo "a stopped project wrote its film"; return 1; }
+  grep -q 'still: cancelled' "$said" || {
+    cat "$said"; echo "a stopped project did not say so"; return 1; }
+  if grep -q 'FAILED' "$said"; then
+    cat "$said"; echo "a stopped project says that scenes failed"; return 1
+  fi
 }
 check "Ctrl-C leaves no valid-looking stub and no partial file" gate_five
 

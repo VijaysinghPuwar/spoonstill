@@ -163,7 +163,7 @@ pub fn sweep_old_runs_within(per_test: &Path, keep: usize, grace: Duration) {
 }
 
 /// Run an FFmpeg command to completion, panicking with its stderr on failure.
-fn run(command: FfmpegCommand) -> String {
+pub fn run(command: FfmpegCommand) -> String {
     let finished = command
         .clone()
         .spawn()

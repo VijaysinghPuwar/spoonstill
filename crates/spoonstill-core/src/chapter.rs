@@ -70,6 +70,8 @@
 //! length of a scene is only known once its narration is spoken and measured
 //! (D-021), and every surface that shows these numbers says so.
 
+use crate::hindi;
+
 /// Characters per second of speech, for estimating how long a piece will take
 /// to say.
 ///
@@ -80,6 +82,27 @@
 /// is used to refuse a line no scene could hold — a ceiling, where this is a
 /// typical value.
 pub const CHARS_PER_SECOND: f64 = 16.3;
+
+/// The same for Hindi (D-236): 25 of the author's Hindi lines in the voice
+/// they use, `hi-IN-SwaraNeural`, 1 880 characters over 165 s.
+///
+/// A character is not the same amount of speech in both. Devanagari writes a
+/// vowel as a sign of its own on the letter, so a Hindi line is as long as its
+/// English and takes half as long again to say: at the English rate every
+/// estimate came out 30% short, and scenes asked for at three to five seconds
+/// ran four to seven. The voices on this computer read a little faster (11.9
+/// and 12.6), which is the same direction of error as D-196 left in English.
+pub const HINDI_CHARS_PER_SECOND: f64 = 11.4;
+
+/// The pace for the language most of `text` is written in.
+#[must_use]
+pub fn chars_per_second(text: &str) -> f64 {
+    if crate::language::of(text) == Some("hi") {
+        HINDI_CHARS_PER_SECOND
+    } else {
+        CHARS_PER_SECOND
+    }
+}
 
 /// How long each piece should take to say.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -198,9 +221,10 @@ pub fn cut_sentences(chapter: &str, count: usize) -> Vec<Cut> {
     for paragraph in paragraphs(chapter) {
         let mut piece: Vec<&str> = Vec::new();
         let mut sentences = 0;
-        for word in paragraph.split_whitespace() {
+        let words: Vec<&str> = paragraph.split_whitespace().collect();
+        for (i, word) in words.iter().enumerate() {
             piece.push(word);
-            if ends_sentence(word) {
+            if sentence_ends_at(&words, i) {
                 sentences += 1;
                 if sentences == count {
                     let text = piece.join(" ");
@@ -229,7 +253,7 @@ pub fn cut_sentences(chapter: &str, count: usize) -> Vec<Cut> {
 pub fn estimate(text: &str) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let chars = normalize(text).chars().count() as f64;
-    chars / CHARS_PER_SECOND
+    chars / chars_per_second(text)
 }
 
 /// Cut a chapter into pieces of about `pacing`'s length.
@@ -246,7 +270,7 @@ pub fn estimate(text: &str) -> f64 {
 pub fn cut(chapter: &str, pacing: Pacing) -> Vec<Cut> {
     let paragraphs = paragraphs(chapter);
     let (words, breaks) = split_chapter(&paragraphs);
-    cut_words(&words, &breaks, pacing)
+    cut_words(&words, &breaks, pacing, chars_per_second(chapter))
         .into_iter()
         .map(|piece| Cut {
             seconds: estimate(&piece),
@@ -316,9 +340,9 @@ fn gap_cost(words: &[&str], breaks: &[bool], i: usize) -> f64 {
     if breaks[i] {
         return 0.0;
     }
-    let mut cost = if ends_sentence(word) {
+    let mut cost = if sentence_ends_at(words, i) {
         0.0
-    } else if ends_clause(word) {
+    } else if parts_after(word) {
         if without_closers(word).ends_with(',') {
             2.0
         } else {
@@ -329,16 +353,18 @@ fn gap_cost(words: &[&str], breaks: &[bool], i: usize) -> f64 {
     } else {
         25.0
     };
-    if dangles(word) {
+    // English leaves a small word hanging at the end of a piece; Hindi also
+    // strands one at the start of the next (D-236).
+    if dangles(word) || words.get(i + 1).is_some_and(|next| hindi::leans(next)) {
         cost += 20.0;
     }
     cost
 }
 
 /// The cost of a piece whose words are `chars` characters long.
-fn length_cost(chars: usize, pacing: Pacing) -> f64 {
+fn length_cost(chars: usize, pacing: Pacing, rate: f64) -> f64 {
     #[allow(clippy::cast_precision_loss)]
-    let seconds = chars as f64 / CHARS_PER_SECOND;
+    let seconds = chars as f64 / rate;
     if seconds < pacing.min_seconds {
         // And steeply below two thirds of the minimum: a picture on screen
         // for under two seconds is a flash, and the author's 431-scene chapter
@@ -414,7 +440,7 @@ impl Straddle {
         let mut stop = vec![0usize; n + 1];
         let mut paid = vec![0.0; n + 1];
         for i in 0..n {
-            let stops = breaks[i] || ends_sentence(words[i]);
+            let stops = breaks[i] || sentence_ends_at(words, i);
             let mut cost = 0.0;
             if stops {
                 if breaks[i] {
@@ -450,7 +476,7 @@ impl Straddle {
 
 #[cfg(test)]
 fn straddle_cost_slow(words: &[&str], breaks: &[bool], a: usize, b: usize) -> f64 {
-    let stops = |i: usize| breaks[i] || ends_sentence(words[i]);
+    let stops = |i: usize| breaks[i] || sentence_ends_at(words, i);
     let whole = paragraph_is_whole(words, breaks);
     let inside = (a..b.saturating_sub(1)).any(stops);
     if !inside {
@@ -492,7 +518,7 @@ fn closes_quote(word: &str) -> bool {
 
 /// The cheapest way to cut a run of words (see the module note). `breaks[i]`
 /// says `words[i]` ends a paragraph.
-fn cut_words(words: &[&str], breaks: &[bool], pacing: Pacing) -> Vec<String> {
+fn cut_words(words: &[&str], breaks: &[bool], pacing: Pacing, rate: f64) -> Vec<String> {
     let n = words.len();
     if n == 0 {
         return Vec::new();
@@ -508,7 +534,7 @@ fn cut_words(words: &[&str], breaks: &[bool], pacing: Pacing) -> Vec<String> {
     // exists, so the search does not look further than this many characters.
     // A single word longer than it is still a piece of its own.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let reach = (pacing.max_seconds * CHARS_PER_SECOND * 3.0).ceil() as usize + 1;
+    let reach = (pacing.max_seconds * rate * 3.0).ceil() as usize + 1;
 
     // best[b] = cheapest cost of cutting words[..b]; from[b] = where the last
     // piece of that answer starts.
@@ -534,7 +560,7 @@ fn cut_words(words: &[&str], breaks: &[bool], pacing: Pacing) -> Vec<String> {
             } else {
                 gap_cost(words, breaks, b - 1)
             };
-            let cost = best[a] + length_cost(chars, pacing) + gap + straddle.cost(a, b);
+            let cost = best[a] + length_cost(chars, pacing, rate) + gap + straddle.cost(a, b);
             // `<` rather than `<=`: between equal answers the longer last
             // piece wins, which means fewer pictures to make.
             if cost < best[b] {
@@ -592,6 +618,18 @@ pub(crate) fn ends_sentence(word: &str) -> bool {
     true
 }
 
+/// Whether a sentence ends after `words[i]`, given the word after it.
+///
+/// A stop inside a quotation is not the end of the sentence quoting it, and in
+/// Hindi the next word says so: *"बस "उम्म! उम्म!" ही निकला"* was cut after
+/// the cry, and a scene opened on *"ही निकला"* (D-236).
+fn sentence_ends_at(words: &[&str], i: usize) -> bool {
+    ends_sentence(words[i])
+        && !words
+            .get(i + 1)
+            .is_some_and(|next| hindi::never_begins(next))
+}
+
 /// Words written with a full stop that do not end a sentence.
 ///
 /// Not `no`: "The answer was no." ends a sentence far more often than "No. 7"
@@ -607,6 +645,19 @@ pub(crate) fn ends_clause(word: &str) -> bool {
     bare.ends_with([',', ';', ':', '—', '–']) || bare == "-" || bare.ends_with("--")
 }
 
+/// Whether a line may be parted after this word at no more than a comma's
+/// cost: where a clause ends, and in a status panel where an item does.
+///
+/// *"[Charm: 76/100 (+1)] [Wisdom: 67/100]"* is parted at the bracket. Its
+/// colons are pauses to the ear and tear the label from its number on screen,
+/// and they were the only marks in it the cutter could see (D-236).
+pub(crate) fn parts_after(word: &str) -> bool {
+    if word.ends_with(']') {
+        return true;
+    }
+    ends_clause(word) && !(word.starts_with('[') && word.ends_with(':'))
+}
+
 /// Words a new clause opens with, so a cut *before* them reads naturally.
 const OPENERS: [&str; 16] = [
     "and", "but", "or", "so", "then", "when", "while", "as", "because", "though", "although",
@@ -617,7 +668,7 @@ fn opens_clause(word: &str) -> bool {
     let bare: String = word
         .trim_start_matches(|c: char| !c.is_alphanumeric())
         .to_lowercase();
-    OPENERS.contains(&bare.as_str())
+    OPENERS.contains(&bare.as_str()) || hindi::opens_clause(word)
 }
 
 /// Function words that must not be the last thing before a picture changes —
@@ -629,6 +680,9 @@ const DANGLING: [&str; 30] = [
 ];
 
 fn dangles(word: &str) -> bool {
+    if hindi::leads(word) {
+        return true;
+    }
     // A word carrying punctuation is ending something, not dangling.
     if word.ends_with(|c: char| !c.is_alphanumeric()) {
         return false;
@@ -771,6 +825,26 @@ eyes again, he had crossed over.";
             "{:#?}",
             texts(&cuts)
         );
+    }
+
+    /// D-236: a status panel is parted between its items, in any language.
+    #[test]
+    fn a_status_panel_is_cut_between_its_items() {
+        for panel in [
+            "[Strength: 81/100 (+1)] [Charm: 76/100 (+1)] [Wisdom: 67/100 (+2)] [Luck: 60/100]",
+            "[ताक़त: 81/100 (↑1)] [आकर्षण: 76/100 (↑1)] [बुद्धि: 67/100 (↑2)] [क़िस्मत: 60/100]",
+        ] {
+            let cuts = cut(panel, Pacing::new(1.0, 2.5));
+            assert!(cuts.len() > 1, "{cuts:?}");
+            let shown = crate::captions::cues(panel, 9.0, 30);
+            assert!(shown.len() > 1);
+            for piece in texts(&cuts)
+                .into_iter()
+                .chain(shown.iter().map(|c| &*c.text))
+            {
+                assert!(piece.starts_with('[') && piece.ends_with(']'), "{piece}");
+            }
+        }
     }
 
     #[test]
@@ -991,6 +1065,46 @@ eyes again, he had crossed over.";
         }
     }
 
+    /// D-236: a Hindi line is as long as its English and takes half as long
+    /// again to say, so three to five seconds of it is fewer characters.
+    #[test]
+    fn hindi_is_timed_at_the_pace_hindi_is_spoken() {
+        let hindi = "वह धीरे से उठा और खिड़की के पास जाकर खड़ा हो गया।";
+        let chars = hindi.chars().count() as f64;
+        assert!((estimate(hindi) - chars / HINDI_CHARS_PER_SECOND).abs() < 1e-9);
+        assert!((estimate("He stood up.") - 12.0 / CHARS_PER_SECOND).abs() < 1e-9);
+        // One English word does not make a Hindi line English.
+        assert!((chars_per_second("उसका HP कम था।") - HINDI_CHARS_PER_SECOND).abs() < 1e-9);
+
+        // Short sentences are gathered to five seconds of Hindi, not of English.
+        let chapter = "वह रुक गया। बाहर बारिश थी। उसने दरवाज़ा खोला। कोई नहीं था। ".repeat(12);
+        for piece in cut(&chapter, Pacing::DEFAULT) {
+            assert!(piece.seconds <= 5.0, "{piece:?}");
+        }
+    }
+
+    /// D-236: Hindi hangs its small words on the word before them, so a piece
+    /// may not open on one any more than an English piece may end on "the".
+    #[test]
+    fn a_hindi_piece_never_opens_on_a_word_that_leans_back() {
+        let long = "उस पुराने मकान की ऊपरी मंज़िल की खिड़की से आती हुई पीली रोशनी में \
+                    उसके बचपन के सबसे अच्छे दोस्त का चेहरा बहुत देर तक दिखाई देता रहा \
+                    और फिर अचानक पूरी गली के लोग अपने अपने घरों से बाहर निकल आए";
+        for pacing in [Pacing::DEFAULT, Pacing::new(1.0, 2.0)] {
+            let cuts = cut(long, pacing);
+            assert!(cuts.len() > 1);
+            for piece in texts(&cuts) {
+                let first = piece.split(' ').next().unwrap();
+                assert!(!hindi::leans(first), "opens on {first}: {cuts:#?}");
+            }
+        }
+        // A cry inside a sentence does not end it: the words that follow say so.
+        let cry = "कमरे में बस \"अरे! अरे!\" ही सुनाई दे रहा था। वह चुप रहा।";
+        for piece in texts(&cut_sentences(cry, 1)) {
+            assert!(!piece.starts_with("ही"), "{piece}");
+        }
+    }
+
     #[test]
     fn non_latin_text_cuts_at_its_own_full_stops() {
         // Devanagari ends a sentence with the danda (D-157, D-158 made Hindi a
@@ -1124,7 +1238,7 @@ mod stress {
             // line inside it must start and end whole (D-196).
             let paragraphs = paragraphs(&text);
             let (words, breaks) = split_chapter(&paragraphs);
-            let pieces = cut_words(&words, &breaks, pacing);
+            let pieces = cut_words(&words, &breaks, pacing, CHARS_PER_SECOND);
             let mut at = 0;
             for piece in &pieces {
                 let n = piece.split(' ').count();

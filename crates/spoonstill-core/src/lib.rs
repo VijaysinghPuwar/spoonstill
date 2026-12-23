@@ -23,6 +23,7 @@ pub mod chapter;
 pub mod diagnostics;
 pub mod geometry;
 pub mod hash;
+pub mod hindi;
 pub mod language;
 pub mod living;
 pub mod motion;

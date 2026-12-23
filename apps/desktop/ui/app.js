@@ -992,13 +992,22 @@ async function chooseMedia(kind = "pictures") {
 
 async function addMedia(files) {
   if (!project || rendering) return;
+  // An import is a change like a picture is (D-236): one at a time, so a
+  // Cmd+Z pressed while 400 files are still arriving cannot take back the
+  // change before it.
+  if (pictureBusy) {
+    setStatus("Still saving the last change \u2014 try again in a moment.");
+    logUsage("ignored while saving", "add_media");
+    return;
+  }
+  pictureBusy = true;
   setStatus(`Copying ${files.length} file${files.length === 1 ? "" : "s"} in…`);
   try {
     const report = await invoke("add_media", { root: project.root, files });
     let line = report.summary;
     // D-226. Lines and recordings with no picture yet wait as scenes of their
     // own; what to do about it is the button beside the one just pressed.
-    if (report.orphans > 0) line += " \u2014 Import pictures to give them one";
+    if (report.waiting > 0) line += " \u2014 Import pictures to give them one";
     // The first two and a count (D-217). Every refusal now names its scene, so
     // 280 recordings added a second time are 280 different sentences, and one
     // status line cannot hold them. `still add` prints them all.
@@ -1008,9 +1017,12 @@ async function addMedia(files) {
       if (more > 0) line += `; and ${more} more`;
     }
     await load(project.root);
-    setStatus(line);
+    if (report.changed) sayWithUndo(line);
+    else setStatus(line);
   } catch (error) {
     setStatus(String(error));
+  } finally {
+    pictureBusy = false;
   }
 }
 
@@ -3538,7 +3550,7 @@ async function addChapter() {
     // Land on the first scene just added — that is where the work starts, and
     // in a project that already had waiting scenes it is not the top.
     document.getElementById("waiting-" + done.first)?.scrollIntoView({ block: "start" });
-    setStatus(done.summary);
+    sayWithUndo(done.summary);
   } catch (error) {
     setStatus(String(error));
     button.disabled = false;
@@ -3876,7 +3888,9 @@ async function drawPreview() {
   let body;
   try {
     body = await invoke("subtitle_preview", {
-      text: el("subs-text").value,
+      // With nothing typed, the film's own first words: a Hindi project was
+      // shown its subtitles in English (D-236).
+      text: el("subs-text").value.trim() || (project?.scenes.find((s) => s.caption)?.caption ?? ""),
       // Empty means "no subtitles" — the bare frame, which is what that row
       // actually produces. A preview showing a caption under a header reading
       // "Nothing is burned into the picture" contradicts itself.

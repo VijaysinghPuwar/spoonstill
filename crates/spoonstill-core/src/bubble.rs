@@ -99,7 +99,12 @@ impl SceneEnergy {
 /// and a quiet portrait or reflective line becomes [`SceneEnergy::Calm`].
 #[must_use]
 pub fn scene_energy(text: &str, visual: VisualMood) -> SceneEnergy {
-    let from_text = text_energy(text);
+    let from_text = match text_energy(text) {
+        // A Hindi line has no English words to read, and an English one no
+        // Hindi: whichever has something to say, says it (D-236).
+        SceneEnergy::Normal => crate::hindi::energy(text),
+        read => read,
+    };
     if visual == VisualMood::Impact || from_text == SceneEnergy::Impact {
         SceneEnergy::Impact
     } else if visual == VisualMood::System {
@@ -337,6 +342,18 @@ mod tests {
             None
         );
         assert_eq!(Reading::parse(&["0.5", "0.5"]), None);
+    }
+
+    /// D-236: a Hindi line says how hard its scene is, as an English one does.
+    #[test]
+    fn a_hindi_line_is_read_for_its_energy() {
+        for (line, energy) in [
+            ("धड़ाम! पूरी दीवार गिर गई।", SceneEnergy::Impact),
+            ("कमरे में सन्नाटा छा गया।", SceneEnergy::Calm),
+            ("वह बाज़ार से सब्ज़ी लाया।", SceneEnergy::Normal),
+        ] {
+            assert_eq!(scene_energy(line, VisualMood::Normal), energy, "{line}");
+        }
     }
 
     #[test]

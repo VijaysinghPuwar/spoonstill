@@ -36,7 +36,8 @@
 
 use core::fmt;
 
-use crate::chapter::{ends_clause, ends_sentence};
+use crate::chapter::{ends_clause, ends_sentence, parts_after};
+use crate::hindi;
 use crate::speech::{Pause, Speech};
 
 /// Shortest a cue may stay on screen, in seconds.
@@ -1504,7 +1505,17 @@ pub fn word_groups(tokens: &[&str], most: usize, chars: usize) -> Vec<std::ops::
             let one_more = stops(word) && held < most + 1 && with <= chars + 4;
             if (held >= most || with > chars) && !one_more {
                 let carry = held > 2 && WEAK_ENDS.contains(&bare(tokens[index - 1]).as_str());
-                let cut = if carry { index - 1 } else { index };
+                // Hindi's small words lean both ways — *"मकान की खिड़की"* — so
+                // the cue ends at the last place that parts neither pair, two
+                // words in at the soonest (D-236).
+                let whole = (from + 2..=index)
+                    .rev()
+                    .find(|&at| !hindi::leads(tokens[at - 1]) && !hindi::leans(tokens[at]));
+                let cut = if carry {
+                    index - 1
+                } else {
+                    whole.unwrap_or(index)
+                };
                 groups.push(from..cut);
                 from = cut;
             }
@@ -1668,15 +1679,23 @@ fn cut(words: &str, seconds: f64, budget: usize) -> Vec<String> {
 /// *"He left... and came back."* — is a pause inside a sentence, and the lower
 /// case that follows is what says so.
 fn closes_a_sentence(word: &str, next: &str) -> bool {
-    if !ends_sentence(word) {
+    // Each item of a status panel is a line of its own on screen (D-236).
+    if word.ends_with(']') && next.starts_with('[') {
+        return true;
+    }
+    if !ends_sentence(word) || hindi::never_begins(next) {
         return false;
     }
     let bare = word.trim_end_matches(['"', '\'', ')', ']', '»', '”', '’']);
     let trails_off = bare.ends_with("..") || bare.ends_with('…');
+    // Hindi has no capitals to say that a new sentence began, so there a
+    // trailing-off carries on — *"तुम... तुम कौन हो?"* is one cue, as its
+    // English is — unless a quotation opens or closes at it (D-236).
+    let quoted = bare.len() < word.len() || next.starts_with(['"', '\'', '“', '‘', '«']);
     let carries_on = next
         .chars()
         .find(|c| c.is_alphanumeric())
-        .is_some_and(char::is_lowercase);
+        .is_some_and(|c| c.is_lowercase() || (!quoted && c.is_alphabetic() && !c.is_uppercase()));
     !(trails_off && carries_on)
 }
 
@@ -1743,9 +1762,9 @@ fn fit(words: &[&str], budget: usize, out: &mut Vec<String>) {
     for end in 1..=count {
         // The last word ends the sentence, and a clause ends at its own mark:
         // neither is a break anybody has to pay for.
-        let break_cost = if end == count || ends_clause(words[end - 1]) {
+        let break_cost = if end == count || parts_after(words[end - 1]) {
             0.0
-        } else if is_weak_ending(words[end - 1]) {
+        } else if is_weak_ending(words[end - 1]) || hindi::leans(words[end]) {
             PLAIN_BREAK_COST + WEAK_BREAK_COST
         } else {
             PLAIN_BREAK_COST
@@ -1802,6 +1821,9 @@ const WEAK_ENDINGS: [&str; 34] = [
 
 /// Whether a cue ending on this word would leave a phrase hanging.
 fn is_weak_ending(word: &str) -> bool {
+    if hindi::leads(word) {
+        return true;
+    }
     // A word carrying punctuation is ending something, not dangling.
     if word.ends_with([',', ';', ':', '.', '!', '?']) {
         return false;
@@ -3309,6 +3331,42 @@ mod tests {
 
     /// A subtitle file, to the byte: a counter, a window with SubRip's comma,
     /// the words, a blank line, and CRLF throughout.
+    /// D-236: Hindi has no capitals, and hangs its small words on the word
+    /// before. Both used to put a subtitle change where no reader pauses.
+    #[test]
+    fn a_hindi_cue_holds_its_trailing_off_and_its_small_words() {
+        let said = |text: &str, seconds: f64, budget: usize| -> Vec<String> {
+            cues(text, seconds, budget)
+                .into_iter()
+                .map(|c| c.text)
+                .collect()
+        };
+        assert_eq!(
+            said("तुम... तुम कौन हो? मैं यहाँ पहली बार आया हूँ।", 6.0, 42),
+            ["तुम... तुम कौन हो?", "मैं यहाँ पहली बार आया हूँ।"]
+        );
+        let doubt = "मुझे लगा कि शायद... शायद तुम कभी वापस नहीं आओगे।";
+        assert_eq!(said(doubt, 5.0, 60), [doubt]);
+        // A quotation that trails off is over, and the next sentence is new.
+        assert_eq!(
+            said("\"शायद कल...\" उसने धीरे से जवाब दिया।", 5.0, 42),
+            ["\"शायद कल...\"", "उसने धीरे से जवाब दिया।"]
+        );
+        let long = "उस पुराने मकान की ऊपरी मंज़िल की खिड़की से आती हुई पीली रोशनी में उसके \
+                    बचपन के सबसे अच्छे दोस्त का चेहरा बहुत देर तक दिखाई देता रहा";
+        for budget in [24, 32, 42, 60] {
+            for cue in said(long, 14.0, budget) {
+                let first = cue.split(' ').next().unwrap();
+                assert!(!hindi::leans(first), "budget {budget}: opens on {first}");
+            }
+        }
+        // And the same in the word-by-word styles.
+        let tokens: Vec<&str> = long.split_whitespace().collect();
+        for group in word_groups(&tokens, 4, 26) {
+            assert!(!hindi::leans(tokens[group.start]), "{:?}", &tokens[group]);
+        }
+    }
+
     #[test]
     fn a_subtitle_file_is_subrip_to_the_byte() {
         let lines = [

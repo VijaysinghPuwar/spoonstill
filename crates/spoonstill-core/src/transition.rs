@@ -26,6 +26,7 @@
 
 use crate::bubble::SceneEnergy;
 use crate::hash::fnv1a_fields;
+use crate::hindi;
 
 /// Which way a whip travels. Left means the pictures move towards the left
 /// edge: the incoming one enters from the right.
@@ -189,10 +190,14 @@ impl Transition {
                         format!("{} gblur@tr sigma {sigma:.3}", at(n, fps))
                     })
                     .collect();
+                // Off once the shot has landed. At a strength of nothing it
+                // still worked on every frame left in the scene, which was
+                // five sixths of what a whip cost to draw (D-239).
                 format!(
-                    "{},sendcmd=c='{}',gblur@tr=sigma=0:sigmaV=0",
+                    "{},sendcmd=c='{}',gblur@tr=sigma=0:sigmaV=0:enable='lt(t,{})'",
                     xfade(&format!("slide{}", side.as_str()), old),
-                    steps.join(";")
+                    steps.join(";"),
+                    at(frames, fps)
                 )
             }
             (Transition::Dissolve, Some(old)) => xfade("fade", old),
@@ -297,8 +302,10 @@ pub fn plan_with_energy(scenes: &[(&str, SceneEnergy, u64)]) -> Vec<Transition> 
                 }
             }
         };
-        let time_skip = has(&TIME) || TIME_PHRASES.iter().any(|p| lower.contains(p));
-        let moving = has(&MOTION);
+        let time_skip = has(&TIME)
+            || TIME_PHRASES.iter().any(|p| lower.contains(p))
+            || hindi::says_time_passed(text);
+        let moving = has(&MOTION) || hindi::moves(text);
         if time_skip {
             set(Kind::DipBlack, &|_| 8.0);
             set(Kind::Dissolve, &|w| w * 2.0);
@@ -450,6 +457,26 @@ mod tests {
         );
     }
 
+    /// D-236: the same film in Hindi is told the same way.
+    #[test]
+    fn a_hindi_film_marks_time_and_movement_as_an_english_one_does() {
+        let share = |text: &str, kind: fn(&Transition) -> bool| {
+            let film = film(400, text, 7);
+            film.iter().filter(|t| kind(t)).count()
+        };
+        let dips = |t: &Transition| matches!(t, Transition::DipBlack);
+        let whips = |t: &Transition| matches!(t, Transition::Whip(_));
+        let (still, later) = ("वह कमरे में बैठा था।", "तीन दिन बाद वह कमरे में बैठा था।");
+        assert!(share(later, dips) > share(still, dips) * 2, "time passing");
+        let runs = "वह दौड़कर दरवाज़े तक पहुँचा।";
+        assert!(share(runs, whips) > share(still, whips), "movement");
+        assert_eq!(
+            share(later, dips),
+            share("Three days later he sat in the room.", dips),
+            "Hindi and English read the same"
+        );
+    }
+
     #[test]
     fn a_short_scene_keeps_most_of_itself() {
         assert_eq!(Transition::Whip(Side::Left).frames(30, 300), 8);
@@ -469,7 +496,9 @@ mod tests {
             "[old][cam]xfade=transition=slideright:duration=0.266667:offset=0,sendcmd=c='"
         ));
         assert!(
-            graph.ends_with(",gblur@tr=sigma=0:sigmaV=0,format=yuv420p[vbase];"),
+            graph.ends_with(
+                ",gblur@tr=sigma=0:sigmaV=0:enable='lt(t,0.2500)',format=yuv420p[vbase];"
+            ),
             "{graph}"
         );
         let sigmas: Vec<f64> = graph

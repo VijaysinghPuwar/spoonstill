@@ -12593,3 +12593,175 @@ needs is still missing"* though no project needs Piper, and still quotes the
   diagram render; no stray strikethrough; the external links answer 200.
 - `cargo fmt --check`, `cargo clippy -p spoonstill-cli --all-targets -D
   warnings`, `cargo test -p spoonstill-cli`.
+
+### D-236 — A film in Hindi is cut, read, subtitled and paced as Hindi; a picture goes to the scene its number names · Accepted
+
+The author makes their films in Hindi: an English chapter is imported and cut,
+its lines are translated one by one, and the pictures come back from an image
+tool named by number. Everything the program knew about language was English
+except the voice and the font. Read against the author's own 1,021 Hindi lines
+and the 1,021 English lines they were translated from, scene for scene.
+
+**A picture goes to the scene its own number names.** `1.jpg` never matched
+`0001.txt`, because names were compared as text: a folder of 400 lines given
+400 pictures became 800 scenes, half with no words and half with no picture.
+And where the picture folder had gaps, pairing by position put line 501 on
+picture 504 and every later line on the wrong one, in a film that reported
+success. Numbers are read as numbers now. They are believed only when every
+photograph has a different one, none names a scene holding another picture, and
+at least one names something that is there; otherwise the old order-of-arrival
+rule stands, so `301.jpg … 600.jpg` into an empty project is still numbered
+from 001. A line whose picture has not come waits for it (D-193). The same
+folder dropped twice brings only what is new. The window offers Undo for an
+import: what came in goes to `removed/`, never deleted, and only while it is
+as it was.
+
+**The offline Hindi voices read what is written.** The pronunciation library
+marks each change of language inside a line — `(en)…(hi)` — and the voice read
+the marks out: `80/100` was heard as *"assi in slash hi ek sau"*. The marks are
+taken off before the voice sees them, and what Hindi says another way is
+written that way first: `80 बटा 100`, `+5` as *plus*, `#1` as *number*, `₹500`
+as *500 rupees*, no `@` or brackets. A line opening on a bare `"..."` made 0.6 s
+of noise louder than the speech, in English too; it is skipped. A trailing-off
+carries on into the next Hindi word, as it does before a small letter in
+English. The mood of a sentence — excited, tense, sad, shouted — is read from
+Hindi words as it was from English ones. And a Hindi voice no longer refuses a
+line of English or digits (*"LEVEL UP!"*, *"3... 2... 1..."*), which stopped the
+whole render; it reads both.
+
+Scored by a speech recogniser against the script, character error on the lines
+this changed: status panels 0.88 → 0.29, 0.21 → 0.07, 0.20 → 0.05; fifteen
+trailing-off lines 0.042 → 0.037; 41 lines taken evenly from the chapter,
+Arjun 0.053 → 0.048 and Meera 0.047 → 0.048, which is no change. Much of what
+is left is spelling the recogniser does its own way. Replacing the library's ड़
+with a flap was tried and scored worse (0.103 against 0.059), so it stands.
+
+**Only lines that sound different are spoken again.** A reading revision is in
+the speech key for an offline voice when the line has Hindi in it or opens on a
+mark with nothing to say. Every other key is the number it was, and a Microsoft
+voice's never moves: those lines are the operator's allowance (D-199).
+
+**Three to five seconds is measured in Hindi.** Lengths were estimated at
+English's 16.3 characters a second. Hindi writes each vowel sign as a character
+of its own and is spoken at 11.4 (25 lines, 1,880 characters, 165 s of the
+author's own voice), so every estimate was 30% short and scenes ran four to
+seven seconds. The 1,021 lines run together cut into 1,304 pieces before and
+1,799 now.
+
+**Hindi's small words stay with the word they belong to.** A piece, or a
+subtitle, no longer opens on का, ने, में or था, nor ends on और, कि or एक; a cry
+quoted inside a sentence does not end it. Clauses open on और, कि, लेकिन, जब.
+
+**A status panel is parted between its items**, in English as in Hindi: each
+`[Charm: 76/100 (+1)]` is a subtitle of its own. The colon was the only mark the
+cutter could see in one, so a subtitle read *"81/100 (↑1)] [आकर्षण:"*.
+
+**Cuts and camera hear Hindi.** Time passing, movement, impact and quiet are
+read from Hindi words (`spoonstill_core::hindi`). Checked by hand against the
+English of the same scenes: of 13 lines read as an impact 11 are in English
+too, and 33 of 43 read as quiet. The lists leave out what is mostly figurative —
+दौड़ाना is a glance, पलटना is as often a page or a retort — because a missed
+whip costs nothing and a wrong one is seen. A Hindi film already rendered has
+these few scenes encoded again.
+
+**Smaller.** The subtitle preview draws the project's own first line, cut the
+way the film cuts it, instead of an English sentence. A dropped voice download
+carries on from where it stopped, in both helpers, and across presses of
+Install; it gives up after three tries that bring nothing.
+
+### D-237 — The picture readers hold four pictures at a time, not all of them; and a stopped render keeps the ones it read · Accepted
+
+Found by rendering the author's 1,021 Hindi scenes, not by looking. While the
+recap camera read the pictures, the processor sat 59% idle and the machine had
+16.7 GB in swap: each of the four readers held about 5 GB, on a computer with
+24. The helper said it decoded pictures *"two ahead"*. It had two threads doing
+it, and `pool.map` hands them every picture at once and keeps every answer until
+the model asks: 255 prepared pictures a reader, 20 MB each.
+
+`ahead` keeps four. The depth model's reader had the same line and has the same
+fix. The answers are the same to the byte (160 pictures, one digest); memory no
+longer grows with the film.
+
+| 1,019 pictures, 4 readers | before | after |
+|---|---|---|
+| held by each reader | 4.6 to 5.1 GB | 0.5 GB |
+| processor idle | 59% | 0% |
+| pictures a second | 2.5, falling | 3.2 to 5.2 |
+
+Nothing smaller would have shown it: 160 pictures is 2.9 GB against 2.1, and no
+slower.
+
+**A reading is kept the moment it is made.** They were written down only when
+the last picture was read, so stopping at picture 900 of 1,000 threw away 900.
+The helper says each reading as it finishes and it is saved then. Stopped at 133
+of 1,019, the next run read 886.
+
+The model is 96% of the time a picture takes (8.7 of 9.1 s over 24), and four
+readers of two threads, of three, or six of two take the same time, so there is
+nothing else to take out of it without a different model.
+
+
+#### D-236 and D-237, verified
+
+The author's 1,021 scenes, rendered whole on an M4 Pro (24 GB) with a Hindi
+voice on this computer, the recap camera and recap subtitles: exit 0 in 27
+minutes, 197,524 frames, 6,584.155 s against 6,584.133 expected. The subtitle
+file holds every word of the script in order, 3,647 subtitles, none overlapping
+and none under half a second. Rendered again after the status-panel rule: every
+narration and 1,014 segments reused, 34 s. **Not run on Windows**, where the
+rules are the same code and only the tests have run.
+
+### D-238 — Stopping a render is not failing · Accepted
+
+Stopping a render printed `FAILED 0007: cancelled` and a 3 KB FFmpeg command
+line for every scene in progress, showed the same scenes as failed in the
+window, and wrote an error row for each to the activity log. Nothing had gone
+wrong. D-186 fixed the last sentence of a stopped run and not the lines above.
+
+`MediaError::was_stopped` and `AudioError::was_stopped` say which it is, asked
+where the event is sent and where the row is written, so both surfaces are told
+once. The run still ends with one sentence saying it was cancelled and what is
+kept. M1's fifth gate now stops a whole project as well as one scene, and fails
+on the build before this.
+
+A stopped picture reader also left its half-written answers in the temporary
+folder; they are removed with the rest.
+
+### D-239 — A slide between scenes stops blurring when it lands; and what a Mac's other hardware is not good for here · Accepted
+
+The author asked for the application to be made faster on a Mac. Every program
+in a real render was timed first (40 scenes, recap camera, M4 Pro).
+
+**The slide.** A whip blurs for its eight frames, and the blur's strength was
+then set to nothing. At nothing it still worked on every frame left in the
+scene. It is switched off at that moment now:
+
+| 240 frames, FFmpeg's processor time | before | after |
+|---|---|---|
+| a whip | 7.6 core-s | 1.2 core-s |
+| all encodes of 40 scenes, seven of them whips | 102 core-s | 86 core-s |
+
+No frame differs, asserted at 24, 25, 30, 50 and 60 frames a second, so nothing
+is encoded again. The author's film has 210 whips in 1,021 scenes. It is the
+filter graph, so Windows gains it as well.
+
+**Measured and refused**, so nobody has to again:
+
+- **Models on the GPU or Neural Engine (CoreML).** The voice model fails to run.
+  The picture reader is a quantized model CoreML does not take. The depth model,
+  once ONNX Runtime has rewritten it, is twice as fast with two readers (53 ms a
+  picture against 98 for four on the processor) and gives the same maps — but
+  two readers starting with nothing compiled yet sometimes never answered, and
+  the compiled copies reached 1.2 GB. At most a minute of a 27-minute film is
+  not worth a render that may hang.
+- **More from the encoder chip.** It gives 230 frames a second at 1080p however
+  many scenes share it. Priority, real-time, reference frames, entropy coding,
+  profile and pixel format change nothing or cost speed.
+- **Joining only the transition's frames in full-resolution colour.** Another
+  0.9 core-s a whip, but the rest of the scene is then a different picture.
+- **Other splits of the voice's threads, or no busy waiting.** 80 to 88 lines a
+  minute whichever, which is noise.
+
+While lines are being spoken the processor is the limit; when they are all
+cached the encoder chip is. Neither has slack left to take without changing
+the film.

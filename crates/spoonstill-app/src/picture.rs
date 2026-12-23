@@ -533,9 +533,45 @@ pub enum Change {
         /// Where it was in the film, counting from one.
         position: usize,
     },
+    /// Files were copied or written into the project by an import (D-236).
+    Added(Vec<AddedFile>),
+}
+
+/// One file an import put in the project, as it was when it landed.
+///
+/// The length and the time rather than a hash: an import is hundreds of
+/// photographs, and this is asked only to be sure that Undo is about to take
+/// away the file that import brought and not one that has since been edited,
+/// replaced or renumbered into its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedFile {
+    name: String,
+    bytes: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl AddedFile {
+    fn of(root: &Path, name: &str) -> Option<Self> {
+        let found = fs::metadata(root.join(name)).ok()?;
+        found.is_file().then(|| Self {
+            name: name.to_owned(),
+            bytes: found.len(),
+            modified: found.modified().ok(),
+        })
+    }
 }
 
 impl Change {
+    /// The undo entry for an import that put `names` in the project, or `None`
+    /// when it put nothing there.
+    pub fn added<'a>(root: &Path, names: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let files: Vec<AddedFile> = names
+            .into_iter()
+            .filter_map(|name| AddedFile::of(root, name))
+            .collect();
+        (!files.is_empty()).then_some(Self::Added(files))
+    }
+
     /// The undo entry for a scene [`crate::arrange::remove`] just took out.
     ///
     /// # Errors
@@ -652,6 +688,29 @@ pub fn undo(root: &Path, change: &Change) -> Result<String, PictureError> {
                 "Undone — the scene removed as {scene} is back at position {}.",
                 back.to
             ))
+        }
+        Change::Added(added) => {
+            // A name is a position (D-100), so after a scene is moved or
+            // removed the file at it may be another scene's. All of them are
+            // asked before the first is touched.
+            for file in added {
+                if AddedFile::of(root, &file.name).as_ref() != Some(file) {
+                    return Err(changed(file.name.clone()));
+                }
+            }
+            for file in added {
+                to_bin(root, &root.join(&file.name))?;
+            }
+            Ok(match added.as_slice() {
+                [one] => format!(
+                    "Undone — {} is out of the project and in {REMOVED_DIR}/.",
+                    one.name
+                ),
+                many => format!(
+                    "Undone — the {} files that import added are in {REMOVED_DIR}/.",
+                    many.len()
+                ),
+            })
         }
     }
 }
@@ -1283,5 +1342,59 @@ mod tests {
             move_to(&s.root(), "002", "003"),
             Err(PictureError::NoPicture { .. })
         ));
+    }
+
+    /// Reported 2026-12-22: 299 pictures imported as scenes of their own, and
+    /// Cmd+Z four times answering "There is nothing to undo".
+    #[test]
+    fn an_import_can_be_taken_back_and_leaves_what_was_there() {
+        let s = Scratch::new(
+            "undo-import",
+            &[
+                ("in/1.jpg", "one"),
+                ("in/2.jpg", "two"),
+                ("in/3.txt", "three"),
+            ],
+        );
+        fs::create_dir_all(s.root()).expect("p");
+        fs::write(s.root().join("0001.txt"), "line one").expect("a line");
+        let report = crate::ingest::add_media(&s.root(), &[s.0.join("in")]).expect("imports");
+        assert_eq!(
+            s.listing(),
+            ["0001.jpg", "0001.txt", "0002.jpg", "0003.txt"]
+        );
+
+        let change = Change::added(&s.root(), report.files()).expect("something was added");
+        let said = undo(&s.root(), &change).expect("undone");
+
+        assert_eq!(s.listing(), ["0001.txt"]);
+        assert_eq!(s.read("0001.txt"), "line one");
+        assert!(said.contains("3 files"), "{said}");
+        // Nothing is deleted.
+        assert!(s.root().join("removed/0002.jpg").is_file());
+    }
+
+    #[test]
+    fn undoing_an_import_refuses_once_its_files_are_not_the_ones_it_added() {
+        let s = Scratch::new(
+            "undo-import-late",
+            &[("in/1.jpg", "one"), ("in/2.jpg", "twos")],
+        );
+        fs::create_dir_all(s.root()).expect("p");
+        let report = crate::ingest::add_media(&s.root(), &[s.0.join("in")]).expect("imports");
+        let change = Change::added(&s.root(), report.files()).expect("added");
+
+        crate::arrange::move_to(&s.root(), "002", 1).expect("moves");
+        let error = undo(&s.root(), &change).expect_err("the names mean other scenes now");
+
+        assert!(error.to_string().contains("changed since"), "{error}");
+        assert_eq!(s.listing(), ["001.jpg", "002.jpg"], "nothing was touched");
+    }
+
+    #[test]
+    fn an_import_that_added_nothing_is_not_something_to_undo() {
+        let s = Scratch::new("undo-nothing", &[]);
+        fs::create_dir_all(s.root()).expect("p");
+        assert!(Change::added(&s.root(), std::iter::empty()).is_none());
     }
 }

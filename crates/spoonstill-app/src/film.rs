@@ -1795,6 +1795,9 @@ fn resolve_and_render(
                     // Not a failure yet: the pool asks for it again after the
                     // rest, and says `Failed` below only if that never works.
                     Err(error) if error.worth_asking_later() => {}
+                    // Nor is a run that was stopped: it ends with one
+                    // sentence of its own (D-186, D-238).
+                    Err(error) if error.was_stopped() => {}
                     Err(error) => on_event(FilmEvent::Failed {
                         index,
                         id: scene.spec.id.as_str().to_owned(),
@@ -1829,6 +1832,7 @@ fn resolve_and_render(
                         duration: segment.duration,
                         reused: segment.reused,
                     }),
+                    Err(error) if error.was_stopped() => {}
                     Err(error) => on_event(FilmEvent::Failed {
                         index,
                         id: scene.spec.id.as_str().to_owned(),
@@ -2348,9 +2352,21 @@ fn bubble_readings(
         done: 0,
         total: wanted.len(),
     });
-    let fresh = match kit.bubbles_with_progress(tools.ffmpeg(), &wanted, cancel, &|done, total| {
-        on_event(FilmEvent::Preparing { what, done, total });
-    }) {
+    // Each is kept the moment it is read, so a render stopped at picture 900
+    // of a thousand reads a hundred next time (D-237). One that cannot be
+    // written costs a reading, never a render.
+    let keep = |at: usize, reading: &Reading| {
+        let path = saved(&wanted_content[at]);
+        let partial = spoonstill_media::atomic::partial_path(&path);
+        let kept = spoonstill_media::atomic::ensure_parent(&path).is_ok()
+            && std::fs::write(&partial, reading.line()).is_ok()
+            && spoonstill_media::atomic::move_into_place(&partial, &path).is_ok();
+        if !kept {
+            let _ = std::fs::remove_file(&partial);
+        }
+    };
+    let said = |done, total| on_event(FilmEvent::Preparing { what, done, total });
+    let fresh = match kit.bubbles_with_progress(tools.ffmpeg(), &wanted, cancel, &said, &keep) {
         Ok(fresh) => fresh,
         Err(error) => {
             log.record(
@@ -2365,16 +2381,11 @@ fn bubble_readings(
             .with("pictures", wanted.len().to_string())
             .with("seconds", format!("{:.1}", started.elapsed().as_secs_f64())),
     );
-    for (content, reading) in wanted_content.iter().zip(&fresh) {
-        // Kept for next time if it can be; a cache that cannot be written
-        // costs a reading, never a render.
-        let path = saved(content);
-        let partial = spoonstill_media::atomic::partial_path(&path);
-        let kept = spoonstill_media::atomic::ensure_parent(&path).is_ok()
-            && std::fs::write(&partial, reading.line()).is_ok()
-            && spoonstill_media::atomic::move_into_place(&partial, &path).is_ok();
-        if !kept {
-            let _ = std::fs::remove_file(&partial);
+    // A picture the finder was not asked about, by a name it cannot be sent,
+    // is written down as unread, or every render would ask again.
+    for (at, reading) in fresh.iter().enumerate() {
+        if !saved(&wanted_content[at]).exists() {
+            keep(at, reading);
         }
     }
     for (slot, content) in readings.iter_mut().zip(&contents) {

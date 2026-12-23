@@ -716,6 +716,11 @@ struct IngestView {
     /// Recordings and scripts with no photo to pair with, in the drop or
     /// among the scenes already in the project (D-217).
     orphans: usize,
+    /// Scenes this drop left waiting for a picture (D-236).
+    waiting: usize,
+    /// Whether it put anything in the project, which is whether there is
+    /// something to undo.
+    changed: bool,
 }
 
 /// One photo, and what came in with it.
@@ -948,8 +953,8 @@ struct Session {
     /// The folder being read and how to stop it, so opening another folder
     /// ends a read nobody is waiting for any more (D-233).
     reading: Mutex<Option<(PathBuf, Cancel)>>,
-    /// The picture changes made in this window, newest last, for Undo
-    /// (D-194). Kept with the project they were made in, so an undo can never
+    /// The changes made in this window that Undo takes back, newest last:
+    /// pictures (D-194), removals (D-213) and imports (D-236). Kept with the project they were made in, so an undo can never
     /// reach into a project the window has since navigated away from.
     undo: Mutex<(Option<PathBuf>, Vec<spoonstill_app::picture::Change>)>,
 }
@@ -1613,10 +1618,11 @@ async fn add_media_inner(
     files: Vec<String>,
 ) -> Result<IngestView, String> {
     let root = project_root(session, &root)?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let worked_in = root.clone();
+    let (view, change) = tauri::async_runtime::spawn_blocking(move || {
         let sources: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
-        let report = spoonstill_app::add_media(std::path::Path::new(&root), &sources)
-            .map_err(|e| e.to_string())?;
+        let report = spoonstill_app::add_media(&worked_in, &sources).map_err(|e| e.to_string())?;
+        let change = spoonstill_app::picture::Change::added(&worked_in, report.files());
 
         let rows = report
             .images
@@ -1634,7 +1640,7 @@ async fn add_media_inner(
             })
             .collect();
 
-        Ok(IngestView {
+        let view = IngestView {
             rows,
             skipped: report
                 .skipped
@@ -1643,10 +1649,17 @@ async fn add_media_inner(
                 .collect(),
             summary: report.summary(),
             orphans: report.audio_without_image + report.script_without_image,
-        })
+            waiting: report.waiting_scenes(),
+            changed: change.is_some(),
+        };
+        Ok::<_, String>((view, change))
     })
     .await
-    .map_err(|e| format!("the copy failed: {e}"))?
+    .map_err(|e| format!("the copy failed: {e}"))??;
+    if let Some(change) = change {
+        remember_change(session, &root, change);
+    }
+    Ok(view)
 }
 
 /// One cut, as the Import chapter screen shows it (D-193).
@@ -1761,16 +1774,25 @@ async fn import_chapter_inner(
     pieces: Vec<String>,
 ) -> Result<ImportedView, String> {
     let root = project_root(session, &root)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        spoonstill_app::chapter::import(&root, &pieces)
-            .map(|done| ImportedView {
-                summary: done.summary(),
-                first: done.scenes.first().cloned().unwrap_or_default(),
-            })
-            .map_err(|e| e.to_string())
+    let worked_in = root.clone();
+    let (view, change) = tauri::async_runtime::spawn_blocking(move || {
+        let done =
+            spoonstill_app::chapter::import(&worked_in, &pieces).map_err(|e| e.to_string())?;
+        let names: Vec<String> = done.scenes.iter().map(|s| format!("{s}.txt")).collect();
+        let change =
+            spoonstill_app::picture::Change::added(&worked_in, names.iter().map(String::as_str));
+        let view = ImportedView {
+            summary: done.summary(),
+            first: done.scenes.first().cloned().unwrap_or_default(),
+        };
+        Ok::<_, String>((view, change))
     })
     .await
-    .map_err(|e| format!("the import failed: {e}"))?
+    .map_err(|e| format!("the import failed: {e}"))??;
+    if let Some(change) = change {
+        remember_change(session, &root, change);
+    }
+    Ok(view)
 }
 
 /// Put a picture on one scene (D-194). `path` is a file the operator chose or

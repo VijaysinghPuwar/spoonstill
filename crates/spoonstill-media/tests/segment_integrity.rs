@@ -3,12 +3,24 @@
 
 mod common;
 
+use std::sync::Mutex;
 use std::time::Duration;
 
+use spoonstill_core::diagnostics::{Diagnostics, Event, Severity};
 use spoonstill_core::{Aspect, OutputSpec};
 use spoonstill_media::error::MediaError;
 use spoonstill_media::scene::{Cancel, SceneRequest, render_scene};
 use spoonstill_media::{SegmentProfile, assert_matches_profile, probe};
+
+/// Everything a render records, kept so a test can read it back.
+#[derive(Default)]
+struct Rows(Mutex<Vec<Event>>);
+
+impl Diagnostics for Rows {
+    fn record(&self, event: &Event) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
 
 /// plan.md M1 exit gate 3, and the reason D-033 exists.
 ///
@@ -166,18 +178,13 @@ fn cancellation_leaves_no_valid_looking_stub() {
     // fixed sleep: a timing-based test that cancels before FFmpeg has opened
     // its output file would pass without exercising anything.
     let mut seen_progress = false;
-    let error = render_scene(
-        &tools,
-        &request,
-        &cancel,
-        &spoonstill_core::diagnostics::Noop,
-        &mut |progress| {
-            if !seen_progress && progress.frame.unwrap_or(0) > 0 {
-                seen_progress = true;
-                trigger.request();
-            }
-        },
-    )
+    let log = Rows::default();
+    let error = render_scene(&tools, &request, &cancel, &log, &mut |progress| {
+        if !seen_progress && progress.frame.unwrap_or(0) > 0 {
+            seen_progress = true;
+            trigger.request();
+        }
+    })
     .expect_err("a cancelled render must not report success");
 
     assert!(
@@ -187,6 +194,17 @@ fn cancellation_leaves_no_valid_looking_stub() {
     assert!(
         seen_progress,
         "the render was cancelled before it started, so this test proved nothing"
+    );
+
+    // And a stop is not written down as something that went wrong (D-238).
+    let rows = log.0.into_inner().unwrap();
+    assert!(
+        !rows.is_empty(),
+        "nothing was recorded, so this proved nothing"
+    );
+    assert!(
+        rows.iter().all(|row| row.severity != Severity::Error),
+        "a stopped render was logged as a failure: {rows:?}"
     );
 
     assert!(

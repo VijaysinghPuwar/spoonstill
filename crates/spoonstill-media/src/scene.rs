@@ -630,6 +630,9 @@ pub fn render_scene(
 ) -> Result<RenderedScene, MediaError> {
     match render_scene_inner(tools, request, cancel, log, on_progress) {
         Ok(rendered) => Ok(rendered),
+        // Not a failure: a stopped render is not something to look into, and
+        // the child's own row already says it was cancelled (D-238).
+        Err(error) if error.was_stopped() => Err(error),
         Err(error) => {
             // Recorded here, once, at the boundary — so that every failure
             // reaches the diagnostics bundle whatever path produced it, and no

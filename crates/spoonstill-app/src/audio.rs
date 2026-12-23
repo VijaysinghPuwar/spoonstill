@@ -185,6 +185,18 @@ impl AudioError {
     pub fn worth_asking_later(&self) -> bool {
         matches!(self, AudioError::Tts(error) if error.worth_asking_later())
     }
+
+    /// Whether this is the operator stopping the run rather than a narration
+    /// going wrong, whichever layer noticed first (D-238).
+    #[must_use]
+    pub fn was_stopped(&self) -> bool {
+        match self {
+            AudioError::Cancelled => true,
+            AudioError::Tts(error) => matches!(**error, TtsError::Cancelled { .. }),
+            AudioError::Media(error) => error.was_stopped(),
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for AudioError {
@@ -1026,6 +1038,12 @@ fn key_for_speech(
         field(name.as_bytes());
         field(value.as_bytes());
     }
+    // A provider that has learnt to read this line better says so, and only
+    // then does its key move (D-236): every other line keeps its audio.
+    if let Some(reading) = spoonstill_tts::reading_of(provider, text) {
+        field(b"reading");
+        field(reading.as_bytes());
+    }
     hash.finish()
 }
 
@@ -1402,6 +1420,42 @@ mod tests {
         );
     }
 
+    /// D-236: a line an offline voice now reads better is spoken again, and
+    /// nothing else is — not another line of the same film, and never a line
+    /// spoken over the network, where asking twice is the operator's allowance.
+    #[test]
+    fn a_better_reading_moves_only_the_lines_it_changes() {
+        // What the key was before a reading was in it, field for field.
+        let before = |text: &str, provider: &str, voice: &str| {
+            let mut hash = Fnv1a::new();
+            for field in ["tts", text, provider, voice] {
+                hash.write(&(field.len() as u64).to_be_bytes());
+                hash.write(field.as_bytes());
+            }
+            hash.finish()
+        };
+        let settings = TtsSettings { values: Vec::new() };
+        let key = |text: &str, provider: &str, voice: &str| {
+            key_for_speech(text, provider, voice, &settings)
+        };
+        let hindi = "वो आया। [शक्ति: 80/100]";
+        assert_ne!(
+            key(hindi, "kokoro", "Meera"),
+            before(hindi, "kokoro", "Meera")
+        );
+        for (text, provider, voice) in [
+            ("He came in.", "kokoro", "Atlas"),
+            (hindi, "edge", "hi-IN-SwaraNeural"),
+            ("\"...\" He sighed.", "edge", "en-US-AvaNeural"),
+        ] {
+            assert_eq!(
+                key(text, provider, voice),
+                before(text, provider, voice),
+                "{text}"
+            );
+        }
+    }
+
     /// Fields are length-prefixed, so a boundary cannot be moved without
     /// changing the key. Without this, `voice="ab", text="c"` and
     /// `voice="a", text="bc"` would silently share one artifact.
@@ -1757,6 +1811,36 @@ mod tests {
                 assert!(handle.join().expect("the worker finished").is_some());
             }
         });
+    }
+
+    /// D-238. Stopping a run is not a narration going wrong, whichever layer
+    /// noticed the stop, and a narration that did go wrong is not a stop.
+    #[test]
+    fn a_stop_is_told_from_a_failure_at_every_layer() {
+        let provider = || "kokoro".to_owned();
+        for stop in [
+            AudioError::Cancelled,
+            TtsError::Cancelled {
+                provider: provider(),
+            }
+            .into(),
+            MediaError::Cancelled {
+                command: "ffmpeg".to_owned(),
+            }
+            .into(),
+        ] {
+            assert!(stop.was_stopped(), "{stop}");
+        }
+        for failure in [
+            AudioError::NoResolvedPath,
+            TtsError::BadRequest {
+                provider: provider(),
+                detail: "no words".to_owned(),
+            }
+            .into(),
+        ] {
+            assert!(!failure.was_stopped(), "{failure}");
+        }
     }
 
     /// D-186. A narration is not resolved for a run that has been stopped.

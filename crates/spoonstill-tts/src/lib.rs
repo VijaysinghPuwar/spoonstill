@@ -371,6 +371,22 @@ pub fn provider(id: &str) -> Result<Box<dyn Provider>, TtsError> {
         })
 }
 
+/// The revision of how `provider` reads `text`, when that has changed since
+/// the first take of such a line could have been cached (D-236).
+///
+/// `None` for every line whose sound has not changed, which is what leaves its
+/// cache key — and its audio — alone. Only a provider that speaks on this
+/// computer may answer: a line spoken over the network is billed or rationed,
+/// and is not asked for twice because we would now say it better.
+#[must_use]
+pub fn reading_of(provider: &str, text: &str) -> Option<&'static str> {
+    if provider.eq_ignore_ascii_case(kokoro::ID) {
+        kokoro::reading_of(text)
+    } else {
+        None
+    }
+}
+
 /// The first few words of a line, for an error message or a log.
 ///
 /// **Never the whole line.** A diagnostics bundle is a file the operator sends

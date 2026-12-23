@@ -166,9 +166,10 @@ still picture holiday 5 new.jpg       # replace scene 5's picture
 still import-chapter holiday chapter.txt --apply   # split a chapter into text scenes, pictures to come
 ```
 
-Removed scenes and replaced pictures go to `removed/`. Audio added with
-`still add` goes onto the scene its name gives (`017.mp3` onto scene 017), or
-else onto the next scene that has no narration.
+Removed scenes and replaced pictures go to `removed/`. A numbered picture goes
+onto the scene with that number (`17.jpg` onto `0017.txt`), and a folder dropped
+twice adds only what is new. Audio goes onto the scene its name gives (`017.mp3`
+onto scene 017), or else onto the next scene that has no narration.
 
 ## Voices
 
@@ -194,6 +195,11 @@ With no voice set, each line is read by a voice for its script. On `edge` that
 is English for Latin text and a native voice for 21 other languages, such as
 Hindi, Arabic and Japanese. The script is the one most of the letters are in,
 so one Greek letter in an English sentence does not switch the voice.
+
+Hindi is more than a voice: chapters are cut at Hindi's own pace and phrases,
+subtitles break where Hindi does, the offline voices read `80/100`, `+5` and an
+English word the way Hindi says them, and cuts and camera take their cues from
+Hindi words as they do from English ones.
 
 - **edge** talks to Microsoft's free online service through `edge-tts`, which
   `still voices --install` sets up. The service is rate-limited. When it stops
@@ -518,13 +524,13 @@ scripts; the app updating itself on both systems; and, on macOS, the
 
 | | |
 |---|---|
-| Rust | **~71,900 lines** across 6 crates and the Tauri app |
+| Rust | **~74,700 lines** across 6 crates and the Tauri app |
 | UI | ~6,100 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1034 `#[test]` functions** and 23 integration suites |
+| Tests | **1070 `#[test]` functions** and 24 integration suites |
 
 | Document | |
 |---|---|
-| [`decisions.md`](decisions.md) | 202 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 206 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones and their exit gates. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks, with commands to reproduce them. |
 | [`PROCESS.md`](PROCESS.md) | How changes are made and proven. |

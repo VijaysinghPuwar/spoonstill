@@ -107,7 +107,19 @@ pub fn preview(
     let text = if text.trim().is_empty() { SAMPLE } else { text };
 
     let canvas = match chosen {
-        Some(theme) => spoonstill_media::caption::preview(text, theme, placement, output),
+        // The film never shows a long line whole: it is cut into cues, and
+        // the first of them is what a preview of it is (D-236).
+        Some(theme) => {
+            let seconds = spoonstill_core::chapter::estimate(text);
+            let cues = spoonstill_core::captions::cues(text, seconds, theme.style().max_chars);
+            let first = cues.first().map_or(text, |cue| cue.text.as_str());
+            let drawn = if theme.highlight().is_some() {
+                text
+            } else {
+                first
+            };
+            spoonstill_media::caption::preview(drawn, theme, placement, output)
+        }
         None => spoonstill_media::caption::preview_frame(output),
     };
     Ok(Preview {
@@ -215,6 +227,17 @@ mod tests {
             &boxed.rgba[..480 * 60 * 4],
             "the stand-in photograph must not change"
         );
+    }
+
+    /// D-236: the window previews the project's own first line, and a line of
+    /// narration is longer than a subtitle. It is drawn as the film draws it.
+    #[test]
+    fn a_long_line_is_previewed_as_its_first_subtitle() {
+        let first = "उसने काँपते हुए हाथों से दरवाज़ा खोला।";
+        let line = format!("{first} सामने वही आदमी खड़ा था जिसे उसने बरसों पहले शहर में छोड़ दिया था।");
+        let shown = preview(&line, "recap", "bottom", 270, "").expect("previews");
+        let alone = preview(first, "recap", "bottom", 270, "").expect("previews");
+        assert_eq!(shown.rgba, alone.rgba);
     }
 
     /// An empty box on screen is a request for the sample, not for a blank

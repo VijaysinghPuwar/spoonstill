@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 import wave
 
 KOKORO_FILES = {
@@ -123,6 +124,33 @@ TENSE = re.compile(r"\b(slowly|quietly|whisper\w*|danger\w*|fear\w*|afraid|dread
 SAD = re.compile(r"\b(tears?|cried|cry|crying|sob\w*|died|dead|death|grief|sorrow\w*|alone|lonely|"
                  r"sorry|regret\w*|lost|goodbye|mourn\w*|heartbroken)\b", re.I)
 SHOUT_VERB = re.compile(r"\b(shouted|yelled|screamed|roared|bellowed|cried out)\b", re.I)
+# The same moods read off Hindi (D-236), so a Hindi line is performed and not only read. Matched
+# against `hindi_words`, so every spelling of a word is one entry here: without the nukta (ज़ोर and
+# जोर), and with the anusvara for the chandrabindu (आँसू and आंसू).
+EXCITE_HI = {
+    "अचानक", "एकाएक", "तुरंत", "फौरन", "धमाका", "धमाके", "धमाकेदार", "विस्फोट", "झटका", "झटके", "अविश्वसनीय",
+    "नामुमकिन", "असंभव", "जबरदस्त", "जबर्दस्त", "गजब", "अद्भुत", "शानदार", "विशाल", "विशालकाय", "भीषण", "प्रचंड",
+    "हमला", "हमले", "जीत", "विजय", "ताकत", "शक्ति", "लेजेंडरी", "रैंक", "कमाल", "मुक्का", "मुक्के",
+}
+TENSE_HI = {
+    "धीरे", "धीमे", "धीमी", "चुपचाप", "फुसफुसाया", "फुसफुसाई", "फुसफुसाकर", "फुसफुसाते", "फुसफुसाहट", "खतरा", "खतरे",
+    "खतरनाक", "डर", "डरा", "डरी", "डरे", "डरकर", "डरते", "डरावना", "डरावनी", "डरावने", "भय", "खौफ", "खौफनाक", "दहशत",
+    "सन्नाटा", "सन्नाटे", "खामोश", "खामोशी", "चुप्पी", "अंधेरा", "अंधेरे", "अंधेरी", "ठंडा", "ठंडी", "ठंडे", "कांप", "कांपते",
+    "कांपती", "कांपने", "कांपा", "कांपी", "सिहर", "सिहरन", "घूरा", "घूरते", "घूरने", "घूरकर", "चेतावनी", "सावधान",
+    "सावधानी", "मनहूस",
+}
+SAD_HI = {
+    "आंसू", "आंसुओं", "रोया", "रोई", "रोए", "रोने", "रोते", "रोती", "रोता", "रोकर", "सिसक", "सिसकते", "सिसकी", "सिसकियां",
+    "बिलख", "मौत", "मृत्यु", "मृत", "लाश", "मातम", "शोक", "दुखी", "गम", "अकेलापन",
+    "माफ", "माफी", "अफसोस", "पछतावा", "पछता", "अलविदा", "उदास", "उदासी",
+}
+SHOUT_HI = (
+    "चिल्ला", "चीखा", "चीखी", "चीखे", "चीखते", "चीखकर", "चीखने", "दहाड", "गरजा", "गरजी", "गरजे", "गरजते", "गरजकर",
+)
+SOUND_HI = {
+    "धडाम", "धम", "धम्म", "धांय", "ठांय", "भडाम", "धूम", "बूम", "टन", "टन्न", "टिंग", "डिंग", "छपाक", "सटाक", "चटाक",
+    "तडाक", "कडाक", "खटाक", "फटाक", "ठक", "खट", "झन्न", "छन्न", "सर्र", "घर्र", "गुर्र", "थड",
+}
 SOUND_WORDS = {
     "whoosh", "woosh", "swoosh", "swish", "fwoosh", "chomp", "munch", "gulp", "crunch", "slurp", "boom", "bang",
     "crash", "slam", "thud", "thump", "wham", "bam", "pow", "whack", "smack", "crack", "snap", "clang", "clank",
@@ -153,13 +181,35 @@ def is_sound_word(word):
     return bare in SOUND_WORDS or bool(re.fullmatch(r"([a-z])\1{2,}|(?:ha){2,}|(?:he){2,}", bare))
 
 
+def hindi_words(text):
+    """The Hindi words of `text`, each in one spelling (D-236).
+
+    The same word is typed with and without its nukta, and with either nasal sign, often in one
+    chapter. A word here is a run of Devanagari letters and their signs: Python's own `\\b` and
+    `\\w` stop at a vowel sign, which is the middle of nearly every Hindi word.
+    """
+    folded = unicodedata.normalize("NFD", text).replace("\u093c", "").replace("\u0901", "\u0902")
+    folded = re.sub("[\u200c\u200d]", "", folded)
+    return re.findall("[\u0900-\u0963\u0966-\u097f]+", folded)
+
+
+def says_something(text):
+    """Whether there is a letter or a digit in it: something a voice can say."""
+    return any(ch.isalnum() for ch in text)
+
+
 def split_sentences(text):
     text = re.sub(r"\s+", " ", text).strip()
-    parts = re.split(r'(?<=[.!?…।॥])["”\']?\s+(?=["“\']?[A-Z0-9ऀ-ॿ])', text)
+    # Hindi has no capitals to say that a new sentence began, so a trailing-off there carries on
+    # ("तुम... तुम कौन हो?"), as it does before a small letter in English. Cut off and said alone,
+    # that first word was lost (D-236).
+    parts = re.split(r'(?<=[.!?…।॥])(?!(?<=\.\.)\s+[ऀ-ॿ])(?!(?<=…)\s+[ऀ-ॿ])["”\']?\s+(?=["“\']?[A-Z0-9ऀ-ॿ])', text)
     out = []
     for part in parts:
         part = part.strip()
-        if not part:
+        # A line that opens on a bare "..." has nothing to say there. Asked to say it, the model
+        # makes 0.6 s of noise louder than the words after it (D-236).
+        if not says_something(part):
             continue
         if out and len(part) < 6 and not re.search(r"[A-Za-z]{3}", part):
             out[-1] += " " + part
@@ -170,16 +220,21 @@ def split_sentences(text):
 
 def mood_of(sentence):
     words = re.findall(r"[A-Za-z'-]+", sentence)
-    if words and len(words) <= 2 and all(is_sound_word(w) for w in words):
+    hindi = hindi_words(sentence)
+    if words and not hindi and len(words) <= 2 and all(is_sound_word(w) for w in words):
         return "excited"  # "Whoosh." is performed, not read
+    if hindi and not words and len(hindi) <= 2 and all(w in SOUND_HI for w in hindi):
+        return "excited"
+    said = set(hindi)
     caps = sum(1 for w in re.findall(r"[A-Za-z]{3,}", sentence) if w.isupper())
-    if sentence.count("!") >= 2 or caps >= 2 or (SHOUT_VERB.search(sentence) and "!" in sentence):
+    shouted = SHOUT_VERB.search(sentence) or any(w.startswith(SHOUT_HI) for w in hindi)
+    if sentence.count("!") >= 2 or caps >= 2 or (shouted and "!" in sentence):
         return "shout"
-    if SAD.search(sentence):
+    if SAD.search(sentence) or said & SAD_HI:
         return "sad"
-    if TENSE.search(sentence) and "!" not in sentence:
+    if (TENSE.search(sentence) or said & TENSE_HI) and "!" not in sentence:
         return "tense"
-    if "!" in sentence or EXCITE.search(sentence):
+    if "!" in sentence or EXCITE.search(sentence) or said & EXCITE_HI:
         return "excited"
     if sentence.rstrip("\"”' ").endswith("?"):
         return "question"
@@ -189,6 +244,38 @@ def mood_of(sentence):
 def speakable(sentence):
     sentence = sentence.replace("—", ", ").replace(" - ", ", ").replace("...", "…")
     return re.sub(r"\*+", "", sentence).strip()
+
+
+def hindi_text(sentence):
+    """The signs of a game's status panel, as Hindi says them (D-236).
+
+    The pronunciation dictionary reads a sign it has no Hindi for in English: `80/100` came out as
+    "assi slash sau" and `(↑1)` as "up arrow ek". A viewer hears "assi bata sau" and "plus ek".
+    """
+    s = re.sub(r"\]\s*(?=\[)", "], ", sentence)
+    s = re.sub(r"(?<![\d/])(\d+)\s*/\s*(?=[^\W_]+(?!\w*/))", r"\1 बटा ", s)
+    s = re.sub(r"(?<=\d)/(?=\d)", " ", s).replace("/", " या ")
+    s = re.sub(r"[↑⬆+]\s*(?=\d)", " प्लस ", s)
+    s = re.sub(r"[↓⬇]\s*(?=\d)|(?<![^\s(\[])[-−](?=\d)", " माइनस ", s)
+    s = re.sub(r"#\s*(?=\d)", " नंबर ", s)
+    s = re.sub(r"₹\s*([\d,.]*\d)", r"\1 रुपये", s)
+    s = re.sub(r"\$\s*([\d,.]*\d)", r"\1 डॉलर", s)
+    s = re.sub(r"(\d)\s*°\s*C?\b", r"\1 डिग्री", s)
+    s = s.replace("&", " और ")
+    s = re.sub(r"[@#~_^|<>\[\]{}\\]", " ", s)
+    s = re.sub(r"\s+", " ", s)
+    return re.sub(r"\s+(?=[,.!?;:)])|(?<=\()\s+", "", s).strip()
+
+
+# The pronunciation library marks a change of language inside a line — "(en)sˈɪstəm(hi)" around an
+# English word in a Hindi one — and left in, the voice reads the marks aloud: "en, system, hi".
+# The model's own authors take them out (misaki, `language_switch='remove-flags'`); so do we (D-236).
+LANGUAGE_MARK = re.compile(r"\((?:[a-z]{2,3})(?:-[a-z0-9]+)*\)")
+
+
+def sounds_of(kokoro, said, lang):
+    """What the voice is told to say, in phonemes, without the library's language marks."""
+    return LANGUAGE_MARK.sub("", kokoro.tokenizer.phonemize(said, lang)).strip()
 
 
 def open_kokoro(models):
@@ -230,9 +317,12 @@ def speak_with(kokoro, voice, speed, text_file, out_wav):
             colour = colour * (1 - weight) + style(recipe[partner]) * weight
         rate = float(np.clip(recipe["speed"] * speed * pace, 0.6, 1.6))
         said = speakable(sentence)
+        if recipe["lang"] == "hi":
+            said = hindi_text(said)
         if mood in ("excited", "shout") and said.endswith(".") and len(said.split()) <= 2:
             said = said[:-1] + "!"
-        audio, rate_hz = kokoro.create(said, voice=colour, speed=rate, lang=recipe["lang"])
+        sounds = sounds_of(kokoro, said, recipe["lang"])
+        audio, rate_hz = kokoro.create(sounds, voice=colour, speed=rate, is_phonemes=True)
         audio = np.asarray(audio, dtype=np.float32)
         if rate_hz != SR:
             raise Refused(f"the voice model spoke at {rate_hz} Hz, not {SR}")
@@ -1354,6 +1444,22 @@ def interest(ffmpeg, path):
     return (x1 / 95.0, y1 / 53.0), (x2 / 95.0, y2 / 53.0)
 
 
+def ahead(pool, work, items, most=4):
+    """`work` done on each item by the pool's threads, a few items ahead of whoever is asking.
+
+    `pool.map` takes every item at once and keeps every answer until it is asked for: 255 pictures
+    ready for the model were 5 GB in each of four processes, on a machine with 24 (D-237).
+    """
+    import collections
+    waiting = collections.deque()
+    for item in items:
+        waiting.append(pool.submit(work, item))
+        if len(waiting) >= most:
+            yield waiting.popleft().result()
+    while waiting:
+        yield waiting.popleft().result()
+
+
 def bubbles(models, ffmpeg, list_file, out_tsv):
     """For each picture: how sure CLIP is that it holds a thought bubble, where the bubble is,
     how far apart two independent guesses at that place landed, the two saliency points of
@@ -1447,11 +1553,14 @@ def bubbles(models, ffmpeg, list_file, out_tsv):
     with open(list_file, encoding="utf-8") as f:
         wanted = [line.rstrip("\n").split("\t") for line in f if line.strip()]
     partial = out_tsv + ".partial"
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     with open(partial, "w", encoding="utf-8") as out, concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        for path, W, H, pts, boxes, batch, batch_v in pool.map(prepare_picture, wanted):
+        for path, W, H, pts, boxes, batch, batch_v in ahead(pool, prepare_picture, wanted):
             if batch is None:
-                out.write(f"{path}\t-1\t0.5\t0.5\t9\t0.5\t0.5\t0.5\t0.5\tnormal\n")
-                print('{"step": 1}', flush=True)
+                row = f"{path}\t-1\t0.5\t0.5\t9\t0.5\t0.5\t0.5\t0.5\tnormal"
+                out.write(row + "\n")
+                print('{"step": 1}', row, sep="\t", flush=True)
                 continue
             (ax, ay), (bx, by) = pts
             p = scores(batch)
@@ -1474,9 +1583,11 @@ def bubbles(models, ffmpeg, list_file, out_tsv):
             x, y = peak(range(len(boxes)))
             big, small = peak(range(large)), peak(range(large, len(boxes)))
             apart = ((big[0] - small[0]) * W / H) ** 2 + (big[1] - small[1]) ** 2
-            out.write(f"{path}\t{float(p[:large].max()):.4f}\t{x:.4f}\t{y:.4f}\t{apart ** 0.5:.4f}"
-                      f"\t{ax:.4f}\t{ay:.4f}\t{bx:.4f}\t{by:.4f}\t{mood}\n")
-            print('{"step": 1}', flush=True)
+            row = (f"{path}\t{float(p[:large].max()):.4f}\t{x:.4f}\t{y:.4f}\t{apart ** 0.5:.4f}"
+                   f"\t{ax:.4f}\t{ay:.4f}\t{bx:.4f}\t{by:.4f}\t{mood}")
+            out.write(row + "\n")
+            # Said as it is known, so a render stopped half-way keeps what it read (D-237).
+            print('{"step": 1}', row, sep="\t", flush=True)
     os.replace(partial, out_tsv)
     print(json.dumps({"pictures": len(wanted)}), flush=True)
 
@@ -1531,7 +1642,7 @@ def depth(models, ffmpeg, list_file):
     width and height (u32), the processed map (u16 a value, rows top down), then the unprocessed
     map averaged down to 64 by 64, which is where Recap Forge reads the subject's depth from.
 
-    The pictures are decoded two ahead on their own threads, so the model never waits for one.
+    The pictures are decoded a few ahead on their own threads, so the model never waits for one.
     """
     import concurrent.futures
     import numpy as np
@@ -1559,7 +1670,7 @@ def depth(models, ffmpeg, list_file):
 
     done = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        for out_file, width, height, x in pool.map(prepare_depth, wanted):
+        for out_file, width, height, x in ahead(pool, prepare_depth, wanted):
             if x is None:
                 print('{"step": 1}', flush=True)
                 continue
@@ -1608,32 +1719,69 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
-def fetch(url, path, size, sha):
-    import urllib.request
+def context():
     import ssl
-    if os.path.exists(path) and os.path.getsize(path) == size and sha256_of(path) == sha:
-        print(f"{os.path.basename(path)}: already here", flush=True)
-        return
     try:
         import certifi
-        context = ssl.create_default_context(cafile=certifi.where())
+        return ssl.create_default_context(cafile=certifi.where())
     except ImportError:
-        context = ssl.create_default_context()
+        return ssl.create_default_context()
+
+
+# Between one dropped connection and the next try.
+PAUSE = [3.0]
+
+
+def fetch(url, path, size, sha):
+    import http.client
+    import time
+    import urllib.error
+    import urllib.request
+    name = os.path.basename(path)
+    if os.path.exists(path) and os.path.getsize(path) == size and sha256_of(path) == sha:
+        print(f"{name}: already here", flush=True)
+        return
+    # What arrived before a connection dropped is kept, and the next try — or
+    # the next press of Install — asks for the rest of it (D-236). The digest
+    # is of the whole file either way.
     partial = path + ".partial"
-    got, step = 0, -1
-    with urllib.request.urlopen(url, timeout=120, context=context) as r, open(partial, "wb") as f:
-        while True:
-            block = r.read(1 << 20)
-            if not block:
-                break
-            f.write(block)
-            got += len(block)
-            if got * 10 // size > step:
-                step = got * 10 // size
-                print(f"{os.path.basename(path)}: {min(100, got * 100 // size)}%", flush=True)
+    got = os.path.getsize(partial) if os.path.exists(partial) else 0
+    if got > size:
+        got = 0
+    step, stuck = -1, 0
+    while got < size:
+        before = got
+        request = urllib.request.Request(url, headers={"User-Agent": "spoonstill"})
+        if got:
+            request.add_header("Range", f"bytes={got}-")
+        try:
+            with urllib.request.urlopen(request, timeout=60, context=context()) as r:
+                if got and r.status != 206:
+                    got = before = 0  # this server only sends the whole file
+                with open(partial, "ab" if got else "wb") as f:
+                    while got <= size:
+                        block = r.read(1 << 18)
+                        if not block:
+                            break
+                        f.write(block)
+                        got += len(block)
+                        if got * 10 // size > step:
+                            step = got * 10 // size
+                            print(f"{name}: {min(100, got * 100 // size)}%", flush=True)
+            why = "the connection closed early"
+        except (OSError, http.client.HTTPException) as err:
+            if isinstance(err, urllib.error.HTTPError) and err.code < 500:
+                raise Refused(f"could not download {name}: {err}")
+            why = err
+        if got < size:
+            # A connection that is getting somewhere is worth staying with.
+            stuck = 0 if got > before else stuck + 1
+            if stuck == 3:
+                raise Refused(f"could not download {name}: {why}")
+            time.sleep(PAUSE[0])
     if os.path.getsize(partial) != size or sha256_of(partial) != sha:
         os.remove(partial)
-        raise Refused(f"{os.path.basename(path)} arrived damaged (wrong size or checksum); install again")
+        raise Refused(f"{name} arrived damaged (wrong size or checksum); install again")
     os.replace(partial, path)
 
 

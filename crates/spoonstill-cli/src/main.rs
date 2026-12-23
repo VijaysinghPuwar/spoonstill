@@ -866,6 +866,21 @@ fn add_media(root: &std::path::Path, media: &[PathBuf]) -> Result<(), String> {
             }
         );
     }
+    for (source, scene) in &report.already {
+        println!(
+            "  {scene:<12} {}  —  already its picture, not copied again",
+            name_of(source)
+        );
+    }
+    // Numbered lines nothing here had a picture for (D-236): scenes already,
+    // and the numbers a later picture will be matched against.
+    for file in &report.waiting {
+        println!(
+            "  {:<12} {}  ->  waiting for its picture",
+            file.name,
+            name_of(&file.source)
+        );
+    }
     for skipped in &report.skipped {
         println!(
             "  {:<12} {} — {}",

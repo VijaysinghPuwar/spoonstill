@@ -52,6 +52,19 @@ pub const DEFAULT_VOICE: &str = "Atlas";
 /// The voice a Hindi line gets when nobody named one.
 const HINDI_VOICE: &str = "Arjun";
 
+/// How the helper reads a line today, for a line it used to read badly
+/// (D-236): one with Hindi in it, and one that opens on a mark with nothing to
+/// say — a bare `"..."` — which it voiced as noise. Every other line sounds as
+/// it always did and answers `None`.
+pub(crate) fn reading_of(text: &str) -> Option<&'static str> {
+    let hindi = text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c));
+    let opens_on_a_mark = text
+        .split_whitespace()
+        .next()
+        .is_some_and(|first| !first.chars().any(char::is_alphanumeric));
+    (hindi || opens_on_a_mark).then_some("2")
+}
+
 /// The helper, built into this binary and written into the environment.
 const HELPER: &str = include_str!("kokoro.py");
 
@@ -341,7 +354,7 @@ impl Kit {
         args: &[&std::ffi::OsStr],
         limit: Duration,
         cancel: &Cancel,
-        on_step: &(dyn Fn() + Sync),
+        on_step: &(dyn Fn(&str) + Sync),
     ) -> Result<Finished, TtsError> {
         let helper = self.helper()?;
         let Some(_slot) = Slots::shared().take(cancel) else {
@@ -358,7 +371,7 @@ impl Kit {
         loop {
             while let Ok(line) = rx.try_recv() {
                 if line.contains("\"step\"") {
-                    on_step();
+                    on_step(&line);
                 }
             }
             if cancel.is_requested() {
@@ -372,7 +385,7 @@ impl Kit {
                     let finished = child.wait().map_err(|e| TtsError::Process(Box::new(e)))?;
                     while let Ok(line) = rx.try_recv() {
                         if line.contains("\"step\"") {
-                            on_step();
+                            on_step(&line);
                         }
                     }
                     return Ok(finished);
@@ -398,7 +411,7 @@ impl Kit {
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(line) => {
                     if line.contains("\"step\"") {
-                        on_step();
+                        on_step(&line);
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -505,11 +518,13 @@ impl Kit {
         pictures: &[(PathBuf, u32, u32)],
         cancel: &Cancel,
     ) -> Result<Vec<Reading>, TtsError> {
-        self.bubbles_with_progress(ffmpeg, pictures, cancel, &|_, _| {})
+        self.bubbles_with_progress(ffmpeg, pictures, cancel, &|_, _| {}, &|_, _| {})
     }
 
     /// [`Kit::bubbles`], sharded across the machine's helper slots and
-    /// calling `on_progress(done, total)` as each picture finishes.
+    /// calling `on_progress(done, total)` as each picture finishes, and
+    /// `on_read` with that picture's place in `pictures` and its reading — so
+    /// a run stopped half-way has kept what it read (D-237).
     ///
     /// # Errors
     ///
@@ -520,6 +535,7 @@ impl Kit {
         pictures: &[(PathBuf, u32, u32)],
         cancel: &Cancel,
         on_progress: &(dyn Fn(usize, usize) + Sync),
+        on_read: &(dyn Fn(usize, &Reading) + Sync),
     ) -> Result<Vec<Reading>, TtsError> {
         if pictures.is_empty() {
             return Ok(Vec::new());
@@ -546,7 +562,7 @@ impl Kit {
         let shard_results: Vec<Result<std::collections::HashMap<String, Reading>, TtsError>> =
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
-                for chunk in pictures.chunks(chunk_size) {
+                for (shard, chunk) in pictures.chunks(chunk_size).enumerate() {
                     let threads = threads.as_str();
                     let done = &done;
                     handles.push(scope.spawn(move || {
@@ -560,6 +576,8 @@ impl Kit {
                         let cleanup = || {
                             let _ = std::fs::remove_file(&list);
                             let _ = std::fs::remove_file(&answer);
+                            // What a stopped reader was still writing.
+                            let _ = std::fs::remove_file(stem.with_extension("tsv.partial"));
                         };
                         let lines: String = chunk
                             .iter()
@@ -585,7 +603,16 @@ impl Kit {
                             ],
                             limit,
                             cancel,
-                            &|| {
+                            &|line| {
+                                let told = line.split_once('\t').and_then(|(_, row)| {
+                                    let (path, reading) = parse_reading(row)?;
+                                    let at =
+                                        chunk.iter().position(|(p, _, _)| p.as_os_str() == path)?;
+                                    Some((shard * chunk_size + at, reading))
+                                });
+                                if let Some((at, reading)) = told {
+                                    on_read(at, &reading);
+                                }
                                 let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                                 on_progress(n.min(total), total);
                             },
@@ -615,11 +642,7 @@ impl Kit {
                         })?;
                         let mut found = std::collections::HashMap::new();
                         for line in tsv.lines().filter(|l| !l.trim().is_empty()) {
-                            let fields: Vec<&str> = line.split('\t').collect();
-                            let reading = fields.split_first().and_then(|(path, rest)| {
-                                Some(((*path).to_owned(), Reading::parse(rest)?))
-                            });
-                            let Some((path, reading)) = reading else {
+                            let Some((path, reading)) = parse_reading(line) else {
                                 return Err(TtsError::Unavailable {
                                     provider: ID.to_owned(),
                                     detail: "the thought-bubble finder answered in a form this \
@@ -627,7 +650,7 @@ impl Kit {
                                         .to_owned(),
                                 });
                             };
-                            found.insert(path, reading);
+                            found.insert(path.to_owned(), reading);
                         }
                         Ok(found)
                     }));
@@ -766,7 +789,7 @@ impl Kit {
                         ],
                         limit,
                         cancel,
-                        &|| {
+                        &|_| {
                             let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                             on_progress(n.min(total), total);
                         },
@@ -1062,6 +1085,13 @@ pub fn format_words(words: &[SpokenWord]) -> String {
         ));
     }
     out
+}
+
+/// One picture's row as the helper writes it: its path, then its reading.
+fn parse_reading(row: &str) -> Option<(&str, Reading)> {
+    let (path, rest) = row.split_once('\t')?;
+    let fields: Vec<&str> = rest.split('\t').collect();
+    Some((path, Reading::parse(&fields)?))
 }
 
 /// Read back what [`format_words`] or the helper wrote; `None` for anything
@@ -1427,22 +1457,27 @@ fn voice_for(requested: &str, text: &str) -> Result<&'static str, String> {
             VOICES.iter().map(|v| v.0).collect::<Vec<_>>().join(", ")
         ));
     };
-    let reads = if locale.starts_with("hi") {
-        Some("hi")
-    } else {
-        None
+    // A Hindi voice reads English too, and digits (D-236): "LEVEL UP!" or
+    // "3... 2... 1..." on a line of its own is part of a Hindi film, and used
+    // to stop the whole render. An English voice given Hindi says nothing.
+    let reads = match language {
+        None => true,
+        Some("hi") => locale.starts_with("hi"),
+        Some(_) => false,
     };
-    if reads != language {
+    if !reads {
         let script = language.unwrap_or("English");
-        let instead = if language == Some("hi") {
-            HINDI_VOICE
+        return Err(if language == Some("hi") {
+            format!(
+                "this line is written in Hindi, and {id} reads English. Choose {HINDI_VOICE}, or \
+                 name no voice and the script chooses."
+            )
         } else {
-            DEFAULT_VOICE
-        };
-        return Err(format!(
-            "this line is written in {script}, and {id} cannot read it. Choose {instead}, or \
-             name no voice and the script chooses."
-        ));
+            format!(
+                "this line is written in {script}, and the voices on this computer read English \
+                 and Hindi. Choose a Microsoft voice for it."
+            )
+        });
     }
     Ok(id)
 }
@@ -1708,10 +1743,40 @@ mod tests {
         assert_eq!(voice_for("KABIR", "एक पंक्ति।"), Ok("Kabir"));
         let refusal = voice_for("Atlas", "एक पंक्ति।").unwrap_err();
         assert!(refusal.contains("Arjun"), "{refusal}");
-        let refusal = voice_for("Meera", "A line.").unwrap_err();
-        assert!(refusal.contains("Atlas"), "{refusal}");
+        let refusal = voice_for("Meera", "Он открывает глаза.").unwrap_err();
+        assert!(refusal.contains("Microsoft"), "{refusal}");
         let refusal = voice_for("Brian", "A line.").unwrap_err();
         assert!(refusal.contains("Atlas, Kai, Nova"), "{refusal}");
+    }
+
+    /// D-236: one English line, or a count, in a film read by a Hindi voice.
+    #[test]
+    fn a_hindi_voice_reads_the_english_and_the_numbers_in_its_film() {
+        for line in ["LEVEL UP!", "3... 2... 1...", "S-rank", "\"...\""] {
+            assert_eq!(voice_for("Arjun", line), Ok("Arjun"), "{line}");
+        }
+    }
+
+    /// D-236: only a line that sounds different now is asked for again.
+    #[test]
+    fn only_a_line_that_is_read_differently_has_a_new_reading() {
+        for line in [
+            "वो आया।",
+            "He said नमस्ते.",
+            "\"...\" He sighed.",
+            "... Later.",
+        ] {
+            assert!(reading_of(line).is_some(), "{line}");
+        }
+        for line in [
+            "He sighed. \"...\"",
+            "\"Wait!\" he said.",
+            "...what?",
+            "",
+            "80/100",
+        ] {
+            assert!(reading_of(line).is_none(), "{line}");
+        }
     }
 
     #[test]

@@ -13,14 +13,13 @@ GPL-3.0 and runs as its own program (`python -m piper_tts`), the way FFmpeg does
 
 A file already in DEST with the right size and digest is kept. Anything else is fetched to a
 `.partial` name and moved into place only once its size and digest are right, so an interrupted
-install leaves nothing that a readiness check could mistake for a voice. Errors are one line on
+install leaves nothing that a readiness check could mistake for a voice, and the next one carries
+on from where it stopped. Errors are one line on
 stderr and a non-zero exit; spoonstill shows that line to the operator.
 """
 import hashlib
 import os
-import ssl
 import sys
-import urllib.request
 
 
 class Refused(Exception):
@@ -36,6 +35,7 @@ def sha256_of(path):
 
 
 def context():
+    import ssl
     try:
         import certifi
         return ssl.create_default_context(cafile=certifi.where())
@@ -43,32 +43,57 @@ def context():
         return ssl.create_default_context()
 
 
-def fetch(name, url, size, sha, dest):
-    path = os.path.join(dest, name)
+# Between one dropped connection and the next try.
+PAUSE = [3.0]
+
+
+def fetch(url, path, size, sha):
+    import http.client
+    import time
+    import urllib.error
+    import urllib.request
+    name = os.path.basename(path)
     if os.path.exists(path) and os.path.getsize(path) == size and sha256_of(path) == sha:
         print(f"{name}: already here", flush=True)
         return
+    # What arrived before a connection dropped is kept, and the next try — or
+    # the next press of Install — asks for the rest of it (D-236). The digest
+    # is of the whole file either way.
     partial = path + ".partial"
-    got, step = 0, -1
-    try:
+    got = os.path.getsize(partial) if os.path.exists(partial) else 0
+    if got > size:
+        got = 0
+    step, stuck = -1, 0
+    while got < size:
+        before = got
         request = urllib.request.Request(url, headers={"User-Agent": "spoonstill"})
-        with urllib.request.urlopen(request, timeout=120, context=context()) as r, \
-                open(partial, "wb") as f:
-            while True:
-                block = r.read(1 << 20)
-                if not block:
-                    break
-                f.write(block)
-                got += len(block)
-                if got > size:
-                    break
-                if got * 10 // size > step:
-                    step = got * 10 // size
-                    print(f"{name}: {min(100, got * 100 // size)}%", flush=True)
-    except OSError as err:
-        if os.path.exists(partial):
-            os.remove(partial)
-        raise Refused(f"could not download {name}: {err}")
+        if got:
+            request.add_header("Range", f"bytes={got}-")
+        try:
+            with urllib.request.urlopen(request, timeout=60, context=context()) as r:
+                if got and r.status != 206:
+                    got = before = 0  # this server only sends the whole file
+                with open(partial, "ab" if got else "wb") as f:
+                    while got <= size:
+                        block = r.read(1 << 18)
+                        if not block:
+                            break
+                        f.write(block)
+                        got += len(block)
+                        if got * 10 // size > step:
+                            step = got * 10 // size
+                            print(f"{name}: {min(100, got * 100 // size)}%", flush=True)
+            why = "the connection closed early"
+        except (OSError, http.client.HTTPException) as err:
+            if isinstance(err, urllib.error.HTTPError) and err.code < 500:
+                raise Refused(f"could not download {name}: {err}")
+            why = err
+        if got < size:
+            # A connection that is getting somewhere is worth staying with.
+            stuck = 0 if got > before else stuck + 1
+            if stuck == 3:
+                raise Refused(f"could not download {name}: {why}")
+            time.sleep(PAUSE[0])
     if os.path.getsize(partial) != size or sha256_of(partial) != sha:
         os.remove(partial)
         raise Refused(f"{name} arrived damaged (wrong size or checksum); install again")
@@ -101,7 +126,7 @@ def main(argv):
             entries = read_manifest(args[0])
             os.makedirs(args[1], exist_ok=True)
             for name, url, size, sha in entries:
-                fetch(name, url, size, sha, args[1])
+                fetch(url, os.path.join(args[1], name), size, sha)
             print(f"voices: {len(entries)} files ready", flush=True)
         else:
             raise Refused(f"unknown command {' '.join(argv[1:])!r}")
