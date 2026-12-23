@@ -608,7 +608,8 @@ def main() -> None:
 
     # A key for this run only.
     key = work / "throwaway.key"
-    password = secrets.token_urlsafe(18)
+    # Hex: one that began with a dash was read as an option (2026-12-23).
+    password = secrets.token_hex(18)
     run(["cargo", "tauri", "signer", "generate", "--ci", "--force", "-p", password, "-w", str(key)],
         cwd=DESKTOP, stdout=subprocess.DEVNULL)
     public = key.with_suffix(".key.pub").read_text(encoding="utf-8").strip()

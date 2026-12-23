@@ -395,8 +395,8 @@ fn eight_lines_spoken_at_once_do_not_collide() {
 }
 
 /// D-241 rests on what the service does between two paragraphs, so this asks it:
-/// a voice whose pauses are digital silence, one whose pauses are room noise,
-/// the default voice, and Hindi. One request each.
+/// a voice whose pauses are digital silence, the default one, whose pauses are
+/// room noise, a multilingual one, and Hindi. One request each.
 #[test]
 #[ignore = "talks to Microsoft; run with `make tts-live`"]
 fn lines_sharing_a_request_still_come_apart() {
@@ -416,8 +416,8 @@ fn lines_sharing_a_request_still_come_apart() {
     let tools = Tools::from_env();
     for (voice, said) in [
         ("en-US-GuyNeural", ENGLISH),
-        ("en-US-AvaNeural", ENGLISH),
         (DEFAULT_VOICE, ENGLISH),
+        ("en-US-BrianMultilingualNeural", ENGLISH),
         ("hi-IN-MadhurNeural", HINDI),
     ] {
         let directory = scratch(&format!("together-{voice}"));
