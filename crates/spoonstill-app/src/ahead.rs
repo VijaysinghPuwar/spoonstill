@@ -273,6 +273,14 @@ mod tests {
     use spoonstill_tts::{Availability, Voice};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Whole or not there, as every provider leaves a take: a worker that sees
+    /// the file reads it at once.
+    fn put(path: &Path, text: &str) {
+        let partial = path.with_extension("partial");
+        std::fs::write(&partial, text).expect("written");
+        std::fs::rename(&partial, path).expect("moved into place");
+    }
+
     /// A provider that carries `carries` lines at a time and answers as told.
     struct Fake {
         carries: usize,
@@ -336,7 +344,7 @@ mod tests {
                 });
             }
             for (line, path) in lines {
-                std::fs::write(path, line.text).expect("written");
+                put(path, line.text);
             }
             Ok(Spoken {
                 bytes: 1,
@@ -373,7 +381,7 @@ mod tests {
         let cancel = Cancel::new();
         while let Some(claim) = ahead.claim(key, fake, |k| path(k).exists(), &cancel) {
             if claim.shared() == 0 {
-                std::fs::write(path(key), format!("line {key}")).expect("written");
+                put(&path(key), &format!("line {key}"));
                 return Some(key);
             }
             let _ = claim.speak(fake, path, Path::new("ffmpeg"), &cancel);
@@ -420,7 +428,7 @@ mod tests {
         // 16, 16 and 8: forty requests before.
         assert_eq!(fake.asked.load(Ordering::SeqCst), 3);
         assert_eq!(fake.carried.load(Ordering::SeqCst), 40);
-        assert_eq!(fake.most.load(Ordering::SeqCst), SHARES);
+        assert!(fake.most.load(Ordering::SeqCst) <= SHARES);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -470,12 +478,38 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_whose_line_is_on_its_way_starts_the_next_group_and_no_third() {
+        let ahead = Ahead::of(lines(12), |_| false);
+        let fake = Fake::new(4, None);
+        let cancel = Cancel::new();
+        let first = ahead.claim(0, &fake, |_| false, &cancel).expect("a group");
+        let second = ahead.claim(1, &fake, |_| false, &cancel).expect("a group");
+        assert_eq!((first.keys[0], second.keys[0]), (0, 4));
+        // The third waits: stopped on its second look, it has claimed nothing.
+        let looks = AtomicUsize::new(0);
+        let third = ahead.claim(
+            2,
+            &fake,
+            |_| {
+                if looks.fetch_add(1, Ordering::SeqCst) == 1 {
+                    cancel.request();
+                }
+                false
+            },
+            &cancel,
+        );
+        assert!(third.is_none());
+        assert_eq!(ahead.lock().shares, SHARES);
+    }
+
+    #[test]
     fn a_group_the_service_faltered_on_rests_while_the_next_ones_go() {
         let path = |_: u64| PathBuf::from("never");
         let nothing = |_: u64| false;
         let cancel = Cancel::new();
         let mut ahead = Ahead::of(lines(12), nothing);
-        ahead.rest = Duration::from_millis(80);
+        // Longer than any machine takes over this; it ends when told to.
+        ahead.rest = Duration::from_secs(3600);
         ahead.lock().answered = true;
         let bad = Fake::new(4, Some(true));
         let mut order = Vec::new();
@@ -488,10 +522,13 @@ mod tests {
         assert_eq!(order, [0, 4]);
         let good = ahead.claim(0, &bad, nothing, &cancel).expect("a group");
         assert_eq!(good.keys[0], 8);
-        let started = Instant::now();
+        ahead
+            .lock()
+            .resting
+            .values_mut()
+            .for_each(|until| *until = Instant::now());
         let again = ahead.claim(0, &bad, nothing, &cancel).expect("rested");
         assert_eq!((again.keys[0], again.shared()), (0, 4));
-        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

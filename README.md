@@ -532,7 +532,7 @@ scripts; the app updating itself on both systems; and, on macOS, the
 |---|---|
 | Rust | **~78,000 lines** across 6 crates and the Tauri app |
 | UI | ~6,100 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1113 `#[test]` functions** and 26 integration suites |
+| Tests | **1114 `#[test]` functions** and 26 integration suites |
 
 | Document | |
 |---|---|
