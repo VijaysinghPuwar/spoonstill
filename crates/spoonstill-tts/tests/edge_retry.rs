@@ -724,23 +724,20 @@ fn a_request_already_in_flight_is_stopped() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+const REFUSED: &str = "aiohttp.client_exceptions.ClientConnectorError: Cannot connect to host \
+     speech.platform.bing.com:443 ssl:<ssl.SSLContext object at 0x10ad30e40> \
+     [Connect call failed ('150.171.27.10', 443)]";
+
 /// D-195 through the real process boundary: a refused connection — the exact
 /// last line from the author's log — holds the next attempt for the
 /// cool-down, where a dropped socket is retried after the ordinary backoff.
 ///
 /// The only paced test in this binary, because the gate is process-wide and a
-/// second one would share its cool-down.
+/// second one would share its cool-down: so shared requests are in it too.
 #[test]
 fn a_refused_connection_waits_out_the_cool_down_before_trying_again() {
     let directory = scratch("refused");
-    let script = fake_edge_tts(
-        &directory,
-        "refused",
-        1,
-        "aiohttp.client_exceptions.ClientConnectorError: Cannot connect to host \
-         speech.platform.bing.com:443 ssl:<ssl.SSLContext object at 0x10ad30e40> \
-         [Connect call failed ('150.171.27.10', 443)]",
-    );
+    let script = fake_edge_tts(&directory, "refused", 1, REFUSED);
     let cooldown = Duration::from_millis(600);
     let pace = Pace {
         in_flight: 2,
@@ -762,6 +759,25 @@ fn a_refused_connection_waits_out_the_cool_down_before_trying_again() {
         "retried after {:?}, inside the {cooldown:?} cool-down",
         started.elapsed()
     );
+
+    // And lines sharing a request wait it out together, twice here, instead of
+    // coming back as one request each (D-241).
+    let shared = scratch("refused-together");
+    let script = sharing_edge_tts(&shared, "edge-tts", 2, REFUSED, &SAID);
+    let patient = Pace {
+        patience: Duration::from_secs(20),
+        patience_cold: Duration::from_secs(20),
+        ..pace
+    };
+    let (spoken, paths) = share(
+        &Edge::at(&script).with_pace(patient),
+        &shared,
+        &Cancel::new(),
+    );
+    assert_eq!(spoken.expect("the third request works").attempts, 3);
+    assert_eq!(runs(&shared, "edge-tts"), 3);
+    assert!(paths.iter().all(|path| path.exists()));
+    let _ = std::fs::remove_dir_all(&shared);
 }
 
 /// D-195: twelve times in the author's log an ordinary sentence came back as
@@ -980,6 +996,207 @@ fn a_hang_up_as_edge_tts_7_4_reports_it_is_asked_again() {
         )
         .unwrap_or_else(|error| panic!("{name}: the fifth request speaks, got: {error}"));
         assert_eq!(runs(&directory, name), 5, "{name}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+}
+
+// ----------------------------------------------------------------- D-241
+
+/// What the stand-in below is asked to say, and says.
+const SAID: [&str; 4] = [
+    "The harbour was empty.",
+    "Nobody had seen the boat leave!",
+    "\"Where is it?\" she asked.",
+    "By noon the fog had gone.",
+];
+
+/// The pitch line `n` is spoken at, so that a piece can be told from another.
+fn pitch(n: usize) -> u32 {
+    300 * (u32::try_from(n).expect("a few lines") + 1)
+}
+
+fn ffmpeg() -> PathBuf {
+    spoonstill_media::Tools::from_env().ffmpeg().to_path_buf()
+}
+
+/// A stand-in `edge-tts` that says `said` in one take, in the real service's
+/// format: each line a second of its own [`pitch`] after 0.1 s of silence, and
+/// 0.4 s of silence behind it. It first fails `failures` times.
+fn sharing_edge_tts(
+    directory: &Path,
+    name: &str,
+    failures: u32,
+    stderr: &str,
+    said: &[&str],
+) -> PathBuf {
+    let script = directory.join(name);
+    let counter = directory.join(format!("{name}.runs"));
+    let take = directory.join(format!("{name}.take"));
+    let account = directory.join(format!("{name}.account"));
+    let sound = (0..said.len())
+        .map(|n| {
+            format!(
+                "if(between(t,{:.1},{:.1}),0.3*sin(2*PI*{}*t),0)",
+                1.5 * f64::from(pitch(n) / 300 - 1) + 0.1,
+                1.5 * f64::from(pitch(n) / 300 - 1) + 1.1,
+                pitch(n)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    let seconds = format!("{:.1}", 1.5 * f64::from(pitch(said.len()) / 300 - 1));
+    let made = std::process::Command::new(ffmpeg())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("aevalsrc='{sound}':s=24000:d={seconds}"))
+        .args(["-c:a", "libmp3lame", "-b:a", "48k", "-ac", "1"])
+        .args(["-write_xing", "0", "-id3v2_version", "0", "-f", "mp3"])
+        .arg(&take)
+        .status()
+        .expect("FFmpeg runs");
+    assert!(made.success(), "the stand-in's take was not made");
+    let cues: String = said
+        .iter()
+        .enumerate()
+        .map(|(n, line)| {
+            let at = n * 1500;
+            format!(
+                "{}\n00:00:{:02},{:03} --> 00:00:{:02},{:03}\n{line}\n\n",
+                n + 1,
+                at / 1000,
+                at % 1000,
+                (at + 1100) / 1000,
+                (at + 1100) % 1000,
+            )
+        })
+        .collect();
+    std::fs::write(&account, cues).expect("write the account");
+    let body = format!(
+        r#"#!/bin/sh
+printf 'x' >> "{counter}"
+runs=$(wc -c < "{counter}" | tr -d ' ')
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --write-media) media="$2"; shift 2 ;;
+    --write-subtitles) srt="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$runs" -le {failures} ]; then
+  cat >&2 <<'WHY'
+{stderr}
+WHY
+  exit 1
+fi
+cp "{take}" "$media"
+cp "{account}" "$srt"
+"#,
+        counter = counter.display(),
+        take = take.display(),
+        account = account.display(),
+    );
+    std::fs::write(&script, body).expect("write the script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    script
+}
+
+/// Ask for [`SAID`] together; the outcome, and where each line goes.
+fn share(
+    edge: &Edge,
+    directory: &Path,
+    cancel: &Cancel,
+) -> (Result<spoonstill_tts::Spoken, TtsError>, Vec<PathBuf>) {
+    let paths: Vec<PathBuf> = (0..SAID.len())
+        .map(|n| directory.join(format!("spoken-{n}.spoken")))
+        .collect();
+    let lines: Vec<(Request<'_>, &Path)> = SAID
+        .iter()
+        .zip(&paths)
+        .map(|(text, path)| {
+            let request = Request {
+                text,
+                voice: "en-US-GuyNeural",
+                settings: &[],
+            };
+            (request, path.as_path())
+        })
+        .collect();
+    (edge.speak_together(&lines, &ffmpeg(), cancel), paths)
+}
+
+/// The pitch of a take, from how often its samples change sign.
+fn heard(take: &Path) -> f64 {
+    let pcm = std::process::Command::new(ffmpeg())
+        .args(["-v", "error", "-f", "mp3", "-i"])
+        .arg(take)
+        .args(["-f", "s16le", "-ac", "1", "-ar", "24000", "-"])
+        .output()
+        .expect("FFmpeg runs")
+        .stdout;
+    let all: Vec<i16> = pcm
+        .chunks_exact(2)
+        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+        .collect();
+    let is_loud = |s: &i16| s.unsigned_abs() > 300;
+    let first = all.iter().position(is_loud).expect("it is not silent");
+    let last = all.iter().rposition(is_loud).expect("it is not silent");
+    let loud = &all[first..=last];
+    let turns = loud.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+    #[allow(clippy::cast_precision_loss)]
+    let seconds = loud.len() as f64 / 24_000.0;
+    #[allow(clippy::cast_precision_loss)]
+    let turns = turns as f64;
+    turns / 2.0 / seconds
+}
+
+/// Four lines, one request, and each file holds its own line.
+#[test]
+fn lines_that_share_a_request_each_get_their_own_words() {
+    let directory = scratch("together");
+    let script = sharing_edge_tts(&directory, "edge-tts", 0, "", &SAID);
+    let edge = Edge::at(&script).with_pace(Pace::unpaced());
+    let (spoken, paths) = share(&edge, &directory, &Cancel::new());
+    assert_eq!(spoken.expect("spoken").attempts, 1);
+    assert_eq!(runs(&directory, "edge-tts"), 1);
+    for (n, path) in paths.iter().enumerate() {
+        let (got, want) = (heard(path), f64::from(pitch(n)));
+        assert!(
+            (got - want).abs() < want * 0.06,
+            "line {n}: {got} Hz, not {want}"
+        );
+    }
+    assert_eq!(
+        litter(&directory, &["edge-tts", "spoken-"]),
+        Vec::<String>::new()
+    );
+    assert!(std::fs::read_dir(&directory).unwrap().count() == 4 + SAID.len());
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// What it does when it cannot: one request, nothing kept, and an error that
+/// says whether the lines or the service were at fault.
+#[test]
+fn a_shared_request_that_does_not_work_keeps_nothing() {
+    let mut other = SAID;
+    other[2] = "Something else was said here.";
+    let silent = "edge_tts.exceptions.NoAudioReceived: No audio was received.";
+    for (name, failures, said, later) in
+        [("other-words", 0, other, false), ("silent", 1, SAID, true)]
+    {
+        let directory = scratch(name);
+        let script = sharing_edge_tts(&directory, "edge-tts", failures, silent, &said);
+        let edge = Edge::at(&script).with_pace(Pace::unpaced());
+        let (spoken, paths) = share(&edge, &directory, &Cancel::new());
+        let error = spoken.expect_err("it did not work");
+        assert_eq!(error.worth_asking_later(), later, "{name}: {error}");
+        assert_eq!(runs(&directory, "edge-tts"), 1, "{name}");
+        assert!(paths.iter().all(|path| !path.exists()), "{name}");
+        assert_eq!(litter(&directory, &["edge-tts"]), Vec::<String>::new());
+
+        let stopped = Cancel::new();
+        stopped.request();
+        let (spoken, _) = share(&edge, &directory, &stopped);
+        assert!(matches!(spoken, Err(TtsError::Cancelled { .. })), "{name}");
+        assert_eq!(runs(&directory, "edge-tts"), 1, "{name}: asked after Stop");
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

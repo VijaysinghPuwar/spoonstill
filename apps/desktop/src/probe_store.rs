@@ -17,8 +17,9 @@
 //! holding a tab is still read back whole:
 //!
 //! ```text
-//! spoonstill probes 1
+//! spoonstill probes 2
 //! i→204816→1797626102→120000000→1376x768:1:1→C:\project\001.jpg
+//! i→310442→1797626102→0→900x1600:1:1:turned→C:\project\002.jpg
 //! a→88211→1797626102→0→-→C:\project\001.mp3
 //! ```
 
@@ -35,7 +36,10 @@ pub type Key = (PathBuf, bool, u64, Option<SystemTime>);
 pub type Memo = HashMap<Key, Option<SourceGeometry>>;
 
 const FILE: &str = "probes.tsv";
-const HEADER: &str = "spoonstill probes 1";
+/// The number goes up when the same file would be measured differently, so no
+/// answer from before outlives the change. 2: a photograph turned by its EXIF
+/// orientation is measured upright (D-240).
+const HEADER: &str = "spoonstill probes 2";
 
 /// The most answers kept. At about 90 bytes a line this is a 4.5 MB file —
 /// seventy projects of 720 scenes — and reading it back takes a few tens of
@@ -118,7 +122,8 @@ fn line((path, image, len, modified): &Key, answer: Option<SourceGeometry>) -> O
         || "-".to_owned(),
         |g| {
             let (num, den) = g.sar();
-            format!("{}x{}:{num}:{den}", g.width(), g.height())
+            let turned = if g.is_turned() { ":turned" } else { "" };
+            format!("{}x{}:{num}:{den}{turned}", g.width(), g.height())
         },
     );
     Some(format!(
@@ -144,16 +149,17 @@ fn parse(line: &str) -> Option<(Key, Option<SourceGeometry>)> {
         size => {
             let (wh, sar) = size.split_once(':')?;
             let (width, height) = wh.split_once('x')?;
+            let (sar, turned) = sar
+                .strip_suffix(":turned")
+                .map_or((sar, false), |sar| (sar, true));
             let (num, den) = sar.split_once(':')?;
-            Some(
-                SourceGeometry::new(
-                    width.parse().ok()?,
-                    height.parse().ok()?,
-                    num.parse().ok()?,
-                    den.parse().ok()?,
-                )
-                .ok()?,
-            )
+            let (width, height) = (width.parse().ok()?, height.parse().ok()?);
+            let (num, den) = (num.parse().ok()?, den.parse().ok()?);
+            Some(if turned {
+                SourceGeometry::new(height, width, den, num).ok()?.turned()
+            } else {
+                SourceGeometry::new(width, height, num, den).ok()?
+            })
         }
     };
     let path = fields.next().filter(|p| !p.is_empty())?;
@@ -204,6 +210,9 @@ mod tests {
         let mut memo = Memo::new();
         memo.insert(key_of(&picture, true), Some(geometry));
         memo.insert(key_of(&recording, false), None);
+        let sideways = dir.path().join("003.jpg");
+        std::fs::write(&sideways, b"a photograph on its side").expect("write");
+        memo.insert(key_of(&sideways, true), Some(geometry.turned()));
         // A path with a tab in it — legal on a Mac — comes back whole. It is
         // another project's, so it is kept without being looked for.
         let tabbed = PathBuf::from("/Volumes/film/a\tb/003.jpg");
@@ -259,9 +268,12 @@ mod tests {
         assert!(read(&file).is_empty(), "no file");
         std::fs::write(&file, "spoonstill probes 0\ni\t1\t2\t3\t-\tC:/a.jpg\n").expect("write");
         assert!(read(&file).is_empty(), "another version's file");
+        std::fs::write(&file, "spoonstill probes 1\ni\t1\t2\t3\t-\tC:/a.jpg\n").expect("write");
+        assert!(read(&file).is_empty(), "sizes from before D-240");
         std::fs::write(
             &file,
-            "spoonstill probes 1\n\
+            HEADER.to_owned()
+                + "\n\
              x\t1\t2\t3\t-\tC:/role.jpg\n\
              i\tlong\t2\t3\t-\tC:/len.jpg\n\
              i\t1\t2\t3\t0x768:1:1\tC:/zero-width.jpg\n\

@@ -45,7 +45,9 @@ use spoonstill_core::diagnostics::{Diagnostics, Event};
 use spoonstill_core::project::{MotionRequest, Problem, ProblemKind};
 use spoonstill_core::shot::{self, Shot, ShotInput};
 use spoonstill_core::transition::{self, Transition};
-use spoonstill_core::{Aspect, Camera, MotionSpec, OutputSpec, STATE_DIR, hash, timing};
+use spoonstill_core::{
+    Aspect, Camera, Fit, MotionSpec, OutputSpec, Panel, STATE_DIR, hash, timing,
+};
 use spoonstill_media::hardware::VideoEncoder;
 use spoonstill_media::living::{DepthMap, LivingShot};
 use spoonstill_media::scene::{Cancel, EncodeSettings, PreviousShot, SceneRequest, TransitionIn};
@@ -128,6 +130,10 @@ pub struct RenderProjectOptions {
     /// and `Some(true)` draw them wherever the kit can read a picture's
     /// depth; `Some(false)` keeps every shot a flat move.
     pub living: Option<bool>,
+    /// What a picture that is not the film's shape becomes, for this run
+    /// (D-240). `None` means whatever `project.yaml` says, which is
+    /// [`Fit::Blur`] unless it says `fit: crop`.
+    pub fit: Option<Fit>,
     /// How fast every written line is read, for this run: 1.0 is the voice's
     /// own pace, 0.5 to 2.0 allowed. Said to each provider in its own terms —
     /// Kokoro's and Piper's `speed`, Edge's `rate` — over whatever
@@ -208,6 +214,7 @@ impl RenderProjectOptions {
             subtitle_placement: None,
             camera: None,
             living: None,
+            fit: None,
             voice_speed: None,
             subtitle_file: None,
             keep_cache: false,
@@ -736,6 +743,7 @@ pub fn render_project(
                 "camera",
                 options.camera.unwrap_or(project.settings.camera).as_str(),
             )
+            .with("fit", project.settings.fit.as_str())
             .with(
                 "subtitles",
                 if options.subtitles.unwrap_or(project.settings.subtitles) {
@@ -1316,7 +1324,8 @@ fn unchosen_voice_warning(project: &crate::import::Project) -> Option<String> {
     ))
 }
 
-/// Replace the project's geometry with this run's, if it named one (D-143).
+/// Replace the project's geometry with this run's, if it named one (D-143),
+/// and what becomes of a picture that is not that shape (D-240).
 ///
 /// Mutating `project.settings.output_spec` rather than threading a second spec
 /// through the render is deliberate: the spec is read in five places — the
@@ -1334,8 +1343,15 @@ fn apply_geometry_override(
     project: &mut crate::import::Project,
     options: &RenderProjectOptions,
 ) -> Result<(), FilmError> {
-    if options.aspect.is_none() && options.short_edge.is_none() && options.fps.is_none() {
+    if options.aspect.is_none()
+        && options.short_edge.is_none()
+        && options.fps.is_none()
+        && options.fit.is_none()
+    {
         return Ok(());
+    }
+    if let Some(fit) = options.fit {
+        project.settings.fit = fit;
     }
     let current = project.settings.output_spec;
     let aspect = options.aspect.unwrap_or_else(|| current.aspect());
@@ -1353,9 +1369,11 @@ fn apply_geometry_override(
     project
         .problems
         .retain(|p| !matches!(p.kind, ProblemKind::UndersizedSources { .. }));
-    if let Some(kind) =
-        crate::import::undersized_sources(&project.scenes, &project.settings.output_spec)
-    {
+    if let Some(kind) = crate::import::undersized_sources(
+        &project.scenes,
+        &project.settings.output_spec,
+        project.settings.fit,
+    ) {
         project.problems.push(Problem::in_project(kind));
     }
     Ok(())
@@ -1669,7 +1687,8 @@ fn resolve_and_render(
     log: &dyn Diagnostics,
     on_event: &(dyn Fn(FilmEvent) + Sync),
 ) -> Result<(Vec<ResolvedAudio>, Vec<Segment>), FilmError> {
-    let cache = AudioCache::in_project(&project.root);
+    let cache = AudioCache::in_project(&project.root)
+        .expecting(project.scenes.iter().map(|scene| &scene.spec.source));
     // What a render that was killed outright left in the cache goes before
     // this one starts (D-232). `render.lock` is held, so no other render of
     // this project is writing here.
@@ -2064,9 +2083,7 @@ fn plan_scene(
     // Drawn only under a planned Recap shot; anywhere else the map is unused
     // and must not key the segment.
     let living = living.filter(|_| motion.shot.is_some());
-    let living_key = living
-        .as_ref()
-        .map(|l| format!("{}:{DEPTH_READER}:drawn-1", l.living.descriptor()));
+    let living_key = living.as_ref().map(|l| living_key(&l.living, scene));
     let key = segment_key(
         &content,
         audio.key,
@@ -2077,6 +2094,7 @@ fn plan_scene(
         subtitles.as_ref(),
         transition.as_ref().map(|(_, key)| key.as_str()),
         living_key.as_deref(),
+        panel_of(project, scene).map(|_| PANEL_DRAWN),
     );
 
     Ok(Plan {
@@ -2092,6 +2110,7 @@ fn plan_scene(
             // reorder a full re-encode.
             out: segments_dir.join(format!("seg-{key:016x}.mp4")),
             output,
+            fit: project.settings.fit,
             motion: Some(motion),
             project_id: project_id.to_owned(),
             scene_index: index32,
@@ -2126,6 +2145,18 @@ struct Cuts {
     shots: Vec<Shot>,
     /// Each scene's living picture, where its depth was read (D-225).
     living: Vec<Option<LivingShot>>,
+}
+
+/// How a scene's picture is drawn when it is a panel (D-240), as its segment's
+/// key has it. The number goes up when a panel would be drawn differently.
+const PANEL_DRAWN: &str = "panel-1";
+
+/// The panel a scene's picture is in this film, or `None` when it fills the
+/// frame — which every scene drew before D-240, so only `Some` may reach a
+/// segment's key.
+fn panel_of(project: &Project, scene: &ResolvedScene) -> Option<Panel> {
+    let settings = &project.settings;
+    scene.geometry?.panel(&settings.output_spec, settings.fit)
 }
 
 /// The cuts for this run: under the Recap camera only, since the plain camera
@@ -2167,10 +2198,12 @@ fn plan_cuts(
         })
         .collect();
     let readings = bubble_readings(project, image_hashes, tools, cancel, log, on_event);
+    let panels = project.scenes.iter().map(|scene| panel_of(project, scene));
     let inputs: Vec<ShotInput> = readings
         .iter()
         .zip(&scenes)
-        .map(|(reading, (text, seed))| {
+        .zip(panels)
+        .map(|((reading, (text, seed)), panel)| {
             let visual = reading.map_or(VisualMood::Normal, |r| r.mood);
             ShotInput {
                 seconds: shot::estimated_seconds(Some(text)),
@@ -2186,6 +2219,7 @@ fn plan_cuts(
                 ),
                 bubble: reading.and_then(|r| r.bubble()),
                 energy: scene_energy(text, visual),
+                panel,
                 seed: *seed,
             }
         })
@@ -2206,14 +2240,18 @@ fn plan_cuts(
                 let path = map?;
                 let read = DepthMap::read(&path).ok()?;
                 let (fx, fy) = input.points[0];
+                let living = spoonstill_core::living::Living::plan_with_energy(
+                    input.seed,
+                    shot,
+                    read.subject(fx, fy),
+                    input.seconds,
+                    input.energy,
+                );
                 Some(LivingShot {
-                    living: spoonstill_core::living::Living::plan_with_energy(
-                        input.seed,
-                        shot,
-                        read.subject(fx, fy),
-                        input.seconds,
-                        input.energy,
-                    ),
+                    living: match input.panel {
+                        Some(panel) => living.on_a_panel(panel),
+                        None => living,
+                    },
                     depth: path,
                 })
             })
@@ -2300,11 +2338,7 @@ fn bubble_readings(
     let contents: Vec<Option<String>> = project
         .scenes
         .iter()
-        .map(|scene| {
-            image_hashes
-                .of(&scene.image, spoonstill_media::scene::hash_file)
-                .ok()
-        })
+        .map(|scene| reading_name(scene, image_hashes))
         .collect();
     let mut readings: Vec<Option<Reading>> = contents
         .iter()
@@ -2407,6 +2441,36 @@ pub const DEPTH_CACHE_DIR: [&str; 2] = ["cache", "depth"];
 /// different reader reads again rather than trusting these.
 const DEPTH_READER: &str = "dav2s-640-g12b14-1";
 
+/// The text that keys a living shot: its move, and what draws it.
+///
+/// A photograph stored on its side says so (D-240). Until then its depth map
+/// was read squashed and its canvas cropped for the wrong shape, and that
+/// segment must not be found again. Nothing else is keyed any differently.
+fn living_key(living: &spoonstill_core::living::Living, scene: &ResolvedScene) -> String {
+    let upright = if lies_on_its_side(scene) {
+        ":upright"
+    } else {
+        ""
+    };
+    format!("{}:{DEPTH_READER}:drawn-1{upright}", living.descriptor())
+}
+
+fn lies_on_its_side(scene: &ResolvedScene) -> bool {
+    scene.geometry.is_some_and(|g| g.is_turned())
+}
+
+/// What a picture's saved readings are named by: its bytes, and for the same
+/// reason whether it was read upright (D-240). `None` when it cannot be read.
+fn reading_name(scene: &ResolvedScene, image_hashes: &ImageHashes) -> Option<String> {
+    let mut name = image_hashes
+        .of(&scene.image, spoonstill_media::scene::hash_file)
+        .ok()?;
+    if lies_on_its_side(scene) {
+        name.push_str("-upright");
+    }
+    Some(name)
+}
+
 /// Each scene's depth map (D-225), from the cache or from one call to the
 /// kit for every picture not read before. `None` for a scene whose picture
 /// was not read; its shot is a flat move. A failure is logged and costs the
@@ -2427,11 +2491,7 @@ fn depth_maps(
     let contents: Vec<Option<String>> = project
         .scenes
         .iter()
-        .map(|scene| {
-            image_hashes
-                .of(&scene.image, spoonstill_media::scene::hash_file)
-                .ok()
-        })
+        .map(|scene| reading_name(scene, image_hashes))
         .collect();
     let mut wanted: Vec<(PathBuf, PathBuf, u32, u32)> = Vec::new();
     for (scene, content) in project.scenes.iter().zip(&contents) {
@@ -2550,8 +2610,11 @@ impl Cuts {
         let living_key = previous_living
             .as_ref()
             .map_or_else(String::new, |l| format!(":{}", l.living.descriptor()));
+        // And its blurred background, when it was a panel (D-240).
+        let panel_key =
+            panel_of(project, before).map_or_else(String::new, |_| format!(":{PANEL_DRAWN}"));
         let key = format!(
-            "{}:{frames}:{content}:{}x{}:{num}/{den}:{}:{:016x}{living_key}",
+            "{}:{frames}:{content}:{}x{}:{num}/{den}:{}:{:016x}{living_key}{panel_key}",
             kind.as_str(),
             geometry.width(),
             geometry.height(),
@@ -3184,6 +3247,7 @@ fn segment_key(
     subtitles: Option<&SubtitleSpec>,
     transition: Option<&str>,
     living: Option<&str>,
+    panel: Option<&str>,
 ) -> u64 {
     let geometry = format!("{}x{}@{}", output.width(), output.height(), output.fps());
     // D-162. A hardware encoder produces different bytes from the same inputs,
@@ -3239,6 +3303,13 @@ fn segment_key(
     if let Some(living) = living {
         fields.push(b"living");
         fields.push(living.as_bytes());
+    }
+    // D-240. Likewise only a picture on a blurred background: one the film's
+    // shape, and every picture of a film that crops, is drawn as it always
+    // was and keys as it always did.
+    if let Some(panel) = panel {
+        fields.push(b"panel");
+        fields.push(panel.as_bytes());
     }
 
     // Length-prefixed, not separated: this list ends with an operator's own
@@ -4491,6 +4562,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         assert_ne!(
@@ -4505,6 +4577,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None
             ),
             "a different narration — the one input whose absence let a re-recorded \
              line reuse the old segment (D-107)"
@@ -4522,6 +4595,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None
             ),
             "the same scene must key the same, or nothing is ever reused"
         );
@@ -4538,6 +4612,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None
             ),
             "different image"
         );
@@ -4553,6 +4628,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None
             ),
             "one more frame"
         );
@@ -4568,6 +4644,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None
             ),
             "a different move"
         );
@@ -4583,6 +4660,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None
             ),
             "a different aspect"
         );
@@ -4602,6 +4680,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None
             ),
             "a different preset"
         );
@@ -4633,6 +4712,7 @@ mod tests {
                     crf: 18,
                     encoder,
                 },
+                None,
                 None,
                 None,
                 None,
@@ -4731,6 +4811,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None
             ),
             0x342b_94f3_2103_9a02,
             "the segment cache key changed — every project on every disk \
@@ -4825,6 +4906,7 @@ mod tests {
                 Some(spec),
                 None,
                 None,
+                None,
             )
         };
         assert_ne!(
@@ -4846,6 +4928,7 @@ mod tests {
             MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center),
             output(),
             &EncodeSettings::default(),
+            None,
             None,
             None,
             None,
@@ -5223,6 +5306,7 @@ mod tests {
                     color_space: None,
                     color_primaries: None,
                     color_transfer: None,
+                    rotation: None,
                     width: None,
                     height: None,
                     sample_aspect_ratio: None,
@@ -5329,9 +5413,11 @@ mod tests {
         scene.geometry = Some(SourceGeometry::new(1376, 768, 1, 1).expect("a real size"));
         let mut project = project_of(&root, vec![scene]);
         // `load` would have put it there; this test starts after that stage.
-        if let Some(kind) =
-            crate::import::undersized_sources(&project.scenes, &project.settings.output_spec)
-        {
+        if let Some(kind) = crate::import::undersized_sources(
+            &project.scenes,
+            &project.settings.output_spec,
+            project.settings.fit,
+        ) {
             project.problems.push(Problem::in_project(kind));
         }
         let at_1080 = project.warnings().next().expect("a warning").to_string();
@@ -5358,9 +5444,11 @@ mod tests {
         let mut scene = spoken_scene("001", "a line", "edge");
         scene.geometry = Some(SourceGeometry::new(1376, 768, 1, 1).expect("a real size"));
         let mut project = project_of(&root, vec![scene]);
-        if let Some(kind) =
-            crate::import::undersized_sources(&project.scenes, &project.settings.output_spec)
-        {
+        if let Some(kind) = crate::import::undersized_sources(
+            &project.scenes,
+            &project.settings.output_spec,
+            project.settings.fit,
+        ) {
             project.problems.push(Problem::in_project(kind));
         }
         assert_eq!(project.warnings().count(), 1);
@@ -5371,6 +5459,164 @@ mod tests {
         };
         apply_geometry_override(&mut project, &options).expect("720 is a legal size");
         assert_eq!(project.warnings().count(), 0, "{:?}", project.problems);
+    }
+
+    /// D-240. `--fit` decides which rule the warning is told by: a tall panel
+    /// with pixels to spare is enlarged only when it is cropped.
+    #[test]
+    fn the_undersized_warning_follows_the_fit_override() {
+        use spoonstill_core::SourceGeometry;
+
+        let root = scratch("undersized-fit");
+        let mut scene = spoken_scene("001", "a line", "edge");
+        scene.geometry = Some(SourceGeometry::new(768, 1376, 1, 1).expect("a panel"));
+        let mut project = project_of(&root, vec![scene]);
+        let mut warnings = |fit| {
+            let options = RenderProjectOptions {
+                fit: Some(fit),
+                ..RenderProjectOptions::for_project(&root)
+            };
+            apply_geometry_override(&mut project, &options).expect("the size is unchanged");
+            assert_eq!(project.settings.fit, fit);
+            project.warnings().count()
+        };
+        assert_eq!(warnings(Fit::Crop), 1);
+        assert_eq!(warnings(Fit::Blur), 0);
+    }
+
+    /// D-240. Two pictures of the size nearly every project holds, and two
+    /// panels: which segments a change of `fit` renders again.
+    #[test]
+    fn only_a_panels_segment_is_keyed_by_how_it_fits() {
+        use spoonstill_core::SourceGeometry;
+
+        let root = scratch("panel-keys");
+        let mut scenes = Vec::new();
+        for (id, w, h) in [
+            ("001", 1376, 768),
+            ("002", 768, 1376),
+            ("003", 1376, 768),
+            ("004", 1200, 896),
+        ] {
+            let mut scene = spoken_scene(id, "a line", "edge");
+            scene.image = root.join(format!("{id}.jpg"));
+            std::fs::write(&scene.image, id).expect("a picture's bytes");
+            scene.geometry = Some(SourceGeometry::new(w, h, 1, 1).expect("a real size"));
+            scenes.push(scene);
+        }
+        let mut project = project_of(&root, scenes);
+        let audio = narration(&root.join("line.wav"), &[(1.0, true)]);
+        // Every cut one that is drawn from the scene before it.
+        let still = |cx| shot::Key {
+            t: 0.0,
+            z: 1.1,
+            cx,
+            cy: 0.5,
+        };
+        let shot = Shot {
+            kind: shot::ShotKind::Pan,
+            keys: [still(0.4), still(0.6), still(0.6)],
+            count: 2,
+            ease: shot::Ease::InOutSine,
+            bubble: false,
+        };
+        let cuts = Cuts {
+            kinds: vec![Transition::Dissolve; 4],
+            occurrences: vec![0; 4],
+            shots: vec![shot; 4],
+            living: vec![None; 4],
+        };
+        let keys = |project: &mut Project, fit, aspect, cuts: Option<&Cuts>| -> Vec<PathBuf> {
+            project.settings.fit = fit;
+            project.settings.output_spec = OutputSpec::new(aspect, 1080, 30).expect("1080p");
+            let key = |(index, scene)| {
+                let plan = plan_scene(
+                    project,
+                    &RenderProjectOptions::for_project(&root),
+                    "p",
+                    index,
+                    scene,
+                    &audio,
+                    0,
+                    &root,
+                    project.settings.output_spec,
+                    &EncodeSettings::default(),
+                    &ImageHashes::default(),
+                    cuts,
+                    &Cancel::new(),
+                    &spoonstill_core::diagnostics::Noop,
+                )
+                .expect("a plan");
+                assert_eq!(plan.request.fit, fit, "drawn as it is keyed");
+                plan.request.out
+            };
+            project.scenes.iter().enumerate().map(key).collect()
+        };
+        let mut changed = |aspect, cuts| -> Vec<bool> {
+            let blurred = keys(&mut project, Fit::Blur, aspect, cuts);
+            let cropped = keys(&mut project, Fit::Crop, aspect, cuts);
+            blurred.iter().zip(&cropped).map(|(a, b)| a != b).collect()
+        };
+        assert_eq!(
+            changed(Aspect::Landscape16x9, None),
+            [false, true, false, true],
+            "a picture the film's shape keeps the segment it has"
+        );
+        // In a Short it is the other way round.
+        assert_eq!(
+            changed(Aspect::Portrait9x16, None),
+            [true, false, true, true]
+        );
+        // A cut is drawn from the scene before, so 003, which fills the frame,
+        // still changes with the panel it dissolves out of.
+        assert_eq!(
+            changed(Aspect::Landscape16x9, Some(&cuts)),
+            [false, true, true, true]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D-240. What 0.1.36 saved about a photograph stored on its side was made
+    /// with its width and height swapped. None of it may be found again, and
+    /// everything saved about any other picture must be.
+    #[test]
+    fn a_photograph_on_its_side_is_not_drawn_from_what_was_saved_squashed() {
+        use spoonstill_core::SourceGeometry;
+
+        let root = scratch("turned-keys");
+        let mut scene = spoken_scene("001", "a line", "edge");
+        scene.image = root.join("001.jpg");
+        std::fs::write(&scene.image, "a picture").expect("a picture's bytes");
+        let hash = spoonstill_media::scene::hash_file(&scene.image).expect("its hash");
+        let living = spoonstill_core::living::Living {
+            amp: 0.0085,
+            dx: 1.0,
+            dy: 0.0,
+            focus: 0.4,
+            phase: 0.0,
+            breath: 0.0,
+            rot: 0.0,
+        };
+        let upright = SourceGeometry::new(900, 1600, 1, 1).expect("a real size");
+        let stored = SourceGeometry::new(1600, 900, 1, 1).expect("a real size");
+        // The size alone cannot tell them apart: this is why it is marked.
+        assert_eq!(stored.turned().width(), upright.width());
+
+        let mut said = |geometry| {
+            scene.geometry = Some(geometry);
+            let name = reading_name(&scene, &ImageHashes::default());
+            (living_key(&living, &scene), name)
+        };
+        let as_ever = format!("{}:dav2s-640-g12b14-1:drawn-1", living.descriptor());
+        assert_eq!(said(upright), (as_ever.clone(), Some(hash.clone())));
+        assert_eq!(
+            said(stored.turned()),
+            (
+                format!("{as_ever}:upright"),
+                Some(format!("{hash}-upright"))
+            )
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn a_request(encoder: VideoEncoder) -> SceneRequest {

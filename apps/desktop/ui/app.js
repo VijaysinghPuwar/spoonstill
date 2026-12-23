@@ -102,6 +102,8 @@ let outError = "";
 // and, like them, neither is ever written into that file (D-013).
 let chosenAspect = null;
 let chosenSize = null;
+// What a picture that is not that shape becomes (D-240): "blur" or "crop".
+let chosenFit = null;
 // Where the voices come from and how the camera moves, for the next render
 // (D-220). Null means "whatever `project.yaml` says", like everything above.
 let chosenProvider = null;
@@ -1109,6 +1111,8 @@ function drawRows() {
   // Short showed landscape thumbnails (D-143).
   const aspect = chosenAspect ?? project.aspect;
   const shape = aspect === "9:16" ? "portrait" : aspect === "1:1" ? "square" : "";
+  // And what becomes of a picture that is not that shape (D-240).
+  const fit = (chosenFit ?? project.fit) === "crop" ? "" : "whole";
 
   for (const scene of shown) {
     const tr = document.createElement("tr");
@@ -1118,7 +1122,7 @@ function drawRows() {
       <td class="c-scene"></td>
       <td class="c-still">${scene.waiting
         ? `<button class="thumb-missing ${shape}">+</button>`
-        : `<button class="thumb-button"><img class="thumb ${shape}" loading="lazy" alt="" /></button>`}</td>
+        : `<button class="thumb-button"><img class="thumb ${shape} ${fit}" loading="lazy" alt="" /></button>`}</td>
       <td class="c-source"><div class="source-cell">
         <span class="file"></span><span class="narration"></span>
       </div></td>
@@ -2193,8 +2197,10 @@ function resetOutput() {
   el("out-name").value = project?.output_name ?? "";
   chosenAspect = null;
   chosenSize = null;
+  chosenFit = null;
   chosenCamera = null;
   drawFormats();
+  drawRows();
   drawCamera();
   rememberChoices();
   return refreshOutput();
@@ -2296,21 +2302,35 @@ function drawFormats() {
   // The size the Scenes screen's warning names, when the stills are smaller
   // than the frame: every scene at its own detail, nothing enlarged (D-220).
   // Offered here because the window has no `--short-edge` to type it into.
-  const native = project.native_short_edge;
+  // It was worked out for the project's own fit, and a cropped picture is
+  // enlarged where a whole one is not (D-240).
+  const fit = chosenFit ?? project.fit;
+  el("out-fit").value = fit;
+  const native = fit === project.fit ? project.native_short_edge : null;
   if (native && native !== project.short_edge && !formats.sizes.some((s) => s.short_edge === native)) {
     const option = document.createElement("option");
     option.value = String(native);
     option.textContent = `${native}p — every photo at its own detail, nothing enlarged`;
     sizes.appendChild(option);
   }
-  sizes.value = chosenSize ?? (named ? named.id : String(project.short_edge));
+  // Whatever will be sent is in the list. A size of this film's own, chosen
+  // above and no longer offered — another fit, or a smaller photo since — left
+  // the box blank and the next change threw it away (D-240).
+  const wanted = chosenSize ?? (named ? named.id : String(project.short_edge));
+  if (![...sizes.options].some((option) => option.value === wanted)) {
+    const option = document.createElement("option");
+    option.value = wanted;
+    option.textContent = `${wanted}px short edge`;
+    sizes.appendChild(option);
+  }
+  sizes.value = wanted;
 
   const size = formats.sizes.find((s) => s.id === sizes.value);
   el("out-dimensions").textContent = size
     ? `${size.dimensions[aspect]} — ${size.description}`
     : sizes.value === String(native)
       ? `${native}px short edge — the size of your smallest photo, so none is enlarged`
-      : project.geometry;
+      : chosenSize ? `${chosenSize}px short edge` : project.geometry;
 }
 
 function chooseFormat() {
@@ -2322,8 +2342,10 @@ function chooseFormat() {
   chosenAspect = aspect === project.aspect ? null : aspect;
   const named = formats?.sizes.find((s) => s.short_edge === project.short_edge);
   chosenSize = size === (named ? named.id : String(project.short_edge)) ? null : size;
+  const fit = el("out-fit").value;
+  chosenFit = fit === project.fit ? null : fit;
   drawFormats();
-  // The scenes grid crops its thumbnails to the shape being rendered, and the
+  // The scenes grid shows its thumbnails in the shape being rendered, and the
   // subtitle preview is drawn in it.
   drawRows();
   drawPreview();
@@ -2407,7 +2429,7 @@ function rememberChoices() {
       "choices:" + project.root,
       JSON.stringify({
         chosenVoice, outDir, outName, chosenSubtitles, chosenTheme,
-        chosenAspect, chosenSize, chosenProvider, chosenCamera, chosenLiving, chosenSpeed,
+        chosenAspect, chosenSize, chosenFit, chosenProvider, chosenCamera, chosenLiving, chosenSpeed,
         subtitlePosition: el("subs-position").value,
         subtitleFile: el("subs-file").value === "srt",
       }),
@@ -2425,6 +2447,7 @@ function restoreChoices() {
   chosenTheme = null;
   chosenAspect = null;
   chosenSize = null;
+  chosenFit = null;
   let dir = project.output_dir ?? "";
   let name = project.output_name ?? "";
   try {
@@ -2443,7 +2466,8 @@ function restoreChoices() {
     if (typeof saved.outDir === "string" && saved.outDir) dir = saved.outDir;
     if (typeof saved.outName === "string" && saved.outName) name = saved.outName;
     if (typeof saved.chosenAspect === "string") chosenAspect = saved.chosenAspect;
-    if (typeof saved.chosenSize === "string") chosenSize = saved.chosenSize;
+    if (typeof saved.chosenSize === "string" && saved.chosenSize) chosenSize = saved.chosenSize;
+    if (saved.chosenFit === "blur" || saved.chosenFit === "crop") chosenFit = saved.chosenFit;
     if (typeof saved.chosenProvider === "string") chosenProvider = saved.chosenProvider;
     if (typeof saved.chosenCamera === "string") chosenCamera = saved.chosenCamera;
     // D-226. A project that never chose opens on the Recap camera — the
@@ -2712,6 +2736,7 @@ async function render() {
         // changed the preview.
         aspect: chosenAspect,
         resolution: chosenSize,
+        fit: chosenFit,
         // D-220, the same override rule: null is "what project.yaml says".
         provider: chosenProvider,
         camera: chosenCamera,
@@ -3721,6 +3746,7 @@ el("out-browse").addEventListener("click", () => guard(browseOutput()));
 el("out-default").addEventListener("click", () => guard(resetOutput()));
 el("out-aspect").addEventListener("change", chooseFormat);
 el("out-size").addEventListener("change", chooseFormat);
+el("out-fit").addEventListener("change", chooseFormat);
 el("out-camera").addEventListener("change", chooseCamera);
 
 // One step to the next, in the rail's order: the screens are a sequence as

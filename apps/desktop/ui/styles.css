@@ -637,7 +637,7 @@ button.big { padding: 10px 24px; font-size: 14px; min-width: 230px; }
 .select { max-width: 260px; }
 /* The Output screen's boxes carry a sentence each ("16:9 — landscape —
    YouTube, a television…"), and 260px cut it mid-word (D-220). */
-#out-aspect, #out-size, #out-camera { max-width: 100%; }
+#out-aspect, #out-size, #out-fit, #out-camera { max-width: 100%; }
 #voice-count { flex: none; white-space: nowrap; }
 .field input.bad { border-color: var(--bad); }
 
@@ -898,6 +898,8 @@ button.small { padding: 3px 9px; font-size: 11px; }
   border: 1px solid var(--line-2);
 }
 
+/* All of a picture that will be shown whole (D-240). */
+.thumb.whole { object-fit: contain; }
 .thumb.portrait { width: 25px; height: 44px; }
 .thumb.square   { width: 34px; height: 34px; }
 

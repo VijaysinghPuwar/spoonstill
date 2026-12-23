@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use spoonstill_core::living::Living;
 use spoonstill_core::motion::{Anchor, Camera, MotionKind, MotionSpec};
 use spoonstill_core::shot::{Ease, Key, Shot, ShotKind};
-use spoonstill_core::{Aspect, OutputSpec};
+use spoonstill_core::{Aspect, Fit, OutputSpec};
 use spoonstill_media::living::LivingShot;
 use spoonstill_media::scene::{Cancel, SceneRequest, render_scene};
 
@@ -237,6 +237,7 @@ fn time_one_frame() {
         &common::boxed_still(W, H, BOX_W, BOX_H),
         SourceGeometry::new(W, H, 1, 1).unwrap(),
         output,
+        Fit::Crop,
         motion,
         pan(),
         &LivingShot { depth, living },

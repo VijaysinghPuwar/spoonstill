@@ -18,6 +18,7 @@
 //! Pure. Fractions throughout: a shift is a fraction of the frame's width.
 
 use crate::bubble::SceneEnergy;
+use crate::geometry::Panel;
 use crate::hash::fnv1a_fields;
 use crate::shot::{Ease, Key, Shot};
 
@@ -25,6 +26,21 @@ use crate::shot::{Ease, Key, Shot};
 /// the frame's width — Recap Forge's 0.0085 for a picture that fills the
 /// frame.
 pub const AMPLITUDE: f64 = 0.0085;
+
+/// The same for a panel on a blurred background (D-240): Recap Forge's 0.006
+/// for a picture that does not fill the frame.
+pub const PANEL_AMPLITUDE: f64 = 0.006;
+
+/// How far in from a panel's edge its depth travel is at full strength, as a
+/// share of the panel. At the edge itself it is nothing, so the edge stays
+/// the straight line a panel has.
+pub const PANEL_HOLD: f64 = 0.12;
+
+/// A panel covering less of the canvas than this, one way, has its travel cut
+/// in proportion. Travel is a share of the frame and the fade above a share of
+/// the panel, so on a strip narrow enough the picture would fold over itself:
+/// at 1080p from about 79 pixels wide. The cut begins at 154.
+const PANEL_NARROW: f64 = 0.08;
 
 /// A shot shorter than this moves its depth less, by [`SHORT_FACTOR`].
 pub const SHORT_SECONDS: f64 = 1.4;
@@ -147,6 +163,18 @@ impl Living {
                 BREATH
             },
             rot: if turns { way * by } else { 0.0 },
+        }
+    }
+
+    /// The same move for a panel on a blurred background (D-240): less travel,
+    /// and never turned, because a panel's edges would lean with the turn.
+    #[must_use]
+    pub fn on_a_panel(self, panel: Panel) -> Living {
+        let room = (panel.width.min(panel.height) / PANEL_NARROW).min(1.0);
+        Living {
+            amp: round_to(self.amp * PANEL_AMPLITUDE / AMPLITUDE * room, 5),
+            rot: 0.0,
+            ..self
         }
     }
 
@@ -429,5 +457,42 @@ mod tests {
         assert_eq!(normal.dx, impact.dx);
         assert_eq!(normal.dy, impact.dy);
         assert_eq!(normal.rot, impact.rot);
+    }
+
+    /// D-240. A panel moves its depth less and never leans; which way it goes,
+    /// what stays still and when it sways are the shot's own.
+    #[test]
+    fn a_panel_moves_its_depth_less_and_never_turns() {
+        let s = shot(ShotKind::Pan, (0.2, 0.5), (0.8, 0.5));
+        let of_width = |width| Panel { width, height: 1.0 };
+        let mut turned = 0;
+        for seed in 0..100 {
+            let full = Living::plan(seed, &s, 0.6, 4.0);
+            let panel = full.on_a_panel(of_width(0.314));
+            assert_eq!(panel.amp, PANEL_AMPLITUDE);
+            assert_eq!(panel.rot, 0.0);
+            assert_eq!(
+                Living {
+                    amp: full.amp,
+                    rot: full.rot,
+                    ..panel
+                },
+                full
+            );
+            turned += u32::from(full.rot != 0.0);
+        }
+        assert!(turned > 0, "a test where nothing turned shows nothing");
+        // A short shot's is shortened from there, not set back to full.
+        let short = Living::plan(1, &s, 0.6, 1.0).on_a_panel(of_width(0.314));
+        assert!((short.amp - 0.0036).abs() < 1e-9, "{}", short.amp);
+        // A webtoon strip of 800x12000 is 72 pixels wide in a 1080p film. The
+        // steepest part of the fade is 1.5 over PANEL_HOLD, and depth is at
+        // most 0.55 from what stays still: under 1, nothing folds.
+        let full = Living::plan(1, &s, 0.6, 4.0);
+        for width in [0.0375, 0.01, PANEL_NARROW, 0.314] {
+            let amp = full.on_a_panel(of_width(width)).amp;
+            let fold = 0.55 * amp * 1.5 / (PANEL_HOLD * width);
+            assert!(fold < 0.6, "{width}: {fold}");
+        }
     }
 }

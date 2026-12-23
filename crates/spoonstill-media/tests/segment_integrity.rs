@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use spoonstill_core::diagnostics::{Diagnostics, Event, Severity};
-use spoonstill_core::{Aspect, OutputSpec};
+use spoonstill_core::{Aspect, Fit, OutputSpec};
 use spoonstill_media::error::MediaError;
 use spoonstill_media::scene::{Cancel, SceneRequest, render_scene};
 use spoonstill_media::{SegmentProfile, assert_matches_profile, probe};
@@ -300,8 +300,18 @@ fn empty_narration_is_refused_by_name() {
 /// unseeded `random.choice()` — `ffmpeg-ai`'s approach — would break both.
 #[test]
 fn the_same_scene_identity_renders_identically() {
+    renders_identically(Fit::Crop, "deterministic-render");
+}
+
+/// And with a blurred background under it (D-240).
+#[test]
+fn the_same_panel_renders_identically() {
+    renders_identically(Fit::Blur, "deterministic-panel");
+}
+
+fn renders_identically(fit: Fit, name: &str) {
     let tools = common::tools();
-    let dir = common::out_dir("deterministic-render");
+    let dir = common::out_dir(name);
 
     let image = common::still(4000, 3000);
     let audio = common::narration(1.0);
@@ -311,6 +321,7 @@ fn the_same_scene_identity_renders_identically() {
     for run in 0..2 {
         let out = dir.join(format!("run-{run}.mp4"));
         let mut request = SceneRequest::new(image.clone(), audio.clone(), out.clone(), output);
+        request.fit = fit;
         request.project_id = "determinism".to_string();
         request.scene_index = 7;
         request.encode.preset = "veryfast".to_string();

@@ -439,6 +439,86 @@ impl OutputSpec {
 /// D-032. Both the floor and the ceiling, measured on this machine.
 pub const PRESCALE_FACTOR: u32 = 3;
 
+/// What becomes of a picture that is not the frame's shape (D-240).
+///
+/// A picture within [`SAME_SHAPE`] of the frame's shape fills it either way:
+/// this decides nothing for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Fit {
+    /// The whole picture, on a blurred, darkened copy of itself.
+    #[default]
+    Blur,
+    /// Scaled until it fills the frame, and what hangs over cut off (D-034).
+    Crop,
+}
+
+impl Fit {
+    /// Both, in the order a chooser lists them.
+    pub const ALL: [Fit; 2] = [Fit::Blur, Fit::Crop];
+
+    /// The name in `project.yaml`, on the command line and in the log.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Fit::Blur => "blur",
+            Fit::Crop => "crop",
+        }
+    }
+
+    /// Parse a name. Case-insensitive.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_ascii_lowercase();
+        Fit::ALL.iter().copied().find(|fit| fit.as_str() == text)
+    }
+}
+
+impl fmt::Display for Fit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How far a picture's shape may be from the frame's and still fill it, as a
+/// share of the frame's (D-240): film-maker's number. The sliver is cropped.
+///
+/// 1376x768, the size nearly every picture in the author's projects has, is
+/// 0.8% wider than 16:9.
+pub const SAME_SHAPE: f64 = 0.02;
+
+/// A whole picture on a canvas that is not its shape (D-240): what share of
+/// the canvas it covers, centred. One of the two is always 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Panel {
+    /// The share of the canvas's width it covers.
+    pub width: f64,
+    /// The share of its height.
+    pub height: f64,
+}
+
+impl Panel {
+    /// Where a point of the picture is on the canvas, both as fractions.
+    #[must_use]
+    pub fn on_canvas(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        (0.5 + (x - 0.5) * self.width, 0.5 + (y - 0.5) * self.height)
+    }
+
+    /// Its pixels on a `width` by `height` canvas: `(x, y, w, h)`.
+    ///
+    /// All four are even, because the canvas is 4:2:0 and half a chroma sample
+    /// cannot be placed. That moves an edge by at most a pixel of the canvas.
+    #[must_use]
+    pub fn pixels(&self, width: u32, height: u32) -> (u32, u32, u32, u32) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let along = |share: f64, canvas: u32| {
+            let size = ((f64::from(canvas) * share / 2.0).round() as u32 * 2).clamp(2, canvas);
+            ((canvas - size) / 4 * 2, size)
+        };
+        let ((x, w), (y, h)) = (along(self.width, width), along(self.height, height));
+        (x, y, w, h)
+    }
+}
+
 /// The geometry of a source still, as probed — never as assumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SourceGeometry {
@@ -446,6 +526,7 @@ pub struct SourceGeometry {
     height: u32,
     sar_num: u32,
     sar_den: u32,
+    turned: bool,
 }
 
 impl SourceGeometry {
@@ -474,15 +555,37 @@ impl SourceGeometry {
             height,
             sar_num,
             sar_den,
+            turned: false,
         })
     }
 
-    /// Source width in stored pixels.
+    /// The same still turned a quarter, as a photograph stored on its side is
+    /// before it is drawn (D-240).
+    #[must_use]
+    pub const fn turned(self) -> Self {
+        Self {
+            width: self.height,
+            height: self.width,
+            sar_num: self.sar_den,
+            sar_den: self.sar_num,
+            turned: !self.turned,
+        }
+    }
+
+    /// Whether the file holds this still on its side. Everything saved about
+    /// one before D-240 was measured the wrong way round, so what is saved now
+    /// has to say which it is.
+    #[must_use]
+    pub const fn is_turned(&self) -> bool {
+        self.turned
+    }
+
+    /// Width in pixels, as it is drawn.
     #[must_use]
     pub const fn width(&self) -> u32 {
         self.width
     }
-    /// Source height in stored pixels.
+    /// Height in pixels, as it is drawn.
     #[must_use]
     pub const fn height(&self) -> u32 {
         self.height
@@ -524,22 +627,58 @@ impl SourceGeometry {
         self.height
     }
 
-    /// Whether this source covers `out` without being enlarged (D-034).
+    /// This picture as a panel on `out`'s frame, or `None` when it fills it:
+    /// when it is the frame's shape within [`SAME_SHAPE`], or when the run
+    /// crops (D-240).
     ///
-    /// Cover-fit scales the source until it fills the frame in both axes, so
-    /// it is enlarged unless it is at least as wide **and** at least as tall
-    /// as the frame. `true` means every output pixel comes from at least one
-    /// source pixel; `false` means the film is an upscale of the photograph.
+    /// Judged against the frame being rendered and not against 16:9, so a 9:16
+    /// picture fills a Short and is a panel in a landscape film.
+    #[must_use]
+    pub fn panel(&self, out: &OutputSpec, fit: Fit) -> Option<Panel> {
+        if fit == Fit::Crop {
+            return None;
+        }
+        // From the ratio itself: `display_width` rounds, and a narrow
+        // anamorphic source would lose a visible part of its width to that.
+        let picture = f64::from(self.width) * f64::from(self.sar_num)
+            / f64::from(self.sar_den)
+            / f64::from(self.height);
+        let frame = f64::from(out.width()) / f64::from(out.height());
+        let shape = picture / frame;
+        if (shape - 1.0).abs() <= SAME_SHAPE {
+            return None;
+        }
+        Some(Panel {
+            width: shape.min(1.0),
+            height: (1.0 / shape).min(1.0),
+        })
+    }
+
+    /// Whether this source is drawn on `out` without being enlarged (D-034).
+    ///
+    /// Cropped, it is scaled until it fills the frame in both axes, so it is
+    /// enlarged unless it is at least as wide **and** at least as tall as the
+    /// frame. As a panel (D-240) it is scaled until the first axis fits, so
+    /// one long enough edge is enough. `true` means every output pixel comes
+    /// from at least one source pixel; `false` means the film is an upscale of
+    /// the photograph.
     ///
     /// Deliberately ignores the Ken Burns zoom, which samples a sub-region and
     /// so enlarges further: this answers "is the frame itself an upscale",
     /// which is the question an operator can act on by choosing a size.
     #[must_use]
-    pub fn fills(&self, out: &OutputSpec) -> bool {
-        self.display_width() >= out.width() && self.display_height() >= out.height()
+    pub fn fills(&self, out: &OutputSpec, fit: Fit) -> bool {
+        let wide = self.display_width() >= out.width();
+        let tall = self.display_height() >= out.height();
+        if self.panel(out, fit).is_some() {
+            wide || tall
+        } else {
+            wide && tall
+        }
     }
 
-    /// The largest output short edge this source covers without being enlarged.
+    /// The largest output short edge this source is drawn at without being
+    /// enlarged.
     ///
     /// Rounded **down** to a short edge [`OutputSpec::new`] accepts in that
     /// aspect — a multiple of 18 for the two 16:9 shapes, which is what "even
@@ -547,18 +686,25 @@ impl SourceGeometry {
     /// no legal size renders this source natively.
     ///
     /// The answer is per aspect because the frame's shape decides which edge
-    /// binds: a 1376x768 still is 756 landscape and 432 portrait, because
-    /// portrait asks its 768 pixels of height to carry the *long* edge.
+    /// binds: a 1376x768 still is 756 landscape and, cropped, 432 portrait,
+    /// because portrait asks its 768 pixels of height to carry the *long* edge.
     #[must_use]
-    pub fn native_short_edge(&self, aspect: Aspect) -> u32 {
+    pub fn native_short_edge(&self, out: &OutputSpec, fit: Fit) -> u32 {
+        let aspect = out.aspect();
         let dw = u64::from(self.display_width());
         let dh = u64::from(self.display_height());
         // `s` is the short edge; the long edge is `s * 16 / 9` in the two 16:9
-        // shapes. Both edges have to fit, so the answer is the smaller bound.
-        let raw = match aspect {
-            Aspect::Landscape16x9 => core::cmp::min(dw * 9 / 16, dh),
-            Aspect::Portrait9x16 => core::cmp::min(dw, dh * 9 / 16),
-            Aspect::Square1x1 => core::cmp::min(dw, dh),
+        // shapes. Cropped, both edges have to fit, so the answer is the
+        // smaller bound; a panel is as big as its first edge to fit (D-240).
+        let bounds = match aspect {
+            Aspect::Landscape16x9 => (dw * 9 / 16, dh),
+            Aspect::Portrait9x16 => (dw, dh * 9 / 16),
+            Aspect::Square1x1 => (dw, dh),
+        };
+        let raw = if self.panel(out, fit).is_some() {
+            bounds.0.max(bounds.1)
+        } else {
+            bounds.0.min(bounds.1)
         };
         let step = match aspect {
             Aspect::Landscape16x9 | Aspect::Portrait9x16 => 18,
@@ -857,9 +1003,17 @@ mod tests {
     fn a_source_smaller_than_the_frame_does_not_fill_it() {
         let out = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
         let real = SourceGeometry::new(1376, 768, 1, 1).unwrap();
-        assert!(!real.fills(&out));
-        assert!(SourceGeometry::new(1920, 1080, 1, 1).unwrap().fills(&out));
-        assert!(SourceGeometry::new(4000, 3000, 1, 1).unwrap().fills(&out));
+        assert!(!real.fills(&out, Fit::Crop));
+        assert!(
+            SourceGeometry::new(1920, 1080, 1, 1)
+                .unwrap()
+                .fills(&out, Fit::Crop)
+        );
+        assert!(
+            SourceGeometry::new(4000, 3000, 1, 1)
+                .unwrap()
+                .fills(&out, Fit::Crop)
+        );
     }
 
     /// Cover-fit needs **both** edges, so a source that is wide enough and
@@ -867,8 +1021,16 @@ mod tests {
     #[test]
     fn one_edge_long_enough_is_not_enough() {
         let out = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
-        assert!(!SourceGeometry::new(4000, 1000, 1, 1).unwrap().fills(&out));
-        assert!(!SourceGeometry::new(1900, 4000, 1, 1).unwrap().fills(&out));
+        assert!(
+            !SourceGeometry::new(4000, 1000, 1, 1)
+                .unwrap()
+                .fills(&out, Fit::Crop)
+        );
+        assert!(
+            !SourceGeometry::new(1900, 4000, 1, 1)
+                .unwrap()
+                .fills(&out, Fit::Crop)
+        );
     }
 
     /// SAR is not decoration: an anamorphic source covers more frame than its
@@ -881,35 +1043,50 @@ mod tests {
         let anamorphic = SourceGeometry::new(1000, 720, 4, 3).unwrap();
         assert_eq!(anamorphic.display_width(), 1333);
         assert_eq!(anamorphic.display_height(), 720);
-        assert!(anamorphic.fills(&out));
-        assert!(!SourceGeometry::new(1000, 720, 1, 1).unwrap().fills(&out));
+        assert!(anamorphic.fills(&out, Fit::Crop));
+        assert!(
+            !SourceGeometry::new(1000, 720, 1, 1)
+                .unwrap()
+                .fills(&out, Fit::Crop)
+        );
     }
 
     /// The number the warning offers has to be a size `OutputSpec` accepts,
     /// or the message tells the operator to type something that is refused.
     #[test]
     fn every_suggested_short_edge_is_a_size_that_renders() {
-        for aspect in Aspect::ALL {
+        for (aspect, fit) in Aspect::ALL
+            .into_iter()
+            .flat_map(|aspect| Fit::ALL.map(|fit| (aspect, fit)))
+        {
             for (w, h) in [
                 (1376, 768),
+                (768, 1376),
+                (1200, 896),
                 (640, 480),
                 (4000, 3000),
                 (1920, 1080),
                 (17, 19),
                 (3, 3),
             ] {
-                let edge = SourceGeometry::new(w, h, 1, 1)
-                    .unwrap()
-                    .native_short_edge(aspect);
-                if edge == 0 {
+                let any = OutputSpec::new(aspect, 1080, 30).unwrap();
+                let source = SourceGeometry::new(w, h, 1, 1).unwrap();
+                let edge = source.native_short_edge(&any, fit);
+                // Past 4K the renderer refuses the size whatever the picture.
+                if edge == 0 || edge > 2160 {
                     continue;
                 }
                 let spec = OutputSpec::new(aspect, edge, 30)
                     .unwrap_or_else(|e| panic!("{aspect:?} {w}x{h} suggested {edge}: {e}"));
                 assert!(
-                    SourceGeometry::new(w, h, 1, 1).unwrap().fills(&spec),
-                    "{aspect:?} {w}x{h} suggested {edge}, which it does not fill"
+                    source.fills(&spec, fit),
+                    "{aspect:?} {fit} {w}x{h} suggested {edge}, which enlarges it"
                 );
+                // And it is the largest: one step up enlarges it.
+                let step = if aspect == Aspect::Square1x1 { 2 } else { 18 };
+                if let Ok(next) = OutputSpec::new(aspect, edge + step, 30) {
+                    assert!(!source.fills(&next, fit), "{aspect:?} {fit} {w}x{h} {edge}");
+                }
             }
         }
     }
@@ -918,9 +1095,15 @@ mod tests {
     #[test]
     fn the_native_size_depends_on_the_shape_it_is_cut_to() {
         let real = SourceGeometry::new(1376, 768, 1, 1).unwrap();
-        assert_eq!(real.native_short_edge(Aspect::Landscape16x9), 756);
-        assert_eq!(real.native_short_edge(Aspect::Portrait9x16), 432);
-        assert_eq!(real.native_short_edge(Aspect::Square1x1), 768);
+        let size =
+            |aspect, fit| real.native_short_edge(&OutputSpec::new(aspect, 1080, 30).unwrap(), fit);
+        assert_eq!(size(Aspect::Landscape16x9, Fit::Crop), 756);
+        assert_eq!(size(Aspect::Portrait9x16, Fit::Crop), 432);
+        assert_eq!(size(Aspect::Square1x1, Fit::Crop), 768);
+        // Whole, it is as wide as the frame: 1376 pixels of it (D-240).
+        assert_eq!(size(Aspect::Landscape16x9, Fit::Blur), 756, "it fills 16:9");
+        assert_eq!(size(Aspect::Portrait9x16, Fit::Blur), 1368);
+        assert_eq!(size(Aspect::Square1x1, Fit::Blur), 1376);
     }
 
     /// A source too small for any legal frame answers 0 rather than a size
@@ -928,7 +1111,154 @@ mod tests {
     #[test]
     fn a_source_smaller_than_the_smallest_legal_frame_suggests_nothing() {
         let tiny = SourceGeometry::new(10, 10, 1, 1).unwrap();
-        assert_eq!(tiny.native_short_edge(Aspect::Landscape16x9), 0);
-        assert_eq!(tiny.native_short_edge(Aspect::Square1x1), 10);
+        let size =
+            |aspect| tiny.native_short_edge(&OutputSpec::new(aspect, 1080, 30).unwrap(), Fit::Crop);
+        assert_eq!(size(Aspect::Landscape16x9), 0);
+        assert_eq!(size(Aspect::Square1x1), 10);
+    }
+
+    /// D-240. A picture is judged against the frame it goes into: every size
+    /// the author's projects hold fills 16:9, and the reference film's two
+    /// panel sizes do not.
+    #[test]
+    fn a_picture_the_frames_shape_is_never_a_panel() {
+        let panel = |w, h, aspect| {
+            SourceGeometry::new(w, h, 1, 1)
+                .unwrap()
+                .panel(&OutputSpec::new(aspect, 1080, 30).unwrap(), Fit::Blur)
+        };
+        for (w, h) in [
+            (1376, 768),
+            (2752, 1536),
+            (1920, 1080),
+            (640, 360),
+            (3840, 2160),
+        ] {
+            assert_eq!(panel(w, h, Aspect::Landscape16x9), None, "{w}x{h}");
+            assert!(panel(w, h, Aspect::Portrait9x16).is_some(), "{w}x{h}");
+            assert_eq!(panel(h, w, Aspect::Portrait9x16), None, "{h}x{w}");
+        }
+        assert_eq!(panel(1500, 1500, Aspect::Square1x1), None);
+        for (w, h) in [
+            (768, 1376),
+            (1200, 896),
+            (1500, 1500),
+            (1600, 1000),
+            (4000, 1000),
+        ] {
+            assert!(panel(w, h, Aspect::Landscape16x9).is_some(), "{w}x{h}");
+        }
+        // The edge of the rule, both sides: 2% off fills, more does not.
+        assert_eq!(panel(1813, 1000, Aspect::Landscape16x9), None, "1.98% wide");
+        assert!(panel(1815, 1000, Aspect::Landscape16x9).is_some(), "2.09%");
+        assert_eq!(panel(1743, 1000, Aspect::Landscape16x9), None, "1.96% tall");
+        assert!(panel(1741, 1000, Aspect::Landscape16x9).is_some(), "2.07%");
+    }
+
+    #[test]
+    fn cropping_makes_no_panels() {
+        let out = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
+        for (w, h) in [(768, 1376), (1376, 768), (5000, 100)] {
+            let source = SourceGeometry::new(w, h, 1, 1).unwrap();
+            assert_eq!(source.panel(&out, Fit::Crop), None);
+        }
+    }
+
+    /// The whole picture is there, at its own shape, centred, inside the
+    /// canvas, on even pixels, and as large as it can be.
+    #[test]
+    fn a_panel_is_the_whole_picture_at_its_own_shape() {
+        for aspect in Aspect::ALL {
+            let out = OutputSpec::new(aspect, 1080, 30).unwrap();
+            for (w, h) in [
+                (768, 1376),
+                (1376, 768),
+                (1200, 896),
+                (896, 1200),
+                (1500, 1500),
+                (800, 12000),
+                (12000, 800),
+                (1999, 1001),
+            ] {
+                let source = SourceGeometry::new(w, h, 1, 1).unwrap();
+                let Some(panel) = source.panel(&out, Fit::Blur) else {
+                    continue;
+                };
+                for (cw, ch) in [
+                    (out.width(), out.height()),
+                    (out.prescale_width(), out.prescale_height()),
+                    (out.width() + 38, out.height() + 22),
+                ] {
+                    let (x, y, pw, ph) = panel.pixels(cw, ch);
+                    assert!(
+                        [x, y, pw, ph].iter().all(|v| v % 2 == 0),
+                        "{x} {y} {pw} {ph}"
+                    );
+                    assert!(x + pw <= cw && y + ph <= ch);
+                    assert!(pw == cw || ph == ch, "{w}x{h} in {cw}x{ch}: {pw}x{ph}");
+                    assert!((cw - pw - 2 * x) <= 2 && (ch - ph - 2 * y) <= 2, "centred");
+                    let want = f64::from(w) / f64::from(h) * f64::from(ch) / f64::from(cw);
+                    let got = f64::from(pw) / f64::from(cw) / (f64::from(ph) / f64::from(ch));
+                    let off = (f64::from(pw) - f64::from(cw) * want.min(1.0)).abs();
+                    assert!(
+                        off <= 1.0 || (got / want - 1.0).abs() < 0.02,
+                        "{w}x{h}: {got} {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Square pixels first: 720x576 at 16:15 is shown 768 wide, which is 4:3.
+    #[test]
+    fn an_anamorphic_panel_keeps_the_shape_it_is_shown_at() {
+        let out = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
+        let panel = SourceGeometry::new(720, 576, 16, 15)
+            .unwrap()
+            .panel(&out, Fit::Blur)
+            .expect("4:3 is not 16:9");
+        assert!(
+            (panel.width - 0.75).abs() < 1e-9 && panel.height == 1.0,
+            "{panel:?}"
+        );
+        // And one whose pixels make it 16:9 fills the frame.
+        let wide = SourceGeometry::new(1440, 1080, 4, 3).unwrap();
+        assert_eq!(wide.panel(&out, Fit::Blur), None);
+    }
+
+    #[test]
+    fn a_point_of_the_picture_is_found_on_the_canvas() {
+        let panel = Panel {
+            width: 0.3,
+            height: 1.0,
+        };
+        assert_eq!(panel.on_canvas((0.5, 0.5)), (0.5, 0.5));
+        let (x, y) = panel.on_canvas((1.0, 0.2));
+        assert!((x - 0.65).abs() < 1e-12 && (y - 0.2).abs() < 1e-12);
+    }
+
+    /// F-13 with D-240: 768x1376 is drawn 602 wide in a 1080p frame, which is
+    /// smaller than it is. Told by the crop's rule it was "enlarged".
+    #[test]
+    fn a_panel_with_pixels_to_spare_is_not_called_too_small() {
+        let out = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
+        let tall = SourceGeometry::new(768, 1376, 1, 1).unwrap();
+        assert!(tall.fills(&out, Fit::Blur));
+        assert!(!tall.fills(&out, Fit::Crop));
+        assert!(
+            !SourceGeometry::new(500, 900, 1, 1)
+                .unwrap()
+                .fills(&out, Fit::Blur)
+        );
+    }
+
+    #[test]
+    fn a_fit_round_trips_through_its_name() {
+        for fit in Fit::ALL {
+            assert_eq!(Fit::parse(fit.as_str()), Some(fit));
+        }
+        assert_eq!(Fit::parse(" Blur "), Some(Fit::Blur));
+        assert_eq!(Fit::parse("blurred"), None);
+        assert_eq!(Fit::default(), Fit::Blur);
     }
 }

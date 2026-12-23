@@ -22,7 +22,9 @@ use spoonstill_core::captions::{Highlight, SubtitleSpec, drawn_words};
 use spoonstill_core::diagnostics::{Diagnostics, Event};
 use spoonstill_core::motion::final_frame_filter;
 use spoonstill_core::transition::{Transition, held_frame};
-use spoonstill_core::{MotionSpec, OutputSpec, SAMPLE_RATE, SourceGeometry, build_filter, timing};
+use spoonstill_core::{
+    Fit, MotionSpec, OutputSpec, SAMPLE_RATE, SourceGeometry, build_filter, timing,
+};
 
 use crate::atomic::{ensure_parent, move_into_place, partial_path};
 use crate::caption;
@@ -86,6 +88,9 @@ pub struct SceneRequest {
     pub out: PathBuf,
     /// Output geometry and frame rate.
     pub output: OutputSpec,
+    /// What a still that is not the output's shape becomes (D-240): this
+    /// scene's, and the outgoing one a transition starts from.
+    pub fit: Fit,
     /// The move. `None` means derive it deterministically (D-035).
     pub motion: Option<MotionSpec>,
     /// Stable project identity, part of the motion seed.
@@ -156,6 +161,7 @@ impl SceneRequest {
             audio,
             out,
             output,
+            fit: Fit::default(),
             motion: None,
             project_id: "single-scene".to_string(),
             scene_index: 0,
@@ -665,7 +671,9 @@ fn render_scene_inner(
     //    with the same bounded timeout.
     let source = match request.source_geometry {
         Some(geometry) => geometry,
-        None => probe::probe(tools, &request.image, DEFAULT_PROBE_TIMEOUT)?.source_geometry()?,
+        None => {
+            probe::probe_still(tools, &request.image, DEFAULT_PROBE_TIMEOUT)?.source_geometry()?
+        }
     };
 
     let narration = match request.narration_duration {
@@ -707,6 +715,7 @@ fn render_scene_inner(
                 &request.image,
                 source,
                 request.output,
+                request.fit,
                 motion,
                 shot,
                 living,
@@ -728,7 +737,7 @@ fn render_scene_inner(
     let filter = if drawer.is_some() {
         spoonstill_core::motion::drawn_frames_filter(request.output, "c")
     } else {
-        build_filter(source, request.output, motion, frames)
+        build_filter(source, request.output, request.fit, motion, frames)
     };
     let expected = SegmentProfile::for_output(request.output);
 
@@ -897,6 +906,7 @@ fn held_living_frame(
         &previous.image,
         previous.geometry,
         request.output,
+        request.fit,
         previous.motion,
         shot,
         living,
@@ -944,7 +954,7 @@ fn transition_graph<'a>(
         let last = if drawn {
             spoonstill_core::motion::drawn_frames_filter(output, "h")
         } else {
-            final_frame_filter(shot.geometry, output, shot.motion)
+            final_frame_filter(shot.geometry, output, request.fit, shot.motion)
         };
         held_frame(2, &last, transition.frames, output.fps(), "old")
     });

@@ -40,6 +40,9 @@
 //! drops the service from the first request should not wait half an hour to
 //! be told so.
 //!
+//! **What a count leaves is to ask fewer times (D-241):** a render sends eight
+//! neighbouring lines in one request. The pace is the same for those.
+//!
 //! The arithmetic is [`Schedule`], which takes the clock as an argument so it
 //! is tested without sleeping. [`Gate`] is the blocking shell around it.
 

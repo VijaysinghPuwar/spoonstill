@@ -34,7 +34,7 @@ mod common;
 
 use std::time::Duration;
 
-use spoonstill_core::{Aspect, OutputSpec};
+use spoonstill_core::{Aspect, Fit, OutputSpec};
 use spoonstill_media::scene::{Cancel, SceneRequest, render_scene};
 use spoonstill_media::{SegmentProfile, assert_matches_profile, probe_counting_frames};
 
@@ -98,8 +98,20 @@ fn cases() -> Vec<Case> {
 
 #[test]
 fn motion_matrix() {
+    matrix(Fit::Crop, "motion-matrix");
+}
+
+/// The same promises of a still that is not the output's shape and is shown
+/// whole on a blurred background (D-240). Most of the matrix is one: the
+/// others are drawn by the chain above.
+#[test]
+fn motion_matrix_on_a_blurred_background() {
+    matrix(Fit::Blur, "motion-matrix-blur");
+}
+
+fn matrix(fit: Fit, name: &str) {
     let tools = common::tools();
-    let root = common::out_dir("motion-matrix");
+    let root = common::out_dir(name);
     let cases = cases();
 
     println!(
@@ -152,6 +164,7 @@ fn motion_matrix() {
         );
 
         let mut request = SceneRequest::new(image, audio, out.clone(), output);
+        request.fit = fit;
         request.project_id = "motion-matrix".to_string();
         request.scene_index = index as u32;
         // The matrix is about geometry, not encoder tuning; a faster preset
@@ -212,7 +225,7 @@ fn motion_matrix() {
             common::border_luma_minima(&out, output.width(), output.height(), &probe_frames);
         for (frame, minimum) in probe_frames.iter().zip(&minima) {
             assert!(
-                *minimum > 0,
+                *minimum > common::VIDEO_BLACK,
                 "{label}: frame {frame} has a black border (min luma {minimum}). \
                  Cover-fit into the prescale canvas happens before zoompan \
                  precisely so this cannot occur (D-034)."
@@ -224,10 +237,10 @@ fn motion_matrix() {
 /// The probe used above must be capable of failing.
 ///
 /// `ffmpeg-findings.md` §8b's lesson, applied to a probe rather than a fixture:
-/// a check that encodes a hazard must assert that it still encodes it. A
-/// border probe that always returned a positive number would make every
-/// black-edge assertion in `motion_matrix` vacuous, and nothing else in the
-/// suite would notice.
+/// a check that encodes a hazard must assert that it still encodes it. This one
+/// did not: its letterbox was full-range, where black is 0, and every segment
+/// is limited-range, where it is 16 — so the matrix asked for more than 0 and
+/// passed on frames with a black border (D-240).
 #[test]
 fn the_black_edge_probe_catches_a_real_letterbox() {
     use spoonstill_media::command::FfmpegCommand;
@@ -243,7 +256,7 @@ fn the_black_edge_probe_catches_a_real_letterbox() {
         .input(&common::still(4000, 3000))
         .arg("-vf")
         .arg(
-            "scale=360:640:force_original_aspect_ratio=decrease,\
+            "scale=360:640:force_original_aspect_ratio=decrease:out_range=tv,\
              pad=360:640:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p",
         )
         // One frame: a still with no `-loop` emits exactly one, whatever
@@ -268,10 +281,10 @@ fn the_black_edge_probe_catches_a_real_letterbox() {
 
     let minima = common::border_luma_minima(&letterboxed, 360, 640, &[0]);
     assert!(
-        minima.contains(&0),
+        minima.iter().all(|m| *m > 0 && *m <= common::VIDEO_BLACK),
         "the black-edge probe reported {minima:?} on a deliberately letterboxed \
-         file. It must read 0 there, or every black-edge assertion in this file \
-         is vacuous."
+         file. It must read video black there, or every black-edge assertion in \
+         this file is vacuous."
     );
 }
 
@@ -287,12 +300,13 @@ fn the_production_recipe_at_1080p_is_frame_exact() {
     let out = dir.join("segment.mp4");
 
     let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
-    let request = SceneRequest::new(
+    let mut request = SceneRequest::new(
         common::still(4000, 3000),
         common::narration(3.717),
         out.clone(),
         output,
     );
+    request.fit = Fit::Crop;
 
     let rendered = render_scene(
         &tools,

@@ -560,6 +560,14 @@
               Size
               <select id="out-size" class="select"></select>
             </label>
+            <!-- D-240. Only a picture that is not the chosen shape is touched. -->
+            <label class="field">
+              Pictures of another shape
+              <select id="out-fit" class="select">
+                <option value="blur">Blurred background — the whole picture shows</option>
+                <option value="crop">Crop to fill — what does not fit is cut off</option>
+              </select>
+            </label>
             <div class="resolved-path">
               <span class="k">Renders at</span>
               <span class="v mono" id="out-dimensions">—</span>

@@ -171,7 +171,7 @@ struct ProjectView {
     output_path: String,
     geometry: String,
     /// The project's own aspect, as `16:9` — the shape chooser opens on it,
-    /// and the scenes grid crops its thumbnails to it.
+    /// and the scenes grid draws its thumbnails in it.
     ///
     /// Sent rather than derived from `geometry`: the grid used to decide
     /// "portrait" by testing whether that string started with `1080x1920`,
@@ -194,6 +194,9 @@ struct ProjectView {
     subtitle_file: bool,
     /// Which camera it names (D-220): `classic` or `recap`.
     camera: String,
+    /// What it makes of a picture that is not its shape (D-240): `blur` or
+    /// `crop`.
+    fit: String,
     scenes: Vec<SceneView>,
     /// Scenes waiting for a picture, in film order (D-193).
     waiting: Vec<WaitingView>,
@@ -1243,6 +1246,7 @@ async fn validate_project_inner(
             subtitle_placement: project.settings.subtitle_placement.as_str().to_owned(),
             subtitle_file: project.settings.subtitle_file,
             camera: project.settings.camera.as_str().to_owned(),
+            fit: project.settings.fit.as_str().to_owned(),
             found: {
                 // A scene "has" text when it is spoken or recorded, and a
                 // recording only when recorded: lines can be replaced by the
@@ -2227,6 +2231,10 @@ struct RenderRequest {
     aspect: Option<String>,
     /// The same, for the size: a name (`4k`) or a short edge in pixels.
     resolution: Option<String>,
+    /// What a picture that is not that shape becomes (D-240). `None` leaves
+    /// the project's own.
+    #[serde(default)]
+    fit: Option<String>,
     /// Speak with this provider, for this run only — the Voice screen's
     /// "Online" or "On this computer" (D-220). `None` leaves the project's own.
     provider: Option<String>,
@@ -2425,6 +2433,7 @@ async fn render_project_inner(
         subtitle_file,
         aspect,
         resolution,
+        fit,
         provider,
         camera,
         living,
@@ -2438,6 +2447,13 @@ async fn render_project_inner(
         Some(name) => Some(
             spoonstill_core::Camera::parse(&name)
                 .ok_or_else(|| format!("{name:?} is not a camera. It is classic or recap."))?,
+        ),
+    };
+    let fit = match fit.filter(|f| !f.is_empty()) {
+        None => None,
+        Some(name) => Some(
+            spoonstill_core::Fit::parse(&name)
+                .ok_or_else(|| format!("{name:?} is not a fit. It is blur or crop."))?,
         ),
     };
     let provider = provider.filter(|p| !p.is_empty());
@@ -2513,6 +2529,7 @@ async fn render_project_inner(
                 provider,
                 camera,
                 living,
+                fit,
                 voice_speed: voice_speed.filter(|s| s.is_finite() && (*s - 1.0).abs() > 1e-9),
                 out,
                 subtitles,

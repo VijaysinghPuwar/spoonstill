@@ -10,6 +10,7 @@
 
 #![warn(missing_docs)]
 
+mod ahead;
 pub mod arrange;
 pub mod audio;
 pub mod capacity;

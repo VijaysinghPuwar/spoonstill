@@ -40,7 +40,7 @@ use spoonstill_core::project::{
     AudioSource, Problem, ProblemKind, SceneSpec, Validation, validate_drafts,
 };
 use spoonstill_core::remedy::Remedy;
-use spoonstill_core::{OutputSpec, SourceGeometry};
+use spoonstill_core::{Fit, OutputSpec, SourceGeometry};
 use spoonstill_media::scene::Cancel;
 
 use crate::pool;
@@ -162,7 +162,11 @@ impl MediaCheck for ProbeCheck {
         // argv and a `[mp3 @ 0x…]` line — a traceback, in a list where the
         // photograph beside it got *"the image is unreadable or truncated"*.
         // One problem list, one standard.
-        let probed = probe(&self.tools, path, self.timeout).map_err(|e| {
+        let looked = match role {
+            Role::Image => probe::probe_still(&self.tools, path, self.timeout),
+            Role::Audio => probe(&self.tools, path, self.timeout),
+        };
+        let probed = looked.map_err(|e| {
             let mut message = unreadable(role, &e);
             // Indented, so the evidence reads as a continuation of the sentence
             // rather than as a second problem starting at the margin.
@@ -531,7 +535,7 @@ pub fn load(root: &Path, media: &dyn MediaCheck, cancel: &Cancel) -> Result<Proj
         problems.extend(unlisted_images(&root, &rows.drafts, &files));
     }
 
-    if let Some(kind) = undersized_sources(&resolved, &settings.output_spec) {
+    if let Some(kind) = undersized_sources(&resolved, &settings.output_spec, settings.fit) {
         problems.push(Problem::in_project(kind));
     }
 
@@ -717,7 +721,8 @@ fn resolve_file(
 ///
 /// Cover-fit (D-034) scales a still until it fills the frame, so a still that
 /// is smaller in either axis is enlarged — and then the Ken Burns zoom samples
-/// a sub-region and enlarges it further. That is a legitimate trade and not a
+/// a sub-region and enlarges it further. One shown whole on a blurred
+/// background (D-240) is enlarged only when it is smaller in both. That is a legitimate trade and not a
 /// mistake, so it is a warning; what was wrong before this was the silence.
 /// 699 of the author's 741 real scenes are 1376x768 into a 1920x1080 frame and
 /// `still validate` reported "no problems" for every one of them.
@@ -731,7 +736,11 @@ fn resolve_file(
 /// Scenes with no measured geometry — `--no-probe` — are not counted, because
 /// nothing was looked at.
 #[must_use]
-pub fn undersized_sources(scenes: &[ResolvedScene], out: &OutputSpec) -> Option<ProblemKind> {
+pub fn undersized_sources(
+    scenes: &[ResolvedScene],
+    out: &OutputSpec,
+    fit: Fit,
+) -> Option<ProblemKind> {
     let measured: Vec<(&ResolvedScene, SourceGeometry)> = scenes
         .iter()
         .filter_map(|scene| scene.geometry.map(|g| (scene, g)))
@@ -740,10 +749,9 @@ pub fn undersized_sources(scenes: &[ResolvedScene], out: &OutputSpec) -> Option<
         return None;
     }
 
-    let aspect = out.aspect();
     let undersized: Vec<(&ResolvedScene, SourceGeometry)> = measured
         .iter()
-        .filter(|(_, g)| !g.fills(out))
+        .filter(|(_, g)| !g.fills(out, fit))
         .copied()
         .collect();
     if undersized.is_empty() {
@@ -754,14 +762,14 @@ pub fn undersized_sources(scenes: &[ResolvedScene], out: &OutputSpec) -> Option<
     // the message does not change between two runs over the same folder.
     let (worst, geometry) = undersized
         .iter()
-        .min_by_key(|(_, g)| g.native_short_edge(aspect))
+        .min_by_key(|(_, g)| g.native_short_edge(out, fit))
         .copied()?;
 
     // The largest size that fits **every** still, not just the worst one: a
     // suggestion that still enlarges some other scene is a second run.
     let native = measured
         .iter()
-        .map(|(_, g)| g.native_short_edge(aspect))
+        .map(|(_, g)| g.native_short_edge(out, fit))
         .min()
         .unwrap_or(0);
 

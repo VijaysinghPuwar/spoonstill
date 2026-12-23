@@ -51,7 +51,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use spoonstill_core::diagnostics::Diagnostics;
+use spoonstill_core::diagnostics::{Diagnostics, Event};
 use spoonstill_core::hash::{Fnv1a, fnv1a_fields};
 use spoonstill_core::project::MAX_SCENE_SECONDS;
 use spoonstill_core::{AudioSource, SAMPLE_RATE, STATE_DIR};
@@ -59,6 +59,8 @@ use spoonstill_media::audio::{self, NORMALIZED_EXT, NORMALIZED_PROFILE, Shape, T
 use spoonstill_media::scene::Cancel;
 use spoonstill_media::{MediaError, Tools};
 use spoonstill_tts::TtsError;
+
+use crate::ahead::{Ahead, Line};
 
 /// Where normalized audio lives, under [`STATE_DIR`], one path component per
 /// entry (D-188).
@@ -254,6 +256,7 @@ impl From<MediaError> for AudioError {
 pub struct AudioCache {
     directory: PathBuf,
     measured: Arc<Measured>,
+    ahead: Arc<Ahead>,
 }
 
 impl AudioCache {
@@ -265,6 +268,36 @@ impl AudioCache {
                 .iter()
                 .fold(root.join(STATE_DIR), |path, part| path.join(part)),
             measured: Arc::default(),
+            ahead: Arc::default(),
+        }
+    }
+
+    /// The same cache, told every narration this render will want in film
+    /// order, so that lines beside each other can share a request (D-241).
+    #[must_use]
+    pub fn expecting<'a>(self, sources: impl IntoIterator<Item = &'a AudioSource>) -> Self {
+        let lines = sources.into_iter().filter_map(|source| {
+            let AudioSource::Tts {
+                text,
+                provider,
+                voice,
+                settings,
+            } = source
+            else {
+                return None;
+            };
+            Some(Line {
+                key: speech_key(source)?,
+                text: text.clone(),
+                provider: provider.0.clone(),
+                voice: voice.0.clone(),
+                settings: settings.sorted().values,
+            })
+        });
+        let ahead = Ahead::of(lines, |key| self.spoken_path(key).exists());
+        AudioCache {
+            ahead: Arc::new(ahead),
+            ..self
         }
     }
 
@@ -696,35 +729,9 @@ pub fn resolve(
         } => {
             let spoken = cache.spoken_path(speech);
             if !spoken.exists() {
-                // The provider is found before anything is written: a project
-                // that names one this build does not have must say so, not
-                // create a cache directory first (D-002).
-                let engine = spoonstill_tts::provider(provider)?;
-                std::fs::create_dir_all(cache.directory()).map_err(|source| AudioError::Io {
-                    path: cache.directory().to_path_buf(),
-                    source,
-                })?;
-                let request = spoonstill_tts::Request {
-                    text,
-                    voice,
-                    settings: &settings.values,
-                };
-                let said = engine.speak(&request, &spoken, cancel)?;
-                log.record(
-                    &spoonstill_core::diagnostics::Event::info("tts", "spoke one line")
-                        .with("provider", provider)
-                        // The voice that spoke, not the one asked for: D-086
-                        // already ruled that `default` is not a voice, and the
-                        // log was the last surface still saying it (D-151).
-                        .with("voice", said.voice.clone())
-                        .with("bytes", said.bytes.to_string())
-                        // How many requests the line took (D-215): the only
-                        // trace of a service that answered on the fourth try.
-                        .with("attempts", said.attempts.to_string())
-                        // The command, not the words: the script is the
-                        // operator's content and never enters a bundle (D-016).
-                        .with("command", said.how),
-                );
+                say(
+                    cache, tools, speech, text, provider, voice, &settings, cancel, log,
+                )?;
             }
             audio::normalize(tools, &spoken, &path, &Shape::spoken(policy.trim), log)?
         }
@@ -736,6 +743,86 @@ pub fn resolve(
         .measured
         .remember(kind, key, &made.path, made.duration);
     finish(kind, key, made.path, made.duration, false)
+}
+
+/// Put line `speech` in the cache: in one request with its neighbours when the
+/// render said what they are and the provider can (D-241), else alone.
+#[allow(clippy::too_many_arguments)]
+fn say(
+    cache: &AudioCache,
+    tools: &Tools,
+    speech: u64,
+    text: &str,
+    provider: &str,
+    voice: &str,
+    settings: &spoonstill_core::project::TtsSettings,
+    cancel: &Cancel,
+    log: &dyn Diagnostics,
+) -> Result<(), AudioError> {
+    // The provider is found before anything is written: a project that names
+    // one this build does not have must say so, not create a cache directory
+    // first (D-002).
+    let engine = spoonstill_tts::provider(provider)?;
+    std::fs::create_dir_all(cache.directory()).map_err(|source| AudioError::Io {
+        path: cache.directory().to_path_buf(),
+        source,
+    })?;
+
+    let path = |key| cache.spoken_path(key);
+    let there = |key| path(key).exists();
+    // Held to the end of this function: nobody else asks for the line.
+    let _alone = loop {
+        let Some(claim) = cache.ahead.claim(speech, &*engine, there, cancel) else {
+            // Spoken in some shared request, or the run was stopped.
+            return if there(speech) {
+                Ok(())
+            } else {
+                Err(AudioError::Cancelled)
+            };
+        };
+        let lines = claim.shared();
+        if lines == 0 {
+            break claim;
+        }
+        let event = match claim.speak(&*engine, path, tools.ffmpeg(), cancel) {
+            Ok(said) => Event::info("tts", "spoke lines in one request")
+                .with("provider", provider)
+                .with("lines", lines.to_string())
+                .with("voice", said.voice)
+                .with("bytes", said.bytes.to_string())
+                .with("attempts", said.attempts.to_string())
+                .with("command", said.how),
+            Err(_) if cancel.is_requested() => return Err(AudioError::Cancelled),
+            Err(error) => Event::info("tts", "lines not spoken in one request")
+                .with("provider", provider)
+                .with("lines", lines.to_string())
+                .with("detail", error.to_string()),
+        };
+        log.record(&event);
+    };
+
+    let request = spoonstill_tts::Request {
+        text,
+        voice,
+        settings: &settings.values,
+    };
+    let said = engine.speak(&request, &path(speech), cancel)?;
+    log.record(
+        &Event::info("tts", "spoke one line")
+            .with("provider", provider)
+            // The voice that spoke, not the one asked for: D-086 already ruled
+            // that `default` is not a voice, and the log was the last surface
+            // still saying it (D-151).
+            .with("voice", said.voice.clone())
+            .with("bytes", said.bytes.to_string())
+            // How many requests the line took (D-215): the only trace of a
+            // service that answered on the fourth try.
+            .with("attempts", said.attempts.to_string())
+            // The command, not the words: the script is the operator's content
+            // and never enters a bundle (D-016).
+            .with("command", said.how),
+    );
+    Ok(())
 }
 
 /// What resolving this source will take, once the cache has been asked.
@@ -1236,6 +1323,7 @@ mod tests {
         let cache = AudioCache {
             directory: dir.clone(),
             measured: Arc::default(),
+            ahead: Arc::default(),
         };
         let spoken = cache.spoken_path(0x0123_4567_89ab_cdef);
         let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();

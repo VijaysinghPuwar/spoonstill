@@ -333,12 +333,15 @@ pub fn copy_to(source: &Path, dir: &Path, name: &str) -> PathBuf {
     target
 }
 
+/// The most a black border can read, with the encoder's own rounding.
+pub const VIDEO_BLACK: u32 = 18;
+
 /// Minimum luma across all four 4-pixel borders, for each requested frame.
 ///
-/// A black edge — the D-034 failure — reads as 0 here. Verified non-vacuous by
-/// `the_black_edge_probe_catches_a_real_letterbox` in `motion_matrix.rs`: a
-/// deliberately letterboxed frame reports 0, a cover-fit one reports in the
-/// thirties.
+/// A black edge — the D-034 failure — reads as 16 here, not 0: a segment is
+/// limited-range video. [`VIDEO_BLACK`] is the line. Verified non-vacuous by
+/// `the_black_edge_probe_catches_a_real_letterbox` in `motion_matrix.rs`; the
+/// darkest border of a sound render in that matrix reads 22.
 ///
 /// All four borders are checked in a single decode: each is cropped, scaled to
 /// a common size with nearest-neighbour so no interpolation can blend a thin

@@ -17,7 +17,13 @@
 //! Forge's `plan_camera` does.
 
 use crate::bubble::SceneEnergy;
+use crate::geometry::Panel;
 use crate::hash::fnv1a_fields;
+
+/// The closest a planned move goes to a panel (D-240): film-maker's
+/// `GENTLE_ZOOM`. Only the reveal, which opens at 1.28, is held back by it. A
+/// punch on the cut still adds its own on top while it lasts.
+pub const PANEL_CLOSEST: f64 = 1.25;
 
 /// One key of a move.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,6 +138,10 @@ pub struct ShotInput {
     pub bubble: Option<(f64, f64)>,
     /// Combined visual + spoken energy of the scene.
     pub energy: SceneEnergy,
+    /// Where the picture is on the canvas, when it does not fill it (D-240).
+    /// The points and the bubble are places in the picture; the keys planned
+    /// from them are places on the canvas.
+    pub panel: Option<Panel>,
     /// A stable seed for the scene.
     pub seed: u64,
 }
@@ -238,19 +248,22 @@ fn plan_one(scene: &ShotInput, previous: Option<ShotKind>) -> Shot {
     // comes from the first point, which is the character more often than
     // not. The other moves stay Recap Forge's, so a chapter where nearly
     // every picture has a bubble keeps the reference's variety.
+    let on_canvas = |at| scene.panel.map_or(at, |panel| panel.on_canvas(at));
+    let points = scene.points.map(on_canvas);
     let to_bubble = scene
         .bubble
+        .map(on_canvas)
         .filter(|_| matches!(kind, ShotKind::Push | ShotKind::Travel));
     let (f, g) = match to_bubble {
-        Some(bubble) => (bubble, scene.points[0]),
-        None => (scene.points[0], scene.points[1]),
+        Some(bubble) => (bubble, points[0]),
+        None => (points[0], points[1]),
     };
 
     let zr = 0.08 + 0.06 * rng.next();
     let key = |t: f64, z: f64, cx: f64, cy: f64| Key { t, z, cx, cy };
     let two = |a: Key, b: Key| [a, b, b];
     let mut ease = Ease::InOutSine;
-    let (keys, count) = match kind {
+    let (mut keys, count) = match kind {
         ShotKind::Push => {
             if scene.energy == SceneEnergy::Impact {
                 ease = Ease::OutCubic;
@@ -346,6 +359,11 @@ fn plan_one(scene: &ShotInput, previous: Option<ShotKind>) -> Shot {
             )
         }
     };
+    if scene.panel.is_some() {
+        for key in &mut keys {
+            key.z = key.z.min(PANEL_CLOSEST);
+        }
+    }
     Shot {
         kind,
         keys,
@@ -381,8 +399,61 @@ mod tests {
             points: [(0.71, 0.45), (0.31, 0.43)],
             bubble,
             energy: SceneEnergy::Normal,
+            panel: None,
             seed,
         }
+    }
+
+    /// D-240. A panel gets the move it would have had, aimed at the same
+    /// place in the picture, which is another place on the canvas.
+    #[test]
+    fn a_panels_shot_is_aimed_at_the_panel_and_never_too_close() {
+        let panel = Panel {
+            width: 0.314,
+            height: 1.0,
+        };
+        let bubble = Some((0.9, 0.2));
+        for seconds in [2.0, 4.0, 7.0] {
+            let scenes: Vec<ShotInput> = (0..300).map(|i| input(i, seconds, bubble)).collect();
+            let as_panels: Vec<ShotInput> = scenes
+                .iter()
+                .map(|scene| ShotInput {
+                    panel: Some(panel),
+                    ..*scene
+                })
+                .collect();
+            for (full, shot) in plan(&scenes).iter().zip(plan(&as_panels)) {
+                assert_eq!((full.kind, full.bubble), (shot.kind, shot.bubble));
+                for (a, b) in full.keys().iter().zip(shot.keys()) {
+                    assert!((b.z - a.z.min(PANEL_CLOSEST)).abs() < 1e-12);
+                }
+                let (was, now) = (full.last(), shot.last());
+                if shot.bubble && shot.kind == ShotKind::Travel {
+                    assert_eq!((was.cx, was.cy), (0.9, 0.2));
+                    assert!((now.cx - 0.6256).abs() < 1e-9, "{now:?}");
+                    assert!((now.cy - 0.2).abs() < 1e-9, "{now:?}");
+                }
+                if shot.kind == ShotKind::Push {
+                    // Looking at the panel, not at the blur beside it.
+                    assert!((0.343..=0.657).contains(&now.cx), "{now:?}");
+                }
+            }
+        }
+        let reveals = |panel| {
+            let scenes: Vec<ShotInput> = (0..300)
+                .map(|i| ShotInput {
+                    panel,
+                    ..input(i, 7.0, None)
+                })
+                .collect();
+            let shots = plan(&scenes);
+            shots
+                .iter()
+                .flat_map(|s| s.keys().to_vec())
+                .fold(0.0, |z: f64, k| z.max(k.z))
+        };
+        assert!((reveals(None) - 1.30).abs() < 1e-9);
+        assert_eq!(reveals(Some(panel)), PANEL_CLOSEST);
     }
 
     #[test]

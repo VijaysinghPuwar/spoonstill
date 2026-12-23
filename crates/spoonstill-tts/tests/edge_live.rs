@@ -21,6 +21,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use spoonstill_media::Tools;
 use spoonstill_tts::edge::{DEFAULT_VOICE, Edge};
 use spoonstill_tts::{Availability, Cancel, Provider, Request, TtsError};
 
@@ -391,4 +392,71 @@ fn eight_lines_spoken_at_once_do_not_collide() {
     left.sort();
     assert_eq!(left.len(), 8, "eight files, no temporaries: {left:?}");
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// D-241 rests on what the service does between two paragraphs, so this asks it:
+/// a voice whose pauses are digital silence, one whose pauses are room noise,
+/// the default voice, and Hindi. One request each.
+#[test]
+#[ignore = "talks to Microsoft; run with `make tts-live`"]
+fn lines_sharing_a_request_still_come_apart() {
+    const ENGLISH: [&str; 4] = [
+        "He looked at the gate.",
+        "\"Are you coming?\" she asked.",
+        "Nobody answered, and the lights went out",
+        "Run!",
+    ];
+    const HINDI: [&str; 4] = [
+        "वह धीरे से दरवाज़े की ओर बढ़ा।",
+        "\"तुम कौन हो?\" उसने पूछा।",
+        "किसी ने जवाब नहीं दिया।",
+        "भागो!",
+    ];
+    let Some(edge) = installed() else { return };
+    let tools = Tools::from_env();
+    for (voice, said) in [
+        ("en-US-GuyNeural", ENGLISH),
+        ("en-US-AvaNeural", ENGLISH),
+        (DEFAULT_VOICE, ENGLISH),
+        ("hi-IN-MadhurNeural", HINDI),
+    ] {
+        let directory = scratch(&format!("together-{voice}"));
+        let paths: Vec<PathBuf> = (0..said.len())
+            .map(|n| directory.join(format!("line-{n}.mp3")))
+            .collect();
+        let lines: Vec<(Request<'_>, &Path)> = said
+            .iter()
+            .zip(&paths)
+            .map(|(text, path)| {
+                let request = Request {
+                    text,
+                    voice,
+                    settings: &[],
+                };
+                (request, path.as_path())
+            })
+            .collect();
+        assert_eq!(
+            edge.fit_together(&lines.iter().map(|(line, _)| *line).collect::<Vec<_>>()),
+            said.len()
+        );
+        edge.speak_together(&lines, tools.ffmpeg(), &Cancel::new())
+            .unwrap_or_else(|error| panic!("{voice}: {error}"));
+        let seconds: Vec<f64> = paths
+            .iter()
+            .map(|path| {
+                let bytes = std::fs::metadata(path).expect("every line is there").len();
+                f64::from(u32::try_from(bytes).expect("a short line")) / 6000.0
+            })
+            .collect();
+        eprintln!("{voice}: {seconds:?}");
+        // One word is the shortest of them, and nothing swallowed a neighbour.
+        assert!(
+            seconds.iter().all(|s| (0.4..5.0).contains(s)),
+            "{seconds:?}"
+        );
+        assert!(seconds[..3].iter().all(|s| *s > seconds[3]), "{seconds:?}");
+        assert_eq!(leftovers(&directory).len(), said.len());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

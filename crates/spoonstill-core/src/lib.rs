@@ -38,7 +38,7 @@ pub mod transition;
 pub use captions::{Cue, Placement, Rgba, SubtitleSpec, SubtitleTheme, ThemeStyle, Weight};
 pub use diagnostics::{Diagnostics, Event, Severity};
 pub use geometry::{
-    Aspect, GeometryError, OutputSpec, PRESCALE_FACTOR, Resolution, SourceGeometry,
+    Aspect, Fit, GeometryError, OutputSpec, PRESCALE_FACTOR, Panel, Resolution, SourceGeometry,
 };
 pub use motion::{Anchor, Camera, MotionKind, MotionSeed, MotionSpec, build_filter};
 pub use path_safety::{PathError, RealPath, resolve_within};

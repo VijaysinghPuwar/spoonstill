@@ -17,6 +17,10 @@
 //! format=yuv420p
 //! ```
 //!
+//! A picture that is not the frame's shape is first drawn whole on a blurred
+//! copy of itself, at the size of the crop (D-240); from `zoompan` on the chain
+//! is the same.
+//!
 //! Why each position is fixed:
 //!
 //! - **Cover-fit before `zoompan`** (D-034). The prescale canvas is already at
@@ -33,7 +37,7 @@
 //!   the way into the encoder, which then reports `yuvj420p`. Two segments from
 //!   differently-ranged sources concat with exit 0 and different colour.
 
-use crate::geometry::{OutputSpec, SourceGeometry};
+use crate::geometry::{Aspect, Fit, OutputSpec, SourceGeometry};
 use crate::hash::fnv1a_fields;
 use crate::shot::{Ease, Key, Shot};
 use core::fmt;
@@ -47,6 +51,10 @@ const COLOUR: &str = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:c
 
 /// Recap Forge's grade (D-224), as FFmpeg's `eq`.
 const GRADE: &str = "eq=saturation=1.10:contrast=1.07:brightness=0.008";
+
+/// How much of its light a panel's backdrop keeps (D-240): film-maker's default,
+/// 45% darker. Measured in the reference film at 0.54.
+const BACKDROP: f64 = 0.55;
 
 /// Recap Forge's `make_vignette` at the reference's 0.2 (D-224), as an FFmpeg
 /// expression in a picture's `X`, `Y`, `W` and `H`: 1 within 45% of the way
@@ -576,38 +584,42 @@ fn expr_num(value: f64) -> String {
 pub fn build_filter(
     source: SourceGeometry,
     output: OutputSpec,
+    fit: Fit,
     motion: MotionSpec,
     frames: u32,
 ) -> String {
     let frames = frames.max(1);
+    let anchor = anchor_on_canvas(source, output, fit, motion);
     let expressions = match motion.camera {
         Camera::Classic => {
             let p = progress_expr(frames);
             (
                 zoom_expr(motion, &p),
-                axis_expr(Axis::X, motion, &p),
-                axis_expr(Axis::Y, motion, &p),
+                axis_expr(Axis::X, motion, anchor, &p),
+                axis_expr(Axis::Y, motion, anchor, &p),
             )
         }
-        Camera::Recap => recap_exprs(motion, frames, output.fps()),
+        Camera::Recap => recap_exprs(motion, anchor, frames, output.fps()),
     };
     // The reference's look belongs to the planned Recap shot only: the plain
     // camera's chain stays byte for byte what it was (D-043).
-    let look = (motion.camera == Camera::Recap && motion.shot.is_some()).then_some("c");
-    chain(source, output, &expressions, frames, look)
+    let look = motion.camera == Camera::Recap && motion.shot.is_some();
+    chain((source, fit), output, &expressions, frames, "c", look)
 }
 
-/// The chain around a move: square pixels, the cover-fit, `zoompan` with these
-/// `z`, `x` and `y` for `frames` frames, and the fixed tail.
-fn chain(
-    source: SourceGeometry,
+/// The still on a `width` by `height` canvas of the output's shape, before any
+/// motion: square pixels, then either the cover-fit (D-034) or, for a picture
+/// that is not that shape, all of it on a blurred copy of itself (D-240).
+///
+/// `scaler` is the end of the picture's own `scale`: nothing, or its flags.
+/// `tag` keeps the labels of two canvases in one graph apart.
+fn still_on_canvas(
+    (source, fit): (SourceGeometry, Fit),
     output: OutputSpec,
-    (z, x, y): &(String, String, String),
-    frames: u32,
-    look: Option<&str>,
+    (width, height): (u32, u32),
+    scaler: &str,
+    tag: &str,
 ) -> String {
-    let (pw, ph) = (output.prescale_width(), output.prescale_height());
-
     let mut chain = String::with_capacity(320);
 
     // Square-pixel correction, emitted only when the source needs it. `scale`
@@ -623,16 +635,58 @@ fn chain(
         chain.push_str(&format!("scale={corrected}:{},", source.height()));
     }
 
-    // D-034: cover-fit into the prescale canvas, before any motion.
     // D-037: out_range=tv here, where the full-range JPEG first meets a scaler.
+    let Some(panel) = source.panel(&output, fit) else {
+        chain.push_str(&format!(
+            "scale={width}:{height}:force_original_aspect_ratio=increase:out_range=tv{scaler},\
+             crop={width}:{height}"
+        ));
+        return chain;
+    };
+
+    // The backdrop is worked out small and enlarged. It is a blur either way,
+    // and small is what makes it the same blur at every output size: 2 of the
+    // 198 pixels across the frame's short edge. Darkened by [`BACKDROP`] of
+    // the light above black, colour with it, which is what scaling RGB does;
+    // `round`, because `lutyuv` cuts the fraction off and a colour cut toward
+    // one side is a green tint.
+    let (small_w, small_h) = match output.aspect() {
+        Aspect::Landscape16x9 => (352, 198),
+        Aspect::Portrait9x16 => (198, 352),
+        Aspect::Square1x1 => (198, 198),
+    };
+    let (x, y, w, h) = panel.pixels(width, height);
     chain.push_str(&format!(
-        "scale={pw}:{ph}:force_original_aspect_ratio=increase:out_range=tv,\
-         crop={pw}:{ph},"
+        "split[pb{tag}][pf{tag}];\
+         [pb{tag}]crop='min(iw,ih*{width}/{height})':'min(ih,iw*{height}/{width})':exact=1,\
+         scale={small_w}:{small_h}:flags=area:out_range=tv,format=yuv444p,\
+         gblur=sigma=2:steps=3,\
+         lutyuv=y='round((val-16)*{BACKDROP}+16)':u='round((val-128)*{BACKDROP}+128)':\
+         v='round((val-128)*{BACKDROP}+128)',\
+         scale={width}:{height}:flags=bicubic,setsar=1,format=yuv420p[pg{tag}];\
+         [pf{tag}]scale={w}:{h}:out_range=tv{scaler},setsar=1,format=yuv420p[pp{tag}];\
+         [pg{tag}][pp{tag}]overlay={x}:{y}"
     ));
+    chain
+}
+
+/// The chain around a move: the still on its canvas, `zoompan` with these `z`,
+/// `x` and `y` for `frames` frames, and the fixed tail.
+fn chain(
+    still: (SourceGeometry, Fit),
+    output: OutputSpec,
+    (z, x, y): &(String, String, String),
+    frames: u32,
+    tag: &str,
+    look: bool,
+) -> String {
+    let canvas = (output.prescale_width(), output.prescale_height());
+    let mut chain = still_on_canvas(still, output, canvas, "", tag);
+    chain.push(',');
 
     // D-224: the reference's grade, once, on the still — Recap Forge's
     // `_grade`: saturation up a tenth, contrast up 7%, two levels brighter.
-    if look.is_some() {
+    if look {
         chain.push_str(&format!("{GRADE},"));
     }
 
@@ -645,7 +699,7 @@ fn chain(
     ));
 
     // D-224: and its vignette, on every frame, before the tail.
-    chain.push_str(&tail(output, look));
+    chain.push_str(&tail(output, look.then_some(tag)));
     chain
 }
 
@@ -688,25 +742,26 @@ pub fn drawn_frames_filter(output: OutputSpec, tag: &str) -> String {
     format!("format=yuv420p{}", tail(output, Some(tag)))
 }
 
-/// The still those frames are drawn from (D-225): square pixels, cover-fit
-/// into a `width` by `height` canvas of the output's shape — the same
-/// cover-fit `zoompan`'s canvas gets, at the size the shot needs rather than
-/// three times the frame — with Lanczos, as Recap Forge enlarges, then the
-/// reference's grade, as raw `yuv420p`.
+/// The still those frames are drawn from (D-225), on a `width` by `height`
+/// canvas of the output's shape — the canvas `zoompan` gets, at the size the
+/// shot needs rather than three times the frame — with Lanczos, as Recap
+/// Forge enlarges, then the reference's grade, as raw `yuv420p`.
 #[must_use]
-pub fn drawn_canvas_filter(source: SourceGeometry, width: u32, height: u32) -> String {
-    let mut chain = String::new();
-    if !source.has_square_pixels() {
-        let (num, den) = source.sar();
-        let corrected = (u64::from(source.width()) * u64::from(num) / u64::from(den)).max(2);
-        let corrected = corrected.div_ceil(2) * 2;
-        chain.push_str(&format!("scale={corrected}:{},", source.height()));
-    }
-    chain.push_str(&format!(
-        "scale={width}:{height}:force_original_aspect_ratio=increase:out_range=tv:flags=lanczos,\
-         crop={width}:{height},{GRADE},format=yuv420p"
-    ));
-    chain
+pub fn drawn_canvas_filter(
+    source: SourceGeometry,
+    output: OutputSpec,
+    fit: Fit,
+    width: u32,
+    height: u32,
+) -> String {
+    let canvas = still_on_canvas(
+        (source, fit),
+        output,
+        (width, height),
+        ":flags=lanczos",
+        "c",
+    );
+    format!("{canvas},{GRADE},format=yuv420p")
 }
 
 /// Progress through the move as an FFmpeg expression in `on`, always in `[0,1]`.
@@ -743,6 +798,21 @@ enum Axis {
     Y,
 }
 
+/// Where a move's anchor is on the canvas. It names a place in the *picture*,
+/// so on a panel "left" is the panel's left edge and not the backdrop's
+/// (D-240).
+fn anchor_on_canvas(
+    source: SourceGeometry,
+    output: OutputSpec,
+    fit: Fit,
+    motion: MotionSpec,
+) -> (f64, f64) {
+    let anchor = motion.anchor.fractions();
+    source
+        .panel(&output, fit)
+        .map_or(anchor, |panel| panel.on_canvas(anchor))
+}
+
 /// One axis of the crop window, as a fraction of its own legal travel.
 ///
 /// This is where D-034 becomes structural rather than clamped. The emitted form
@@ -752,9 +822,7 @@ enum Axis {
 /// construction — a constant anchor fraction, or `min(on/D,1)` which cannot
 /// exceed 1 — no reachable value of `on` addresses a pixel outside the canvas.
 /// There is no clamp because there is nothing to clamp.
-fn axis_expr(axis: Axis, motion: MotionSpec, p: &str) -> String {
-    let (ax, ay) = motion.anchor.fractions();
-
+fn axis_expr(axis: Axis, motion: MotionSpec, (ax, ay): (f64, f64), p: &str) -> String {
     let fraction = match (axis, motion.kind) {
         // Camera tracks right: the window travels from the left edge to the
         // right edge. "Left" and "right" name the camera move, not the image.
@@ -802,7 +870,12 @@ pub fn punch_frames(fps: u32) -> u32 {
 /// wider than the move's, so it lies inside the move's window, which lies
 /// inside the canvas — and a punch on a pan lands on what the pan is looking
 /// at, not on the canvas edge the pan starts from.
-fn recap_exprs(motion: MotionSpec, frames: u32, fps: u32) -> (String, String, String) {
+fn recap_exprs(
+    motion: MotionSpec,
+    (ax, ay): (f64, f64),
+    frames: u32,
+    fps: u32,
+) -> (String, String, String) {
     if let Some(shot) = motion.shot {
         let punch = (motion.punch() > 0.0).then(|| {
             format!(
@@ -835,7 +908,6 @@ fn recap_exprs(motion: MotionSpec, frames: u32, fps: u32) -> (String, String, St
         )
     });
 
-    let (ax, ay) = motion.anchor.fractions();
     let fraction = |axis: Axis| match (axis, motion.kind) {
         (Axis::X, MotionKind::PanRight) | (Axis::Y, MotionKind::PanDown) => e.clone(),
         (Axis::X, MotionKind::PanLeft) | (Axis::Y, MotionKind::PanUp) => format!("1-{e}"),
@@ -925,24 +997,39 @@ fn shot_exprs(shot: &Shot, p: &str, punch: Option<&str>) -> (String, String, Str
 pub fn final_frame_filter(
     source: SourceGeometry,
     output: OutputSpec,
+    fit: Fit,
     motion: MotionSpec,
 ) -> String {
+    let still = (source, fit);
     let end = "1";
     // A planned shot ends on its last key, punch long settled (D-224).
     if let (Camera::Recap, Some(shot)) = (motion.camera, motion.shot) {
-        return chain(source, output, &shot_exprs(&shot, end, None), 1, Some("h"));
+        return chain(still, output, &shot_exprs(&shot, end, None), 1, "h", true);
     }
+    let anchor = anchor_on_canvas(source, output, fit, motion);
     let expressions = (
         zoom_expr(motion, end),
-        axis_expr(Axis::X, motion, end),
-        axis_expr(Axis::Y, motion, end),
+        axis_expr(Axis::X, motion, anchor, end),
+        axis_expr(Axis::Y, motion, anchor, end),
     );
-    chain(source, output, &expressions, 1, None)
+    chain(still, output, &expressions, 1, "h", false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The builders as every picture the frame's shape reaches them, and every
+    /// other picture did before D-240: filling the frame.
+    fn build_filter(
+        source: SourceGeometry,
+        output: OutputSpec,
+        motion: MotionSpec,
+        frames: u32,
+    ) -> String {
+        super::build_filter(source, output, Fit::Crop, motion, frames)
+    }
+
     use crate::geometry::Aspect;
 
     fn out(aspect: Aspect) -> OutputSpec {
@@ -1385,5 +1472,120 @@ mod tests {
         // fall back to centre.
         assert_eq!(Anchor::parse("upper-leftish"), None);
         assert_eq!(Anchor::parse(""), None);
+    }
+
+    /// D-240, the promise that matters most: a picture the frame's shape is
+    /// drawn by the same text whether or not panels are blurred, so nothing
+    /// about a landscape film changed.
+    #[test]
+    fn a_picture_the_frames_shape_is_drawn_exactly_as_it_was() {
+        let shot = panel_shot();
+        for (aspect, w, h) in [
+            (Aspect::Landscape16x9, 1376, 768),
+            (Aspect::Landscape16x9, 2752, 1536),
+            (Aspect::Landscape16x9, 1920, 1080),
+            (Aspect::Portrait9x16, 768, 1376),
+            (Aspect::Square1x1, 1024, 1024),
+        ] {
+            let (source, output) = (SourceGeometry::new(w, h, 1, 1).unwrap(), out(aspect));
+            for kind in MotionKind::ALL {
+                let plain = MotionSpec::new(kind, 0.1, Anchor::NorthWest);
+                let recap = plain.with_camera(Camera::Recap);
+                let mut planned = recap;
+                planned.shot = Some(shot);
+                for motion in [plain, recap, planned] {
+                    let both = |fit| {
+                        (
+                            super::build_filter(source, output, fit, motion, 90),
+                            final_frame_filter(source, output, fit, motion),
+                            drawn_canvas_filter(source, output, fit, 2000, 1126),
+                        )
+                    };
+                    assert_eq!(both(Fit::Blur), both(Fit::Crop));
+                    assert!(!both(Fit::Blur).0.contains("overlay"));
+                }
+            }
+        }
+    }
+
+    fn panel_shot() -> Shot {
+        let key = |t, z, cx, cy| Key { t, z, cx, cy };
+        let (a, b) = (key(0.0, 1.0, 0.5, 0.5), key(1.0, 1.2, 0.6, 0.4));
+        Shot {
+            kind: crate::shot::ShotKind::Push,
+            keys: [a, b, b],
+            count: 2,
+            ease: Ease::InOutSine,
+            bubble: false,
+        }
+    }
+
+    /// The documented chain for a panel: the backdrop from the middle of the
+    /// picture, the picture whole and centred on it, then the move every
+    /// other picture gets.
+    #[test]
+    fn a_panel_is_drawn_whole_on_its_own_blur() {
+        let source = SourceGeometry::new(768, 1376, 1, 1).unwrap();
+        let motion = MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center);
+        let output = out(Aspect::Landscape16x9);
+        assert_eq!(
+            super::build_filter(source, output, Fit::Blur, motion, 90),
+            "split[pbc][pfc];\
+             [pbc]crop='min(iw,ih*5760/3240)':'min(ih,iw*3240/5760)':exact=1,\
+             scale=352:198:flags=area:out_range=tv,format=yuv444p,gblur=sigma=2:steps=3,\
+             lutyuv=y='round((val-16)*0.55+16)':u='round((val-128)*0.55+128)':\
+             v='round((val-128)*0.55+128)',\
+             scale=5760:3240:flags=bicubic,setsar=1,format=yuv420p[pgc];\
+             [pfc]scale=1808:3240:out_range=tv,setsar=1,format=yuv420p[ppc];\
+             [pgc][ppc]overlay=1976:0,\
+             zoompan=z='1+0.100000*min(on/89,1)':\
+             x='(0.500000)*(iw-iw/zoom)':y='(0.500000)*(ih-ih/zoom)':\
+             d=90:s=1920x1080:fps=30,\
+             setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+             setsar=1,format=yuv420p"
+        );
+    }
+
+    /// A scene's own canvas and the frame its transition holds are in one
+    /// graph, where a label may be used once.
+    #[test]
+    fn two_panels_in_one_graph_share_no_label() {
+        let source = SourceGeometry::new(768, 1376, 1, 1).unwrap();
+        let output = out(Aspect::Landscape16x9);
+        let mut motion =
+            MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap);
+        for shot in [None, Some(panel_shot())] {
+            motion.shot = shot;
+            let labels = |chain: String| -> Vec<String> {
+                chain
+                    .split('[')
+                    .skip(1)
+                    .filter_map(|s| s.split_once(']').map(|(l, _)| l.to_owned()))
+                    .collect()
+            };
+            let now = labels(super::build_filter(source, output, Fit::Blur, motion, 90));
+            let held = labels(final_frame_filter(source, output, Fit::Blur, motion));
+            assert!(now.len() >= 8 && held.len() >= 8, "{now:?} {held:?}");
+            assert!(now.iter().all(|l| !held.contains(l)), "{now:?} {held:?}");
+        }
+    }
+
+    /// "Left" is the picture's left. On a tall panel in a wide frame that is
+    /// a third of the way across the canvas, and never the blur.
+    #[test]
+    fn an_anchor_names_a_place_in_the_panel() {
+        let source = SourceGeometry::new(768, 1376, 1, 1).unwrap();
+        let output = out(Aspect::Landscape16x9);
+        for camera in Camera::ALL {
+            let motion =
+                MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::NorthWest).with_camera(camera);
+            for chain in [
+                super::build_filter(source, output, Fit::Blur, motion, 90),
+                final_frame_filter(source, output, Fit::Blur, motion),
+            ] {
+                assert!(chain.contains("x='(0.343023)*("), "{camera:?}: {chain}");
+                assert!(chain.contains("y='(0.000000)*("), "{camera:?}: {chain}");
+            }
+        }
     }
 }

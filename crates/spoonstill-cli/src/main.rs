@@ -16,7 +16,7 @@ use spoonstill_app::render::RenderSceneOptions;
 use spoonstill_app::surface::{Cancel, EncodeSettings, VideoEncoder};
 use spoonstill_core::captions::{Placement, SubtitleTheme};
 use spoonstill_core::diagnostics::{Diagnostics, Event};
-use spoonstill_core::{Anchor, Aspect, Camera, MotionKind, MotionSpec};
+use spoonstill_core::{Anchor, Aspect, Camera, Fit, MotionKind, MotionSpec};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -306,6 +306,17 @@ struct RenderArgs {
     #[arg(long, value_name = "CAMERA")]
     camera: Option<String>,
 
+    /// What becomes of a picture that is not the film's shape: `blur` or
+    /// `crop` (D-240).
+    ///
+    /// `blur` shows the whole picture on a blurred, darkened copy of itself.
+    /// `crop` fills the frame with it and cuts off what does not fit. A
+    /// picture within 2% of the film's shape fills the frame either way.
+    /// Without the flag, `fit:` in `project.yaml` decides, and without that,
+    /// `blur`.
+    #[arg(long, value_name = "FIT", value_parser = parse_fit)]
+    fit: Option<Fit>,
+
     /// Living pictures under the Recap camera: `on` (the default) or `off`
     /// (D-225). On, each shot's near parts move against its far ones, read
     /// from the picture's depth by the voices-on-this-computer kit; off, every
@@ -429,6 +440,11 @@ struct RenderSceneArgs {
     #[arg(long, default_value_t = 30, value_name = "FPS")]
     fps: u32,
 
+    /// What becomes of a picture that is not that shape: `blur` shows all of
+    /// it on a blurred copy of itself, `crop` fills the frame with it (D-240).
+    #[arg(long, default_value = "blur", value_parser = parse_fit, value_name = "FIT")]
+    fit: Fit,
+
     /// Force a specific move. Omit to derive one from scene identity (D-035),
     /// which is what keeps a re-render byte-identical.
     #[arg(long, value_parser = parse_motion, value_name = "KIND")]
@@ -500,6 +516,10 @@ fn parse_aspect(text: &str) -> Result<Aspect, String> {
     Aspect::parse(text).ok_or_else(|| {
         format!("{text:?} is not one of 16:9, 9:16, 1:1 (or landscape, portrait, square)")
     })
+}
+
+fn parse_fit(text: &str) -> Result<Fit, String> {
+    Fit::parse(text).ok_or_else(|| format!("{text:?} is not a fit. It is blur or crop."))
 }
 
 fn parse_motion(text: &str) -> Result<MotionKind, String> {
@@ -1640,6 +1660,7 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         subtitle_placement,
         camera,
         living,
+        fit: args.fit,
         voice_speed: args.speed,
         // Three answers, like `--subtitles`: yes, no, or whatever the project
         // says. clap has already refused both flags at once.
@@ -1872,6 +1893,7 @@ fn render_scene(args: RenderSceneArgs) -> Result<(), String> {
             None => args.short_edge,
         },
         fps: args.fps,
+        fit: args.fit,
         motion: args
             .motion
             .map(|kind| MotionSpec::new(kind, args.amount, args.anchor)),

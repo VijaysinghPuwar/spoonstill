@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use spoonstill_core::diagnostics::{Diagnostics, Event};
-use spoonstill_core::{Aspect, MotionSpec, OutputSpec};
+use spoonstill_core::{Aspect, Fit, MotionSpec, OutputSpec};
 use spoonstill_media::scene::{Cancel, EncodeSettings, RenderedScene, SceneRequest};
 use spoonstill_media::{MediaError, Progress, Tools};
 
@@ -29,6 +29,8 @@ pub struct RenderSceneOptions {
     pub short_edge: u32,
     /// Frame rate.
     pub fps: u32,
+    /// What a still that is not that shape becomes (D-240).
+    pub fit: Fit,
     /// An explicit move, or `None` to derive one from scene identity (D-035).
     pub motion: Option<MotionSpec>,
     /// Encoder settings.
@@ -50,6 +52,7 @@ impl Default for RenderSceneOptions {
             aspect: Aspect::Landscape16x9,
             short_edge: 1080,
             fps: 30,
+            fit: Fit::default(),
             motion: None,
             encode: EncodeSettings::default(),
             project_id: "single-scene".to_string(),
@@ -165,6 +168,7 @@ pub fn render_scene(
         options.out.clone(),
         output,
     );
+    request.fit = options.fit;
     request.motion = options.motion;
     request.project_id = options.project_id.clone();
     request.scene_index = options.scene_index;

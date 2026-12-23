@@ -323,7 +323,7 @@ fn the_shape_and_size_boxes_reach_the_render() {
         .find("\"render_project\"")
         .expect("the page does not render at all");
     let request = &js[at..js.len().min(at + 1600)];
-    for field in ["aspect:", "resolution:"] {
+    for field in ["aspect:", "resolution:", "fit:"] {
         assert!(
             request.contains(field),
             "the render request carries no {field} — the Output screen's \
@@ -332,11 +332,21 @@ fn the_shape_and_size_boxes_reach_the_render() {
     }
 
     // And both boxes are wired to something, rather than being decoration.
-    for id in ["out-aspect", "out-size"] {
+    for id in ["out-aspect", "out-size", "out-fit"] {
         assert!(
             js.contains(&format!("el(\"{id}\").addEventListener")),
             "{id} has no listener, so choosing in it does nothing"
         );
+    }
+
+    // The fits are written out in the page, so they are held to Rust's (D-240).
+    let html = read("index.html");
+    let at = html.find("id=\"out-fit\"").expect("the chooser");
+    let chooser = &html[at..at + html[at..].find("</select>").expect("closed")];
+    let offered: Vec<_> = chooser.split("value=\"").skip(1).collect();
+    assert_eq!(offered.len(), spoonstill_core::Fit::ALL.len());
+    for (option, fit) in offered.iter().zip(spoonstill_core::Fit::ALL) {
+        assert!(option.starts_with(&format!("{fit}\"")), "{option}");
     }
 
     // The thumbnails follow the shape being rendered. This used to be sniffed

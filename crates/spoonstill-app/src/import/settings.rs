@@ -31,7 +31,7 @@ use serde::Deserialize;
 use spoonstill_core::captions::{Placement, SubtitleTheme};
 use spoonstill_core::motion::{DEFAULT_AMOUNT, MAX_AMOUNT, MIN_AMOUNT};
 use spoonstill_core::project::{MAX_SCENE_SECONDS, Problem, ProblemKind, ProviderId, VoiceId};
-use spoonstill_core::{Aspect, MANIFEST_FILE, OutputSpec, Resolution};
+use spoonstill_core::{Aspect, Fit, MANIFEST_FILE, OutputSpec, Resolution};
 use spoonstill_core::{Camera, MotionSeed};
 
 /// Default TTS provider (D-023, D-081).
@@ -138,6 +138,8 @@ pub struct Settings {
     /// [`Camera::Classic`]**, so a project that does not say `camera:` renders
     /// the segments it always has.
     pub camera: Camera,
+    /// What a picture that is not the film's shape becomes (D-240).
+    pub fit: Fit,
 }
 
 impl Default for Settings {
@@ -166,6 +168,7 @@ impl Default for Settings {
             // there was anything to say (D-153).
             motion_seed: MotionSeed::default(),
             camera: Camera::default(),
+            fit: Fit::default(),
         }
     }
 }
@@ -194,6 +197,8 @@ struct RawSettings {
     motion_seed: Option<String>,
     /// `classic` or `recap` (D-220). Absent is `classic`.
     camera: Option<String>,
+    /// `blur` or `crop` (D-240). Absent is `blur`.
+    fit: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -558,6 +563,18 @@ fn resolve(raw: RawSettings) -> (Settings, Vec<Problem>) {
         }
     }
 
+    if let Some(fit) = non_empty(raw.fit) {
+        match Fit::parse(&fit) {
+            Some(parsed) => settings.fit = parsed,
+            // Refused rather than defaulted (D-055), as the two above are.
+            None => problems.push(Problem::in_project(ProblemKind::UnusableSetting {
+                field: "fit",
+                value: fit,
+                expected: "blur or crop",
+            })),
+        }
+    }
+
     (settings, problems)
 }
 
@@ -798,6 +815,21 @@ mod tests {
             settings.camera,
             Camera::Classic,
             "a refused value changes nothing"
+        );
+    }
+
+    /// D-240, read as `camera` is.
+    #[test]
+    fn a_picture_keeps_its_edges_unless_crop_is_spelled_out() {
+        assert_eq!(settings("fps: 30\n").fit, Fit::Blur);
+        assert_eq!(settings("fit: crop\n").fit, Fit::Crop);
+        assert_eq!(settings("fit: \" Crop \"\n").fit, Fit::Crop);
+        assert_eq!(settings("fit: blur\n").fit, Fit::Blur);
+        let found = problems("fit: cover\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("cover") && found[0].contains("blur or crop"),
+            "{found:?}"
         );
     }
 

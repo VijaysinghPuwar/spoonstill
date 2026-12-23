@@ -68,7 +68,7 @@ use spoonstill_media::command::{Cancel, FfmpegCommand};
 use spoonstill_media::tools::{describe_failure, locate};
 
 use crate::pace::{Gate, Pace};
-use crate::{Availability, Provider, Remedy, Request, Spoken, TtsError, Voice, opening};
+use crate::{Availability, Provider, Remedy, Request, Spoken, TtsError, Voice, opening, together};
 
 /// How long to let a package manager run. Installing pulls a dependency tree
 /// over a network, so this is minutes rather than seconds.
@@ -462,6 +462,15 @@ const SPEAK_PER_CHAR: Duration = Duration::from_millis(30);
 /// No line waits longer than this, however long it is. A line this size is a
 /// paragraph that should have been several scenes.
 const SPEAK_CEILING: Duration = Duration::from_secs(900);
+
+/// The most lines that share a request, and the most text (D-241).
+///
+/// The author's 280 lines make 35 requests of these, and a film would need
+/// some 2,700 to reach the 335 the service has stopped at. More would not be
+/// faster, since the service speaks a page no sooner than its lines, and a take
+/// that fails is asked for again whole.
+const SHARED_LINES: usize = 8;
+const SHARED_BYTES: usize = 1_600;
 
 /// How long to give one line, given how long the line is.
 fn speak_timeout(characters: usize) -> Duration {
@@ -1107,7 +1116,7 @@ fn account_ends(account: &str) -> Vec<f64> {
 }
 
 /// `HH:MM:SS,mmm` or `HH:MM:SS.mmm` as seconds.
-fn clock_seconds(clock: &str) -> Option<f64> {
+pub(crate) fn clock_seconds(clock: &str) -> Option<f64> {
     let mut parts = clock.split(':');
     let hours: f64 = parts.next()?.parse().ok()?;
     let minutes: f64 = parts.next()?.parse().ok()?;
@@ -1646,6 +1655,8 @@ struct Attempt<'a> {
     audio: &'a Path,
     /// Where the service's own timings for the line land (D-215).
     account: &'a Path,
+    /// How long it may take.
+    limit: Duration,
 }
 
 /// Microsoft's neural voices, via `edge-tts`.
@@ -1709,6 +1720,35 @@ impl Edge {
         &self.program
     }
 
+    /// One attempt at one line, at its turn: every request waits on the
+    /// machine-wide gate (D-195), because a throttled service is one this
+    /// whole process shares, not one render's. `None` for a run stopped before
+    /// it was sent.
+    fn ask(
+        &self,
+        voice: &str,
+        text: &str,
+        knobs: &Knobs,
+        files: &Attempt<'_>,
+        cancel: &Cancel,
+    ) -> Option<Result<Taken, Failure>> {
+        if cancel.is_requested() {
+            return None;
+        }
+        let gate = Gate::shared();
+        let slot = gate.enter(self.pace, cancel)?;
+        let outcome = self.attempt_speak(voice, text, knobs, files, cancel);
+        drop(slot);
+        match &outcome {
+            Ok(_) => gate.spoke(self.pace),
+            Err(Failure::Transient(reason)) if worth_a_round(reason, gate.has_spoken()) => {
+                gate.refused(self.pace, reason);
+            }
+            Err(_) => {}
+        }
+        Some(outcome)
+    }
+
     /// One attempt at one line: run the tool, then check what it wrote.
     ///
     /// The audio lands on `audio`, a temporary beside the destination. Moving
@@ -1721,11 +1761,12 @@ impl Edge {
         knobs: &Knobs,
         files: &Attempt<'_>,
         cancel: &Cancel,
-    ) -> Result<Spoken, Failure> {
+    ) -> Result<Taken, Failure> {
         let Attempt {
             script,
             audio,
             account,
+            limit,
         } = *files;
         // Never read an earlier attempt's account as this one's.
         let _ = std::fs::remove_file(account);
@@ -1761,11 +1802,7 @@ impl Edge {
                 // is a byte `edge-tts` never reads, so the two seconds it buys
                 // FFmpeg were two seconds of nothing after every Stop. What it
                 // wrote is a partial file this attempt removes either way.
-                child.wait_until_cancellable_with(
-                    speak_timeout(text.chars().count()),
-                    cancel,
-                    Duration::ZERO,
-                )
+                child.wait_until_cancellable_with(limit, cancel, Duration::ZERO)
             })
             .and_then(spoonstill_media::Finished::ok);
 
@@ -1818,11 +1855,14 @@ impl Edge {
             return Err(Failure::Transient(format!("{CUT_SHORT} — {why}")));
         }
 
-        Ok(Spoken {
-            bytes,
-            how,
-            voice: voice.to_owned(),
-            attempts: 1,
+        Ok(Taken {
+            spoken: Spoken {
+                bytes,
+                how,
+                voice: voice.to_owned(),
+                attempts: 1,
+            },
+            account: said.unwrap_or_default(),
         })
     }
 
@@ -1845,6 +1885,7 @@ impl Edge {
             script: &script,
             audio,
             account: &account,
+            limit: speak_timeout(text.chars().count()),
         };
 
         // Retries reuse the script — the words have not changed, and rewriting
@@ -1872,32 +1913,13 @@ impl Edge {
             endure(
                 self.retry,
                 |_attempt| {
-                    if cancel.is_requested() {
-                        return Err(Failure::Permanent(TtsError::Cancelled {
-                            provider: ID.to_owned(),
-                        }));
-                    }
-                    // Every request waits its turn on the machine-wide gate
-                    // (D-195): a throttled service is one this whole process
-                    // shares, not one render's.
-                    let Some(slot) = gate.enter(self.pace, cancel) else {
+                    let Some(outcome) = self.ask(voice, text, knobs, &files, cancel) else {
                         return Err(Failure::Permanent(TtsError::Cancelled {
                             provider: ID.to_owned(),
                         }));
                     };
                     asked.set(asked.get().saturating_add(1));
-                    let outcome = self.attempt_speak(voice, text, knobs, &files, cancel);
-                    drop(slot);
-                    match &outcome {
-                        Ok(_) => gate.spoke(self.pace),
-                        Err(Failure::Transient(reason))
-                            if worth_a_round(reason, gate.has_spoken()) =>
-                        {
-                            gate.refused(self.pace, reason);
-                        }
-                        Err(_) => {}
-                    }
-                    outcome
+                    outcome.map(|taken| taken.spoken)
                 },
                 |pause| cancel.sleep(pause),
                 |reason| worth_a_round(reason, gate.has_spoken()),
@@ -2043,6 +2065,22 @@ struct Knobs {
     rate: String,
     volume: String,
     pitch: String,
+}
+
+impl Knobs {
+    fn of(request: &Request<'_>) -> Result<Self, TtsError> {
+        Ok(Knobs {
+            rate: percent(request.setting("rate"), "rate")?,
+            volume: percent(request.setting("volume"), "volume")?,
+            pitch: hertz(request.setting("pitch"))?,
+        })
+    }
+}
+
+/// A take on disk, and the service's own timings for it.
+struct Taken {
+    spoken: Spoken,
+    account: String,
 }
 
 impl Default for Edge {
@@ -2227,13 +2265,7 @@ impl Provider for Edge {
             });
         }
 
-        // A voice the operator named is obeyed whatever the line says; only
-        // the *absence* of a choice is filled in from the script (D-158).
-        let voice = if request.voice.is_empty() || request.voice == "default" {
-            default_voice_for(request.text)
-        } else {
-            request.voice
-        };
+        let voice = voice_for(request);
 
         // A line no scene could hold is refused before the first request
         // rather than after the last one (D-095). Speaking it would take
@@ -2256,11 +2288,7 @@ impl Provider for Edge {
         // Every knob is validated before anything is spawned or written: a
         // typo in `project.yaml` should not cost a process, a temporary file
         // and a network round trip to discover, five hundred times.
-        let knobs = Knobs {
-            rate: percent(request.setting("rate"), "rate")?,
-            volume: percent(request.setting("volume"), "volume")?,
-            pitch: hertz(request.setting("pitch"))?,
-        };
+        let knobs = Knobs::of(request)?;
 
         // One piece for every normal line; several for long-form, so that one
         // dropped connection costs a minute rather than the whole narration.
@@ -2343,6 +2371,155 @@ impl Provider for Edge {
 
         atomic::move_into_place(&audio, destination)?;
         Ok(spoken)
+    }
+
+    /// Neighbours that one voice reads, with words in them it can read.
+    fn fit_together(&self, lines: &[Request<'_>]) -> usize {
+        let Some(first) = lines.first() else {
+            return 0;
+        };
+        let voice = voice_for(first);
+        let mut bytes = 0;
+        lines
+            .iter()
+            .take(SHARED_LINES)
+            .take_while(|line| {
+                bytes += line.text.len() + PARAGRAPH.len();
+                bytes <= SHARED_BYTES
+                    && voice_for(line) == voice
+                    && line.settings == first.settings
+                    && worth_asking_again(line.text, voice)
+            })
+            .count()
+            .max(1)
+    }
+
+    fn speak_together(
+        &self,
+        lines: &[(Request<'_>, &Path)],
+        ffmpeg: &Path,
+        cancel: &Cancel,
+    ) -> Result<Spoken, TtsError> {
+        let Some((first, destination)) = lines.first() else {
+            return Err(TtsError::BadRequest {
+                provider: ID.to_owned(),
+                detail: "there are no lines".to_owned(),
+            });
+        };
+        let failed = |later, detail| TtsError::NoAudio {
+            provider: ID.to_owned(),
+            text: opening(first.text),
+            detail,
+            later,
+        };
+        let voice = voice_for(first);
+        let knobs = Knobs::of(first)?;
+        let words: Vec<&str> = lines.iter().map(|(line, _)| line.text.trim()).collect();
+        let text = words.join(PARAGRAPH);
+
+        // Named after the first line's take, so a render that is killed leaves
+        // nothing the next one does not know how to remove (D-232).
+        let script = atomic::partial_path(&destination.with_extension("txt"));
+        let account = atomic::partial_path(&destination.with_extension("srt"));
+        let audio = atomic::partial_path(destination);
+        let samples = atomic::partial_path(&destination.with_extension("pcm"));
+        let mut scratch = Scratch(vec![
+            script.clone(),
+            account.clone(),
+            audio.clone(),
+            samples.clone(),
+        ]);
+        write_script(&script, &text)?;
+        let files = Attempt {
+            script: &script,
+            audio: &audio,
+            account: &account,
+            // Not a line's allowance: a `Multilingual` voice sent takes of 47 s
+            // in 121, and a slower `rate` makes them longer. A connection that
+            // goes silent is not what this waits for; `edge-tts` gives up on
+            // one after a minute.
+            limit: SPEAK_CEILING,
+        };
+        // Asked once, but a service turning this machine away is waited out as
+        // a single line waits it out (D-199): giving up on the share there
+        // would end the wait with eight requests in place of one.
+        let gate = Gate::shared();
+        let started = std::time::Instant::now();
+        let mut attempts = 0u32;
+        let taken = loop {
+            attempts = attempts.saturating_add(1);
+            match self.ask(voice, &text, &knobs, &files, cancel) {
+                None => {
+                    return Err(TtsError::Cancelled {
+                        provider: ID.to_owned(),
+                    });
+                }
+                Some(Ok(taken)) => break taken,
+                Some(Err(Failure::Permanent(error))) => return Err(error),
+                Some(Err(Failure::Transient(reason))) => {
+                    let wait = worth_a_round(&reason, gate.has_spoken())
+                        && still_worth_waiting(
+                            cancel.is_requested(),
+                            gate.keep_waiting(self.pace),
+                            gate.answered_within(ANSWERING),
+                            started.elapsed(),
+                            self.pace,
+                        );
+                    if !wait {
+                        return Err(failed(true, reason));
+                    }
+                }
+            }
+        };
+
+        let io = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| TtsError::Io { path, source }
+        };
+        let mut decode = FfmpegCommand::new(ffmpeg);
+        decode
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+            .args(["-f", "mp3", "-i"])
+            .arg(&audio)
+            .args(["-f", "s16le", "-ac", "1", "-ar", "24000"])
+            .arg(&samples);
+        decode
+            .spawn()
+            .and_then(|child| child.wait_until_cancellable(SPEAK_BASE, cancel))
+            .and_then(spoonstill_media::Finished::ok)?;
+        let take = std::fs::read(&audio).map_err(io(&audio))?;
+        let quiet = together::quiet(&std::fs::read(&samples).map_err(io(&samples))?);
+        let pieces = together::cut(&take, &quiet, &words, &taken.account)
+            .map_err(|why| failed(false, format!("the lines could not be told apart: {why}")))?;
+        // All of them written before the first is moved into place.
+        let mut ready = Vec::with_capacity(lines.len());
+        for ((_, destination), piece) in lines.iter().zip(pieces) {
+            let partial = atomic::partial_path(destination);
+            scratch.0.push(partial.clone());
+            std::fs::write(&partial, &take[piece]).map_err(io(&partial))?;
+            ready.push((partial, *destination));
+        }
+        for (partial, destination) in ready {
+            atomic::move_into_place(&partial, destination)?;
+        }
+        Ok(Spoken {
+            attempts,
+            ..taken.spoken
+        })
+    }
+}
+
+/// What the lines of a shared request are kept apart by.
+const PARAGRAPH: &str = "\n\n";
+
+/// The voice that reads a line. One the operator named is obeyed whatever the
+/// line says; only the *absence* of a choice is filled in from the script
+/// (D-158).
+fn voice_for<'a>(request: &Request<'a>) -> &'a str {
+    if request.voice.is_empty() || request.voice == "default" {
+        default_voice_for(request.text)
+    } else {
+        request.voice
     }
 }
 

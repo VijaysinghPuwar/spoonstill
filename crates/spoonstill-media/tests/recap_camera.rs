@@ -8,7 +8,7 @@
 mod common;
 
 use spoonstill_core::motion::{Anchor, Camera, MotionKind, MotionSpec, punch_frames};
-use spoonstill_core::{Aspect, OutputSpec};
+use spoonstill_core::{Aspect, Fit, OutputSpec};
 use spoonstill_media::scene::{Cancel, SceneRequest, render_scene};
 
 /// Render one recap shot into `dir`, which belongs to one test: `out_dir`
@@ -25,6 +25,8 @@ fn render(
     let out = dir.join(format!("{name}.mp4"));
     let mut request = SceneRequest::new(image, common::narration(seconds), out.clone(), output);
     request.motion = Some(motion);
+    // The camera on a picture that fills the frame; `panel.rs` has the others.
+    request.fit = Fit::Crop;
     request.encode.preset = "veryfast".to_string();
     let rendered = render_scene(
         &common::tools(),
@@ -121,7 +123,10 @@ fn no_punched_move_ever_leaves_the_picture() {
             let minima =
                 common::border_luma_minima(&video, output.width(), output.height(), &probe);
             for (frame, minimum) in probe.iter().zip(&minima) {
-                assert!(*minimum > 0, "{name}: frame {frame} has a black border");
+                assert!(
+                    *minimum > common::VIDEO_BLACK,
+                    "{name}: frame {frame} has a black border"
+                );
             }
         }
     }

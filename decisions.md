@@ -372,6 +372,10 @@ and last frame top-edge luma minima were 24 / 17 / 22 — never 0.
 This is stronger than clamping the pan expressions after the fact, because it
 removes the failure mode rather than bounding it.
 
+> **Amended by D-240:** a picture more than 2% off the frame's shape is no longer
+> cropped to it unless the run says `crop`. What reaches `zoompan` is still a
+> canvas of the frame's shape with no empty pixel, so the argument above stands.
+
 ### D-035 — Motion selection is deterministically seeded · Accepted
 
 Seed from stable project + scene identity (project id, scene index, source
@@ -12766,3 +12770,155 @@ filter graph, so Windows gains it as well.
 While lines are being spoken the processor is the limit; when they are all
 cached the encoder chip is. Neither has slack left to take without changing
 the film.
+
+### D-240 — A picture that is not the film's shape is shown whole, on a blurred copy of itself · Accepted
+
+Every picture was cropped to the frame. Of a 768x1376 manhwa panel in a 16:9
+film that keeps 31%, and of a 4:3 one 75%. The author's other renderer,
+film-maker, shows such a panel whole on a blurred, darkened copy of itself; this
+is that feature here, so that one program makes both kinds of film.
+
+**Which pictures.** Shape is judged against the frame being rendered, not
+against 16:9, so a tall panel fills a Short and is a panel in a landscape film.
+Within 2% (film-maker's number) the picture fills the frame as before: 1376x768,
+the size nearly every picture in the author's projects has, is 0.8% off.
+
+**Nothing changes for a picture that fills the frame.** It is drawn by the same
+text and has the same key, but for a photograph stored on its side under the
+living camera (below). Six of the author's pictures were rendered by 0.1.36
+and by this build: the classic films are byte for byte the same, so are the recap
+films with their living pictures, and this build reuses 0.1.36's segments. A
+panel's key says it is one, and so does the key of a scene whose cut is drawn
+from a panel.
+
+**The backdrop** is the middle of the picture at the frame's shape, blurred on a
+grid 198 pixels across the short edge, kept at 55% of its light and enlarged.
+The grid makes it the same blur at every size. Against film-maker's own drawing
+of three panels, once a sub-pixel difference in placement is taken out, the
+panel is within 11 levels for 99% of its pixels. The backdrop is within 11 as
+well, with no tint. Across a hard edge film-maker's blur is a straight ramp 42
+rows long at 1080p and this one an S-curve of 32; neither shows a step. In the
+author's reference film (745 shots, 510 of them tall) the backdrop keeps 0.54 of
+its light, and in a film rendered here 0.547 to 0.549.
+
+**The camera** moves the canvas as one piece, as film-maker's does. Points of
+interest, thought bubbles and anchors are places in the picture and are now
+turned into places on the canvas; "left" was the blur's left. A planned move
+goes no closer to a panel than 1.25, film-maker's limit; a punch on the cut
+still adds its own 0.10 to 0.14 on top while it lasts.
+
+**Living pictures** move a panel's depth by Recap Forge's 0.006 for a picture
+that does not fill the frame, never lean it, and fade the travel to nothing over
+the outer 12% of the panel. Without the fade the edges bent by 6 pixels; with it
+they stay within 0.02 while the depth moves by 6. A strip under 8% of the frame
+wide has its travel cut in proportion, or it would fold over itself from about
+79 pixels at 1080p.
+
+**Turned photographs.** A phone's portrait photograph is stored sideways with an
+EXIF orientation. FFmpeg turns it before any filter; `ffprobe`'s stream entry
+gives the size before turning. The flat crop never noticed, because it scales to
+cover whatever arrives. A rule about shape would have, and the living camera
+already did: 0.1.36 read the depth and the thought bubbles of such a photograph
+squashed, and cropped its canvas for the wrong shape. A still's first frame is
+now read as well: 45 ms against 18 on a 2752x1536 JPEG, and 1.38 s against 1.15 to
+validate 300 of the author's pictures. The window's saved sizes start again
+under a new version number, and a turned photograph's depth map, reading and
+living segment are saved under names of their own, so nothing made squashed is
+found again.
+
+**The size warning** (D-145) follows the same rule: a panel is enlarged only when
+it is smaller than the frame both ways. A 768x1376 panel at 1080p is drawn 602
+wide and is no longer called too small.
+
+**Cost.** None at 1080p: 766 MB and 1.5 s for a four-second scene, against 769
+and 1.6 cropped. At 4K a panel took 2,774 MB, which is 19 over `capacity`'s model.
+0.1.36 took 2,805 on the same picture, so the model was already short there by
+2%, inside the 30% a render leaves free.
+
+`fit: crop` in `project.yaml`, `--fit crop` and the window's Output screen bring
+back the crop. The default is the blur for old projects too, unlike D-153's
+keys: the only films it changes are ones that were losing part of a picture.
+
+**A test that could not fail.** The motion matrix asked that no border be black
+by asking for a luma above 0. Black in a segment is 16. With the crop replaced
+by a black letterbox it passed. It asks for more than 18 now, where the darkest
+border of 108 sound renders reads 22, and its control is a letterbox made the
+way a segment is.
+
+**Not here:** scrolling down a long webtoon strip, and choosing the blur's
+strength, its darkness or a border, which film-maker has.
+
+### D-241 — Neighbouring lines share a request to the Edge voice service · Accepted
+
+The service stops answering a machine after some 335 to 400 requests, at any
+speed (D-195, D-199, D-213). A pace cannot avoid a count; asking fewer times can.
+A render used to make one request per line. It now sends up to eight neighbouring
+lines in one, each its own paragraph, and cuts the take apart.
+
+**Where it is cut.** `edge-tts` reports when each sentence starts, and the voice
+pauses before it. A piece begins at the last two quiet frames before the stated
+start of its line, looked for over the 0.29 s before it, and it is cut on whole
+MP3 frames, so nothing is encoded again. A take is refused, and its lines are
+asked for alone, when the sentences are not the lines letter for letter, when no
+silence is found where a line starts, or when a piece has no sound in it.
+
+**Silence is judged on the decoded sound**, every sample under -55 dB. The first
+rule read the frame headers for digital silence. It held for one voice and failed
+on the next three: Ava breathes room noise at -76 dB between lines, and Guy and
+Madhur do now and then. Over 48 joins in five voices the decoded rule found
+silence within one frame of the stated start every time.
+
+**Is it the same reading?** Twelve of the author's lines were spoken together, and
+four of them alone as well: the same length and the same loudness each time, and
+every cut piece decodes to the samples of the whole. Forty lines in three
+English voices, sixteen of them at 0.75 and 1.5 times the speed, were given to a
+recogniser that was told nothing, and each piece said its own line and no other. Hindi, Spanish and Japanese were cut and looked
+at, not listened to by a recogniser: the one here knows only English.
+
+**Is it faster?** Measured in pairs, new text, minutes apart, two requests at once
+in both cases, as a multiple of playing speed:
+
+| Voice | One line a request | Eight |
+|---|---|---|
+| Andrew (multilingual) | 0.30, with 9 of 15 requests hung up on and two of eight lines lost | 1.37 |
+| Brian (multilingual) | 2.22 | 1.76 |
+| Guy | 5.77 | 18.25 |
+
+So it is not slower as a rule, but it can be: Brian lost a fifth. The point is the
+count, and eight is where more stops helping: the service speaks a page no sooner
+than its lines, and a page that fails is asked for again whole.
+
+**Who asks.** The render tells the audio cache its lines in film order. A worker
+whose line is not there takes the first eight that nobody has; one whose line is
+already on its way starts the next eight, so two shares are always running, which
+is what the gate lets through. When the service falters on a share, its lines rest
+for 10 s, then 20, while the ones behind them go; the third time, or the first
+time lines will not come apart, they are asked for alone, by the path that always
+spoke them. After three groups in a row end that way the render stops sharing.
+Until a share has worked nothing rests, so a machine that is offline is still
+told in seconds: with every request failing, this build and 0.1.36 both asked 34
+times in 40 s. A service that is refusing connections is waited out by the
+share as a line waits it out (D-199); giving up there would have turned one
+request into eight at the worst moment.
+
+**On a whole film.** A copy of the author's 280-line project, Andrew, on an
+afternoon when the service hung up often: 279 different lines in 76 requests, 31
+shares that worked, 13 that did not and 32 lines alone, at 1.21 times playing
+speed. That was before the rest and the third try. Asked again at once, four
+groups had failed both of their tries, most of them within eleven seconds.
+
+The 431-scene stress film with everything above, Brian, in one sitting: 429
+different lines in 55 requests, none refused, at 2.22 times playing speed. The
+recogniser heard all 429 pieces, and each was its own line. The
+same film stopped at line 335 when each line was a request (D-195). What this does
+not show is where the count ends now; no run here has reached it.
+
+**The time a share is given** is the 15 minutes that is the most for any line.
+The first draft gave 60 s and 0.12 s a byte. A share of 47 s of sound took 121 of
+its 146, so a slower voice would have been cut off, asked again and cut off again.
+`edge-tts` itself gives up on a connection that goes silent for a minute.
+
+**Unchanged:** what is in the speech cache and its keys, so lines already spoken
+are not asked for again; the pace; the voice preview; Kokoro and Piper, which run
+here and have no count. This does not get round the limit. A film long enough will
+still meet it, and will still wait.

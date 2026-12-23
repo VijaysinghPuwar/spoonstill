@@ -20,7 +20,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use spoonstill_core::geometry::{OutputSpec, SourceGeometry};
+use spoonstill_core::geometry::{Fit, OutputSpec, SourceGeometry};
 use spoonstill_core::living::{self, Living};
 use spoonstill_core::motion::{self, MotionSpec};
 use spoonstill_core::shot::Shot;
@@ -141,6 +141,23 @@ struct Canvas {
     v: Vec<u8>,
 }
 
+/// The two edges a panel (D-240) has inside the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// Left and right of a panel narrower than the frame.
+    Across,
+    /// Above and below one that is wider.
+    Down,
+}
+
+/// How much of the depth travel the point `v` of the way across a panel
+/// takes: all of it well inside, none at the edge or beyond it, and level at
+/// both ends so that nothing bends where it starts.
+fn hold(v: f32) -> f32 {
+    let t = (v.min(1.0 - v) / living::PANEL_HOLD as f32).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// One living shot, ready to draw any of its frames.
 pub struct Drawer {
     canvas: Canvas,
@@ -154,8 +171,10 @@ pub struct Drawer {
     out_w: usize,
     out_h: usize,
     /// Where the canvas sits in the whole picture, as fractions: the
-    /// cover-fit crop.
+    /// cover-fit crop, or for a panel (D-240) the canvas around it.
     crop: [f32; 4],
+    /// Which way a panel leaves room beside it: across, or down.
+    beside: Option<Beside>,
     /// The largest zoom any frame uses, the canvas's own enlargement.
     scale: f64,
 }
@@ -172,6 +191,7 @@ impl Drawer {
         image: &Path,
         source: SourceGeometry,
         output: OutputSpec,
+        fit: Fit,
         motion: MotionSpec,
         shot: Shot,
         living_shot: &LivingShot,
@@ -194,15 +214,21 @@ impl Drawer {
             even(f64::from(output.width()) * scale),
             even(f64::from(output.height()) * scale),
         );
-        let canvas = canvas(tools, image, source, cw, ch)?;
+        let filter = motion::drawn_canvas_filter(source, output, fit, cw, ch);
+        let canvas = canvas(tools, image, &filter, cw, ch)?;
 
         // The cover-fit crop, in fractions of the picture.
+        let panel = source.panel(&output, fit);
         let (num, den) = source.sar();
         let picture = f64::from(source.width()) * f64::from(num)
             / f64::from(den)
             / f64::from(source.height());
         #[allow(clippy::cast_possible_truncation)]
-        let crop = if picture > aspect {
+        let crop = if let Some(panel) = panel {
+            let (x, y, w, h) = panel.pixels(cw, ch);
+            let share = |v: u32, of: u32| (f64::from(v) / f64::from(of)) as f32;
+            [-share(x, w), -share(y, h), share(cw, w), share(ch, h)]
+        } else if picture > aspect {
             let w = (aspect / picture) as f32;
             [(1.0 - w) / 2.0, 0.0, w, 1.0]
         } else {
@@ -221,6 +247,13 @@ impl Drawer {
             out_w,
             out_h,
             crop,
+            beside: panel.map(|panel| {
+                if panel.width < 1.0 {
+                    Beside::Across
+                } else {
+                    Beside::Down
+                }
+            }),
             scale,
         })
     }
@@ -299,12 +332,18 @@ impl Drawer {
                 let x = (gx * STEP) as f64;
                 let (u, v) = to_canvas(x, y);
                 #[allow(clippy::cast_possible_truncation)]
-                let here = self.depth.at(x0 + u as f32 * fw, y0 + v as f32 * fh);
+                let (px, py) = (x0 + u as f32 * fw, y0 + v as f32 * fh);
+                let here = self.depth.at(px, py);
+                let share = f64::from(match self.beside {
+                    None => 1.0,
+                    Some(Beside::Across) => hold(px),
+                    Some(Beside::Down) => hold(py),
+                });
                 let dd = (here - focus).clamp(-clip, clip);
                 let here64 = f64::from(here);
                 let dd64 = f64::from(dd);
-                let ox = dd64 * -d.sx - d.breath * here64 * (x - half_w);
-                let oy = dd64 * -d.sy - d.breath * here64 * dy_mid;
+                let ox = share * (dd64 * -d.sx - d.breath * here64 * (x - half_w));
+                let oy = share * (dd64 * -d.sy - d.breath * here64 * dy_mid);
                 let (u, v) = to_canvas(x + ox, y + oy);
                 #[allow(clippy::cast_possible_truncation)]
                 {
@@ -481,11 +520,11 @@ impl Drawer {
     }
 }
 
-/// The still, enlarged by FFmpeg into a `width` by `height` canvas.
+/// The still, put by FFmpeg on a `width` by `height` canvas.
 fn canvas(
     tools: &Tools,
     image: &Path,
-    source: SourceGeometry,
+    filter: &str,
     width: u32,
     height: u32,
 ) -> Result<Canvas, MediaError> {
@@ -494,7 +533,7 @@ fn canvas(
         .args(["-hide_banner", "-nostats", "-loglevel", "error"])
         .input(image)
         .arg("-vf")
-        .arg(motion::drawn_canvas_filter(source, width, height))
+        .arg(filter)
         .args(["-frames:v", "1", "-f", "rawvideo", "-"]);
     let finished = command.spawn()?.wait_until(CANVAS_TIMEOUT)?.ok()?;
     let (w, h) = (width as usize, height as usize);
@@ -698,13 +737,19 @@ mod tests {
                     let (x, y) = ((gx * STEP) as f64, (gy * STEP) as f64);
                     let (u, v) = to_canvas(x, y);
                     #[allow(clippy::cast_possible_truncation)]
-                    let here = drawer.depth.at(x0 + u as f32 * fw, y0 + v as f32 * fh);
+                    let (px, py) = (x0 + u as f32 * fw, y0 + v as f32 * fh);
+                    let here = drawer.depth.at(px, py);
+                    let share = f64::from(match drawer.beside {
+                        None => 1.0,
+                        Some(Beside::Across) => hold(px),
+                        Some(Beside::Down) => hold(py),
+                    });
                     let dd = (here - focus).clamp(-clip, clip);
                     let ox =
                         f64::from(dd) * -d.sx - d.breath * f64::from(here) * (x - w as f64 / 2.0);
                     let oy =
                         f64::from(dd) * -d.sy - d.breath * f64::from(here) * (y - h as f64 / 2.0);
-                    let (u, v) = to_canvas(x + ox, y + oy);
+                    let (u, v) = to_canvas(x + share * ox, y + share * oy);
                     #[allow(clippy::cast_possible_truncation)]
                     {
                         map_x[gy * gw + gx] = (u * cw) as f32;
@@ -753,7 +798,16 @@ mod tests {
             }
         }
 
-        for (out_w, out_h) in [(320usize, 180usize), (322, 182), (1920, 1080)] {
+        // The last two are panels (D-240): the canvas is wider than the
+        // picture, then taller.
+        let filled = [0.02, 0.0, 0.96, 1.0];
+        for (out_w, out_h, crop, beside) in [
+            (320usize, 180usize, filled, None),
+            (322, 182, filled, None),
+            (1920, 1080, filled, None),
+            (320, 180, [-1.0, 0.0, 3.0, 1.0], Some(Beside::Across)),
+            (320, 180, [0.0, -0.5, 1.0, 2.0], Some(Beside::Down)),
+        ] {
             let (cw, ch) = (out_w + 64, out_h + 36);
             let y: Vec<u8> = (0..cw * ch)
                 .map(|k| ((k * 37 + (k / cw) * 13) & 0xff) as u8)
@@ -822,7 +876,8 @@ mod tests {
                 fps: 30,
                 out_w,
                 out_h,
-                crop: [0.02, 0.0, 0.96, 1.0],
+                crop,
+                beside,
                 scale: 1.32,
             };
 

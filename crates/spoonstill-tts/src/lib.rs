@@ -34,6 +34,7 @@ pub mod kokoro;
 mod local;
 pub mod pace;
 pub mod piper;
+mod together;
 
 use std::path::Path;
 
@@ -338,6 +339,35 @@ pub trait Provider: Send + Sync {
         destination: &Path,
         cancel: &Cancel,
     ) -> Result<Spoken, TtsError>;
+
+    /// How many of `lines`, counted from the first, one request would carry
+    /// (D-241). One means a line at a time, which is what a provider that
+    /// makes no requests should answer.
+    fn fit_together(&self, _lines: &[Request<'_>]) -> usize {
+        1
+    }
+
+    /// Say `lines` in **one** request, each into its own destination. It is
+    /// asked once, except that a service turning this machine away is waited
+    /// out as [`Provider::speak`] waits it out. A destination afterwards holds its whole line or nothing.
+    /// `ffmpeg` is for looking at what came back.
+    ///
+    /// # Errors
+    ///
+    /// Any [`TtsError`]. The caller tries again, or asks for the lines one at a
+    /// time. [`TtsError::worth_asking_later`] tells a service that faltered
+    /// from lines that cannot be told apart.
+    fn speak_together(
+        &self,
+        _lines: &[(Request<'_>, &Path)],
+        _ffmpeg: &Path,
+        _cancel: &Cancel,
+    ) -> Result<Spoken, TtsError> {
+        Err(TtsError::BadRequest {
+            provider: self.id().to_owned(),
+            detail: "it says one line at a time".to_owned(),
+        })
+    }
 }
 
 /// The providers this build has.

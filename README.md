@@ -202,7 +202,9 @@ English word the way Hindi says them, and cuts and camera take their cues from
 Hindi words as they do from English ones.
 
 - **edge** talks to Microsoft's free online service through `edge-tts`, which
-  `still voices --install` sets up. The service is rate-limited. When it stops
+  `still voices --install` sets up. The service cuts a machine off after a few
+  hundred requests, so a render sends up to eight neighbouring lines in one and
+  cuts the answer apart in the silence between them. When the service stops
   answering, the render waits for it while it encodes what is already spoken,
   and a line that keeps failing is retried after the others. Stopping loses
   nothing. Keep `edge-tts` at 7.4 or newer (**Update voice tool** in
@@ -282,9 +284,11 @@ still render holiday --aspect shorts --resolution 1080p
 `landscape`, `portrait` and `square`. The size names the short edge, and 4K is
 the maximum.
 
-A picture is scaled to cover the frame and cropped to its shape, never
-letterboxed. If your pictures are smaller than the frame, `validate` and
-`render` say so and suggest a `--short-edge` that avoids upscaling.
+A picture within 2% of the frame's shape fills it. Any other picture, such as a
+tall manga panel in a 16:9 film, is shown whole on a blurred, darker copy of
+itself. `--fit crop` fills the frame with those too, and cuts off what does not
+fit. If your pictures are smaller than the frame, `validate` and `render` say
+so and suggest a `--short-edge` that avoids upscaling.
 
 ## Speed and caching
 
@@ -349,6 +353,7 @@ Every command takes `--help`.
 | `--camera classic\|recap` · `--living on\|off` | Camera, and depth parallax under `recap`. |
 | `--aspect RATIO` | `16:9`, `9:16`, `1:1`, or a name such as `shorts`. |
 | `--resolution SIZE` · `--short-edge PIXELS` | Output size, one or the other. |
+| `--fit blur\|crop` | A picture of another shape: whole on a blurred background, or cropped. |
 | `--fps N` | Frame rate. |
 | `--encoder auto\|off\|NAME` | Hardware encoder, libx264, or a named encoder. |
 | `--keep-cache` | Keep every old cached scene. |
@@ -366,6 +371,7 @@ output: out.mp4
 aspect: 16:9            # 16:9 · 9:16 · 1:1
 resolution: 1080p       # 720p · 1080p · 1440p · 2160p  (or short_edge: 1080)
 fps: 30
+fit: blur               # or crop: how a picture of another shape is shown
 camera: classic         # or recap
 # manifest: shots.csv   # a scene list under another name; scenes.csv is found without this
 motion_seed: v2         # v2 ties each move to its picture, so reordering re-encodes nothing
@@ -524,13 +530,13 @@ scripts; the app updating itself on both systems; and, on macOS, the
 
 | | |
 |---|---|
-| Rust | **~74,700 lines** across 6 crates and the Tauri app |
+| Rust | **~78,000 lines** across 6 crates and the Tauri app |
 | UI | ~6,100 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1070 `#[test]` functions** and 24 integration suites |
+| Tests | **1113 `#[test]` functions** and 26 integration suites |
 
 | Document | |
 |---|---|
-| [`decisions.md`](decisions.md) | 206 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 208 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones and their exit gates. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks, with commands to reproduce them. |
 | [`PROCESS.md`](PROCESS.md) | How changes are made and proven. |

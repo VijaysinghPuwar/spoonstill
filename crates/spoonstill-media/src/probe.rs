@@ -106,6 +106,9 @@ pub struct Stream {
     pub color_primaries: Option<String>,
     /// Transfer characteristics.
     pub color_transfer: Option<String>,
+    /// How far the first frame is turned as it is decoded, in degrees: a
+    /// photograph's EXIF orientation. Known only to [`probe_still`].
+    pub rotation: Option<f64>,
     /// Coded width, video only.
     pub width: Option<u32>,
     /// Coded height, video only.
@@ -198,6 +201,10 @@ impl ProbeResult {
 
     /// Source geometry for a still, refusing a file that is not usable as one.
     ///
+    /// The size it is *drawn* at: one that lies on its side is turned upright
+    /// here, as FFmpeg turns it before any filter sees it (D-240). Needs
+    /// [`probe_still`], because no other probe knows.
+    ///
     /// # Errors
     ///
     /// [`MediaError::UnusableInput`] when the file carries no video stream, or
@@ -213,16 +220,17 @@ impl ProbeResult {
             .as_deref()
             .and_then(parse_ratio)
             .unwrap_or((1, 1));
-        spoonstill_core::SourceGeometry::new(
-            video.width.unwrap_or(0),
-            video.height.unwrap_or(0),
-            num,
-            den,
-        )
-        .map_err(|e| MediaError::UnusableInput {
-            path: self.path.clone(),
-            detail: e.to_string(),
-        })
+        let (width, height) = (video.width.unwrap_or(0), video.height.unwrap_or(0));
+        // A quarter turn either way. A half turn and a mirror keep the shape.
+        let on_its_side = video
+            .rotation
+            .is_some_and(|degrees| (degrees.abs() - 90.0).abs() < 1.0);
+        spoonstill_core::SourceGeometry::new(width, height, num, den)
+            .map(|stored| if on_its_side { stored.turned() } else { stored })
+            .map_err(|e| MediaError::UnusableInput {
+                path: self.path.clone(),
+                detail: e.to_string(),
+            })
     }
 }
 
@@ -234,7 +242,25 @@ impl ProbeResult {
 /// `ffprobe` refuses the file, or [`MediaError::UnreadableProbe`] if the JSON
 /// is not what we asked for.
 pub fn probe(tools: &Tools, path: &Path, timeout: Duration) -> Result<ProbeResult, MediaError> {
-    probe_inner(tools, path, timeout, false)
+    probe_inner(tools, path, timeout, Read::Headers)
+}
+
+/// Probe a still, and which way up it is drawn (D-240).
+///
+/// The one thing [`probe`] cannot say: a photograph's EXIF orientation is on
+/// its decoded frame, not on its stream. So this decodes that frame, which
+/// took 45 ms against 18 ms on a 2752x1536 JPEG and 34 ms against 27 ms on a
+/// 768x1376 PNG.
+///
+/// # Errors
+///
+/// As [`probe`].
+pub fn probe_still(
+    tools: &Tools,
+    path: &Path,
+    timeout: Duration,
+) -> Result<ProbeResult, MediaError> {
+    probe_inner(tools, path, timeout, Read::FirstFrame)
 }
 
 /// Probe a file and decode it fully to count frames.
@@ -250,7 +276,7 @@ pub fn probe_counting_frames(
     path: &Path,
     timeout: Duration,
 ) -> Result<ProbeResult, MediaError> {
-    probe_inner(tools, path, timeout, true)
+    probe_inner(tools, path, timeout, Read::EveryFrame)
 }
 
 /// How many times a probe that ran out of time is tried again (D-179).
@@ -274,13 +300,24 @@ pub fn probe_counting_frames(
 /// hiccuped once.
 const PROBE_RETRIES: u32 = 1;
 
+/// How much of a file one probe reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// What the file says about itself.
+    Headers,
+    /// And its first frame, decoded.
+    FirstFrame,
+    /// And every frame, decoded and counted.
+    EveryFrame,
+}
+
 fn probe_inner(
     tools: &Tools,
     path: &Path,
     timeout: Duration,
-    count_frames: bool,
+    read: Read,
 ) -> Result<ProbeResult, MediaError> {
-    with_retries(|| probe_once(tools, path, timeout, count_frames))
+    with_retries(|| probe_once(tools, path, timeout, read))
 }
 
 /// Run `attempt` again if — and only if — it ran out of time.
@@ -307,7 +344,7 @@ fn probe_once(
     tools: &Tools,
     path: &Path,
     timeout: Duration,
-    count_frames: bool,
+    read: Read,
 ) -> Result<ProbeResult, MediaError> {
     let mut command = FfmpegCommand::new(tools.ffprobe());
     command.args([
@@ -319,8 +356,14 @@ fn probe_once(
         "-show_format",
         "-show_streams",
     ]);
-    if count_frames {
-        command.args(["-count_frames"]);
+    match read {
+        Read::Headers => {}
+        Read::FirstFrame => {
+            command.args(["-show_frames", "-read_intervals", "%+#1"]);
+        }
+        Read::EveryFrame => {
+            command.args(["-count_frames"]);
+        }
     }
     // `--` would be ideal, but ffprobe has no such separator. `-i` is what
     // keeps a filename beginning with `-` from being read as an option.
@@ -349,7 +392,17 @@ pub fn parse_probe_json(path: &Path, stdout: &[u8]) -> Result<ProbeResult, Media
     })?;
 
     let format = raw.format.unwrap_or_default();
-    let streams = raw.streams.into_iter().map(Stream::from_raw).collect();
+    let mut streams: Vec<Stream> = raw.streams.into_iter().map(Stream::from_raw).collect();
+    for frame in raw.frames {
+        let turn = frame.side_data_list.iter().find_map(|data| data.rotation);
+        if let Some(stream) = streams
+            .iter_mut()
+            .find(|s| Some(s.index) == frame.stream_index)
+            && let Some(degrees) = turn
+        {
+            stream.rotation = Some(degrees);
+        }
+    }
 
     Ok(ProbeResult {
         path: path.to_path_buf(),
@@ -372,6 +425,7 @@ impl Stream {
             color_space: raw.color_space,
             color_primaries: raw.color_primaries,
             color_transfer: raw.color_transfer,
+            rotation: None,
             width: raw.width,
             height: raw.height,
             // ffprobe reports `0:1`, `N/A`, or nothing at all for a stream with
@@ -420,7 +474,21 @@ fn parse_f64(text: &str) -> Option<f64> {
 struct RawProbe {
     #[serde(default)]
     streams: Vec<RawStream>,
+    #[serde(default)]
+    frames: Vec<RawFrame>,
     format: Option<RawFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFrame {
+    stream_index: Option<u32>,
+    #[serde(default)]
+    side_data_list: Vec<RawSideData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSideData {
+    rotation: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -645,6 +713,29 @@ mod tests {
         let g = p.source_geometry().unwrap();
         assert_eq!(g.sar(), (16, 11));
         assert!(!g.has_square_pixels());
+    }
+
+    /// D-240. Captured from a photograph with EXIF orientation 6, with an
+    /// aspect ratio added: turning a picture turns its pixels too.
+    #[test]
+    fn a_photograph_on_its_side_is_turned_with_its_pixels() {
+        let turned = |rotation: &str| {
+            let json = format!(
+                r#"{{"frames":[{{"media_type":"video","stream_index":0,"width":720,"height":576,
+                    "side_data_list":[{{"side_data_type":"3x3 displaymatrix","rotation":{rotation}}},
+                    {{"side_data_type":"EXIF metadata","size":14}}]}}],
+                    "streams":[{{"index":0,"codec_type":"video","codec_name":"mjpeg",
+                    "width":720,"height":576,"sample_aspect_ratio":"16:11"}}]}}"#
+            );
+            let g = parse(&json).source_geometry().unwrap();
+            (g.width(), g.height(), g.sar(), g.is_turned())
+        };
+        for side in ["-90", "90"] {
+            assert_eq!(turned(side), (576, 720, (11, 16), true), "{side}");
+        }
+        for upright in ["0", "-180", "180"] {
+            assert_eq!(turned(upright), (720, 576, (16, 11), false), "{upright}");
+        }
     }
 
     /// D-021: the stream's duration wins over the container's.

@@ -734,9 +734,8 @@ impl fmt::Display for ProblemKind {
                 write!(
                     f,
                     "{scenes} of {total} still{} {} smaller than the \
-                     {out_width}x{out_height} frame and will be enlarged to \
-                     fill it — the smallest is scene {smallest} at \
-                     {width}x{height}; ",
+                     {out_width}x{out_height} frame and will be enlarged — \
+                     the smallest is scene {smallest} at {width}x{height}; ",
                     if *total == 1 { "" } else { "s" },
                     if *scenes == 1 { "is" } else { "are" }
                 )?;
