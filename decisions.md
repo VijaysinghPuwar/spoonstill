@@ -12751,9 +12751,10 @@ filter graph, so Windows gains it as well.
   The picture reader is a quantized model CoreML does not take. The depth model,
   once ONNX Runtime has rewritten it, is twice as fast with two readers (53 ms a
   picture against 98 for four on the processor) and gives the same maps — but
-  two readers starting with nothing compiled yet sometimes never answered, and
-  the compiled copies reached 1.2 GB. At most a minute of a 27-minute film is
-  not worth a render that may hang.
+  in two of five starts with several readers, one had not answered after 22 and
+  40 seconds, where the others took under three. Why was not found. The compiled
+  copies also reached 1.2 GB. At most a minute of a 27-minute film is not worth
+  a render that may hang.
 - **More from the encoder chip.** It gives 230 frames a second at 1080p however
   many scenes share it. Priority, real-time, reference frames, entropy coding,
   profile and pixel format change nothing or cost speed.
