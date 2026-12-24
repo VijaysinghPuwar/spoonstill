@@ -196,6 +196,20 @@ pub struct Capacity {
 }
 
 impl Capacity {
+    /// The most workers this run may grow to while it runs (D-243): what the
+    /// cores and the budget allow, once "free just now" has had its say about
+    /// how many start. The same as [`Capacity::jobs`] when nothing was read as
+    /// free, which is a machine that will not say or an operator who has said.
+    #[must_use]
+    pub fn most(&self) -> usize {
+        if self.by_free.is_none() {
+            return self.jobs;
+        }
+        self.by_memory
+            .map_or(self.by_cores, |budget| budget.min(self.by_cores))
+            .max(self.jobs)
+    }
+
     /// Whether the memory budget, not the core count, decided this.
     #[must_use]
     pub fn limited_by_memory(&self) -> bool {
@@ -276,6 +290,38 @@ pub fn plan_measured(
         per_worker,
         budget,
         by_free,
+    }
+}
+
+/// Memory left alone when a render that is already running takes another
+/// worker (D-243).
+///
+/// The cost of a worker is itself modelled above what it is measured at
+/// ([`worker_memory_bytes`]), so this is what the operator's other programs
+/// have to open a few more windows in, not the worker's own margin.
+pub const JOIN_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Free memory below which a running render gives a worker up (D-243).
+///
+/// Well under what [`JOIN_HEADROOM_BYTES`] leaves, so a worker that joined
+/// does not make the reading that sends it away again.
+pub const LEAVE_BELOW_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Whether a render that is running has room for another worker, given what is
+/// free now (D-243).
+///
+/// The workers already running, the voice and every other program have taken
+/// theirs by the time this is read, so unlike [`plan`] it keeps nothing back
+/// for them. A machine that will not say what is free changes nothing.
+#[must_use]
+pub fn room_now(output: OutputSpec, graphics: bool, free: Option<u64>) -> crate::pool::Room {
+    use crate::pool::Room;
+    match free {
+        Some(free) if free < LEAVE_BELOW_BYTES => Room::Fewer,
+        Some(free) if free >= worker_memory_bytes(output, graphics) + JOIN_HEADROOM_BYTES => {
+            Room::More
+        }
+        _ => Room::Enough,
     }
 }
 
@@ -589,5 +635,45 @@ mod tests {
         );
         let starved = plan_measured(qhd, true, budget, Some(0), 8);
         assert_eq!(starved.jobs, 1, "a render must always be possible");
+    }
+
+    /// D-243. The author's own render, as arithmetic: 4K on a card, on a
+    /// 16 GB machine with ten cores, begun with 3 GB to spare. Two start, and
+    /// five may run.
+    #[test]
+    fn a_render_begun_on_a_busy_machine_may_grow_to_what_the_machine_affords() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let uhd = spec(Resolution::Uhd2160);
+        let busy = plan_measured(uhd, true, Some(11 * GB), Some(3 * GB), 5);
+        assert_eq!((busy.jobs, busy.most()), (2, 5));
+        // The budget still has the last word: 8 GB never grows past it.
+        let small = plan_measured(uhd, true, EIGHT_GB_BUDGET, Some(2 * GB), 5);
+        assert_eq!((small.jobs, small.most()), (1, 4));
+        // And an operator who said how much to use is not second-guessed.
+        let told = plan_measured(uhd, true, Some(3 * GB), None, 5);
+        assert_eq!(told.most(), told.jobs);
+    }
+
+    /// D-243. A worker that has just joined must not be the reason one
+    /// leaves: after paying for it in full there is still more free than the
+    /// level that sends one away.
+    #[test]
+    fn joining_does_not_cause_leaving() {
+        use crate::pool::Room;
+        for resolution in [Resolution::Fhd1080, Resolution::Uhd2160] {
+            for graphics in [false, true] {
+                let out = spec(resolution);
+                let cost = worker_memory_bytes(out, graphics);
+                let least = cost + JOIN_HEADROOM_BYTES;
+                assert_eq!(room_now(out, graphics, Some(least)), Room::More);
+                assert_eq!(room_now(out, graphics, Some(least - 1)), Room::Enough);
+                assert_ne!(room_now(out, graphics, Some(least - cost)), Room::Fewer);
+                assert_eq!(
+                    room_now(out, graphics, Some(LEAVE_BELOW_BYTES - 1)),
+                    Room::Fewer
+                );
+                assert_eq!(room_now(out, graphics, None), Room::Enough);
+            }
+        }
     }
 }

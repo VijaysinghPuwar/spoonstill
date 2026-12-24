@@ -13,6 +13,7 @@
 mod ahead;
 pub mod arrange;
 pub mod audio;
+mod awake;
 pub mod capacity;
 pub mod catalogue;
 pub mod chapter;

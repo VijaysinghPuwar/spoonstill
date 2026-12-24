@@ -3,7 +3,7 @@
 //! This module owns three separable things, and keeping them separate is the
 //! point:
 //!
-//! - **[`SubtitleTheme`]** — the nineteen looks an operator can choose between,
+//! - **[`SubtitleTheme`]** — the twenty looks an operator can choose between,
 //!   each resolving to a [`ThemeStyle`] of plain numbers and colours. Every
 //!   length is a *fraction* of the output frame, never a pixel, so one theme
 //!   means the same thing at 720p and at 4K and in all three of D-070's
@@ -37,6 +37,7 @@
 use core::fmt;
 
 use crate::chapter::{ends_clause, ends_sentence, parts_after};
+use crate::geometry::OutputSpec;
 use crate::hindi;
 use crate::speech::{Pause, Speech};
 
@@ -218,7 +219,7 @@ impl fmt::Display for Placement {
     }
 }
 
-/// The nineteen caption looks.
+/// The twenty caption looks.
 ///
 /// They span the actual editorial decisions rather than arbitrary colours:
 /// outlined or boxed, dark or light, quiet or loud, line-timed or word-timed.
@@ -288,13 +289,18 @@ pub enum SubtitleTheme {
     /// Geometric Orbitron capitals inside a translucent navy status plate with
     /// a crisp cyan border and ambient glow. LitRPG and manhwa system windows.
     System,
+    /// The whole line at once on a quiet dark plate, grey, each word turning
+    /// white as it is said and staying white. Nothing pops, grows or moves,
+    /// and the plate holds the line apart from lettering in the picture
+    /// (D-245).
+    Lyric,
 }
 
 impl SubtitleTheme {
     /// Every theme, in the order a chooser should offer them.
     ///
     /// [`SubtitleTheme::Classic`] is first because it is the default.
-    pub const ALL: [SubtitleTheme; 19] = [
+    pub const ALL: [SubtitleTheme; 20] = [
         SubtitleTheme::Classic,
         SubtitleTheme::Boxed,
         SubtitleTheme::Band,
@@ -314,6 +320,7 @@ impl SubtitleTheme {
         SubtitleTheme::Storybook,
         SubtitleTheme::Cinematic,
         SubtitleTheme::System,
+        SubtitleTheme::Lyric,
     ];
 
     /// The name in `project.yaml`, on the command line, and in the cache key.
@@ -339,6 +346,7 @@ impl SubtitleTheme {
             SubtitleTheme::Storybook => "storybook",
             SubtitleTheme::Cinematic => "cinematic",
             SubtitleTheme::System => "system",
+            SubtitleTheme::Lyric => "lyric",
         }
     }
 
@@ -399,6 +407,9 @@ impl SubtitleTheme {
             }
             SubtitleTheme::System => {
                 "Squared tech capitals on a navy HUD plate with a cyan border. LitRPG system panels."
+            }
+            SubtitleTheme::Lyric => {
+                "The whole line on a dark plate, each word turning white as it is said. Nothing moves."
             }
         }
     }
@@ -912,6 +923,35 @@ impl SubtitleTheme {
                 max_lines: 1,
                 max_chars: 24,
             },
+            // One line of at most 42 characters, the line length broadcast
+            // subtitles are written to, because the whole of it is there to
+            // be read from the first word. The plate is dark enough that the
+            // grey still reads at 3:1, the bar for large type, over white.
+            SubtitleTheme::Lyric => ThemeStyle {
+                weight: Weight::SemiBold,
+                size: 0.050,
+                line_spacing: 1.2,
+                tracking: 0.0,
+                uppercase: false,
+                word_gap: 0.0,
+                fill: Rgba::new(255, 255, 255, 255),
+                outline: Rgba::NONE,
+                outline_width: 0.0,
+                shadow: Rgba::NONE,
+                shadow_offset: 0.0,
+                shadow_blur: 0.0,
+                backdrop: Backdrop::Fitted,
+                backdrop_fill: Rgba::new(12, 13, 16, 194),
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.55,
+                padding_y: 0.26,
+                radius: 0.34,
+                margin: 0.075,
+                max_width: 0.84,
+                max_lines: 1,
+                max_chars: 42,
+            },
             SubtitleTheme::System => ThemeStyle {
                 weight: Weight::Tech,
                 size: 0.043,
@@ -956,6 +996,7 @@ impl SubtitleTheme {
                 bounce: true,
                 reveal: false,
                 boxed: None,
+                ahead: None,
             }),
             // Recap Forge's `clean_pop_scale`: 115% down to 100% in 0.12 s,
             // eased out, no bounce — a word that lands rather than springs.
@@ -970,6 +1011,7 @@ impl SubtitleTheme {
                 bounce: false,
                 reveal: false,
                 boxed: None,
+                ahead: None,
             }),
             SubtitleTheme::Reveal => Some(Highlight {
                 fill: Rgba::new(255, 214, 10, 255),
@@ -982,6 +1024,7 @@ impl SubtitleTheme {
                 bounce: false,
                 reveal: true,
                 boxed: None,
+                ahead: None,
             }),
             SubtitleTheme::WordBox => Some(Highlight {
                 fill: Rgba::new(255, 255, 255, 255),
@@ -994,6 +1037,20 @@ impl SubtitleTheme {
                 bounce: true,
                 reveal: false,
                 boxed: Some(Rgba::new(124, 58, 237, 255)),
+                ahead: None,
+            }),
+            SubtitleTheme::Lyric => Some(Highlight {
+                fill: Rgba::new(255, 255, 255, 255),
+                grow: 1.0,
+                words: 9,
+                chars: 42,
+                capitals: false,
+                pop_seconds: 0.0,
+                pop_from: 1.0,
+                bounce: false,
+                reveal: false,
+                boxed: None,
+                ahead: Some(Rgba::new(158, 162, 170, 255)),
             }),
             // Timed by the word for where its lines break and when they show,
             // and lighting none: the line is one colour, as Recap Forge's
@@ -1009,6 +1066,7 @@ impl SubtitleTheme {
                 bounce: false,
                 reveal: false,
                 boxed: None,
+                ahead: None,
             }),
             SubtitleTheme::Storybook => Some(Highlight {
                 fill: Rgba::new(255, 214, 10, 255),
@@ -1021,6 +1079,7 @@ impl SubtitleTheme {
                 bounce: false,
                 reveal: false,
                 boxed: None,
+                ahead: None,
             }),
             SubtitleTheme::Cinematic => Some(Highlight {
                 fill: Rgba::new(255, 62, 62, 255),
@@ -1033,6 +1092,7 @@ impl SubtitleTheme {
                 bounce: false,
                 reveal: false,
                 boxed: None,
+                ahead: None,
             }),
             _ => None,
         }
@@ -1070,6 +1130,10 @@ pub struct Highlight {
     pub reveal: bool,
     /// A rounded box of this colour behind the word being said (D-222).
     pub boxed: Option<Rgba>,
+    /// The colour of the words not said yet, for a line that is all there from
+    /// its first word and lights as it is read (D-245). `None` draws them like
+    /// the rest.
+    pub ahead: Option<Rgba>,
 }
 
 impl Highlight {
@@ -1078,7 +1142,38 @@ impl Highlight {
     /// whole cue (D-222).
     #[must_use]
     pub fn lights(&self, base: Rgba) -> bool {
-        self.fill != base || self.grow > 1.0 || self.reveal || self.boxed.is_some()
+        self.fill != base
+            || self.grow > 1.0
+            || self.reveal
+            || self.boxed.is_some()
+            || self.ahead.is_some()
+    }
+
+    /// The same look with its lines cut to what the frame is wide enough for
+    /// (D-245).
+    ///
+    /// The two looks that show a line whole hold about forty characters, which
+    /// is one line of a 16:9 frame. A Short is a third as wide for its height,
+    /// and the line was shrunk to fit it: about four tenths of the size, on
+    /// the screen that is watched on a phone. It is cut into more lines
+    /// instead, and shrunk by a fifth at most. The looks that show two or
+    /// three words at a time already fit and are left alone.
+    #[must_use]
+    pub fn on_frame(self, style: &ThemeStyle, output: OutputSpec) -> Self {
+        /// A character's average width against the type size, for the bundled
+        /// faces at these weights.
+        const WIDE: f64 = 0.56;
+        if !self.reveal && self.ahead.is_none() {
+            return self;
+        }
+        let line = f64::from(output.width()) * style.max_width;
+        let letter = f64::from(output.height()) * style.size * WIDE;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let fits = (line / letter * 1.25) as usize;
+        Highlight {
+            chars: self.chars.min(fits.max(12)),
+            ..self
+        }
     }
 
     /// The size of a cue `age` seconds after it appeared: from
@@ -2387,6 +2482,11 @@ impl SubtitleSpec {
         // together, and a segment kept from then would be handed back under
         // the same name. The gap is in the key for the looks that set one, so
         // the sixteen that do not key exactly as they always have.
+        // D-244, the same way: a revealing line's newest word used to grow over
+        // the gap before it, and grows away from it now.
+        if self.theme.highlight().is_some_and(|h| h.reveal) {
+            fields.push("pop=from-the-gap".to_owned());
+        }
         let gap = self.theme.style().word_gap;
         if gap > 0.0 {
             fields.push(format!("gap={gap}"));
@@ -2467,6 +2567,9 @@ mod tests {
                         format!("gap={gap}")
                     ]
                 );
+            } else if theme == SubtitleTheme::Reveal {
+                // D-244: drawn differently, so kept differently.
+                assert_eq!(fields, ["theme=reveal", "place=bottom", "pop=from-the-gap"]);
             } else {
                 assert_eq!(
                     fields,
@@ -3481,6 +3584,39 @@ mod tests {
     }
 
     // --- word-timed captions (D-220) ------------------------------------------
+
+    /// D-245. Forty characters fill a 16:9 line; a Short gets as many as it
+    /// can show at a readable size, and the short looks are not touched.
+    #[test]
+    fn a_whole_line_is_cut_to_the_frame_it_is_on() {
+        use crate::Aspect;
+        let on = |theme: SubtitleTheme, aspect| {
+            let output = OutputSpec::new(aspect, 1080, 30).unwrap();
+            let look = theme.highlight().unwrap();
+            (look.chars, look.on_frame(&theme.style(), output).chars)
+        };
+        for theme in SubtitleTheme::ALL {
+            let Some(look) = theme.highlight() else {
+                continue;
+            };
+            let (whole, wide) = on(theme, Aspect::Landscape16x9);
+            assert_eq!(whole, wide, "{theme} changed at 16:9");
+            let (_, tall) = on(theme, Aspect::Portrait9x16);
+            if look.reveal || look.ahead.is_some() {
+                assert!((15..=24).contains(&tall), "{theme}: {tall}");
+            } else {
+                assert_eq!(whole, tall, "{theme} changed at 9:16");
+            }
+        }
+    }
+
+    /// D-245. Every theme whose words differ as they are said must say so, or
+    /// a cue is drawn once and never lights.
+    #[test]
+    fn a_look_with_words_to_come_lights_them() {
+        let look = SubtitleTheme::Lyric.highlight().unwrap();
+        assert!(look.lights(SubtitleTheme::Lyric.style().fill));
+    }
 
     fn karaoke() -> Highlight {
         SubtitleTheme::Karaoke

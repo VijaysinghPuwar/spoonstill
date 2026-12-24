@@ -29,7 +29,7 @@ command-line tool, `still`. Both run the same engine.
   offline), or silence. Mix them in one film.
 - **Camera**: classic Ken Burns, or a recap camera with eased moves, punch,
   whip and dissolve cuts, and depth parallax.
-- **Subtitles**: 19 styles, 7 of them timed word by word, and an optional
+- **Subtitles**: 20 styles, 8 of them timed word by word, and an optional
   `.srt`.
 - **Output**: H.264 and AAC in MP4, at 16:9, 9:16 or 1:1, from 720p to 4K.
 - **Caching**: scenes render in parallel and are cached by content, so a
@@ -232,7 +232,7 @@ still render holiday --no-subtitles --srt        # clean picture, .srt beside th
 | | Styles |
 |---|---|
 | Static | `classic` (default), `boxed`, `band`, `card`, `punch`, `minimal`, `recap`, `bold`, `glow`, `pill`, `stranger`, `system` |
-| Word by word | `karaoke`, `pop`, `reveal`, `wordbox`, `storyglow`, `storybook`, `cinematic` |
+| Word by word | `karaoke`, `pop`, `reveal`, `wordbox`, `storyglow`, `storybook`, `cinematic`, `lyric` |
 
 `still subtitles` describes each one.
 
@@ -264,7 +264,8 @@ short zoom punch and some whip or dissolve. A line that says time has passed
 the Kokoro install it also reads the pictures: moves aim at points of
 interest, pushes go into thought bubbles, action panels get sharper cuts, and
 a depth model lets near and far parts slide against each other (`--living off`
-turns that off).
+turns that off). In a wide film a tall panel with the time for it may be read
+down, top to bottom, the way a webtoon is.
 
 ## Size and shape
 
@@ -293,8 +294,9 @@ so and suggest a `--short-edge` that avoids upscaling.
 ## Speed and caching
 
 - Scenes render in parallel: one worker per two CPU cores, up to 4 (up to 8
-  when a graphics card encodes), and fewer if free memory is short. `--jobs`
-  overrides it. A scene starts encoding as soon as its narration is ready.
+  when a graphics card encodes), and fewer if free memory is short. The number
+  follows the memory while the film is made: more when some is freed, fewer
+  when it runs short. `--jobs` fixes it. A scene starts encoding as soon as its narration is ready.
   With the processor encoding, `--jobs 1` and `--jobs 4` give byte-identical
   files.
 - Every narration and every finished scene is cached under a hash of its
@@ -532,11 +534,11 @@ scripts; the app updating itself on both systems; and, on macOS, the
 |---|---|
 | Rust | **~78,000 lines** across 6 crates and the Tauri app |
 | UI | ~6,100 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1114 `#[test]` functions** and 26 integration suites |
+| Tests | **1128 `#[test]` functions** and 26 integration suites |
 
 | Document | |
 |---|---|
-| [`decisions.md`](decisions.md) | 208 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 213 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones and their exit gates. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks, with commands to reproduce them. |
 | [`PROCESS.md`](PROCESS.md) | How changes are made and proven. |

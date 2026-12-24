@@ -1798,6 +1798,9 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
                 if reused { "  (reused)" } else { "" }
             );
         }
+        FilmEvent::Workers { jobs } => {
+            println!("  now {jobs} at a time, by the memory free");
+        }
         FilmEvent::Retrying { id, detail, .. } => {
             eprintln!("  later  {id}: asked again after the other scenes — {detail}");
         }

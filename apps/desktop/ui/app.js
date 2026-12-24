@@ -2605,6 +2605,12 @@ async function render() {
       el("progress-line").textContent = `0 of ${event.scenes}`;
       return;
     }
+    if (event.kind === "workers") {
+      // D-243: the pool follows the memory that is free, so the number in
+      // the first line stops being true. Say the new one.
+      note(`now ${event.jobs} at a time, by the memory free`);
+      return;
+    }
     if (event.kind === "memoryPressure") {
       // Arrives before any worker starts. What it warns about is a machine
       // that stops responding, and a message drawn afterwards is one nobody
@@ -3860,7 +3866,7 @@ function drawThemes(focusOption) {
     row.querySelector(".t-desc").textContent = theme.description;
     // D-091 again: the row says which state it is in, rather than leaving a
     // highlight to imply it — and marks the word-timed looks so an operator
-    // scanning nineteen themes sees which ones follow each spoken word.
+    // scanning twenty themes sees which ones follow each spoken word.
     row.querySelector(".t-mark").textContent = selected
       ? "\u2713 Selected"
       : theme.default

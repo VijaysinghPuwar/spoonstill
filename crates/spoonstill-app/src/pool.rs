@@ -322,7 +322,7 @@ where
         items,
         order,
         first_jobs,
-        second_jobs,
+        &Elastic::fixed(second_jobs),
         cancel,
         &Requeue::never(),
         first,
@@ -397,7 +397,7 @@ pub fn pipeline_requeuing<T, A, B, E1, E2, F, G>(
     items: &[T],
     order: &[usize],
     first_jobs: usize,
-    second_jobs: usize,
+    second_jobs: &Elastic<'_>,
     cancel: &Cancel,
     requeue: &Requeue<'_, E1>,
     first: F,
@@ -427,7 +427,14 @@ where
     }
 
     let producers = first_jobs.clamp(1, items.len());
-    let consumers = second_jobs.clamp(1, items.len());
+    let consumers = second_jobs
+        .most
+        .max(second_jobs.start)
+        .clamp(1, items.len());
+    let crew = Mutex::new(Crew {
+        running: second_jobs.start.clamp(1, consumers),
+        since: std::time::Instant::now(),
+    });
 
     let next = AtomicUsize::new(0);
     let first_failed = AtomicBool::new(false);
@@ -524,17 +531,27 @@ where
                 // Last one out tells every waiting consumer that nothing more
                 // is coming. Under the lock, so a consumer cannot check `live`
                 // and then miss the notification.
-                if let Ok(mut handoff) = handoff.lock() {
+                let last = handoff.lock().is_ok_and(|mut handoff| {
                     handoff.live -= 1;
-                }
+                    handoff.live == 0
+                });
                 arrived.notify_all();
+                if last {
+                    (second_jobs.first_done)();
+                }
             });
         }
 
-        for _ in 0..consumers {
-            scope.spawn(|| {
+        for place in 0..consumers {
+            let (handoff, arrived, crew) = (&handoff, &arrived, &crew);
+            let (firsts, seconds) = (&firsts, &seconds);
+            let (first_failed, second) = (&first_failed, &second);
+            scope.spawn(move || {
                 loop {
-                    let Some((index, value)) = take(&handoff, &arrived) else {
+                    if !on_the_crew(place, second_jobs, crew, handoff) {
+                        return;
+                    }
+                    let Some((index, value)) = take(handoff, arrived) else {
                         return;
                     };
 
@@ -569,11 +586,128 @@ where
     (into_outcomes(firsts, why), into_outcomes(seconds, why))
 }
 
+/// How many stage-two workers may run, decided while they run (D-243).
+///
+/// The count used to be settled once, before anything started. On 2026-12-21 a
+/// 381-scene film began while other programs and the voice held most of a
+/// 16 GB machine: two workers fitted, two were started, and two ran for the
+/// next two hours, long after the voice had finished and given its memory
+/// back. Five fitted for most of that time, and five are 1.7 times as fast.
+pub struct Elastic<'a> {
+    /// Workers that run from the start, whatever `room` says.
+    pub start: usize,
+    /// The most that ever run at once. Equal to `start` for a fixed count.
+    pub most: usize,
+    /// How long after one change the next is considered: long enough for a
+    /// new worker to have taken the memory it is going to take, so the next
+    /// reading counts it.
+    pub every: std::time::Duration,
+    /// Asked with the number running now.
+    pub room: &'a (dyn Fn(usize) -> Room + Sync),
+    /// Told the new number each time it changes.
+    pub changed: &'a (dyn Fn(usize) + Sync),
+    /// Called once, when stage one has nothing more to do and before stage two
+    /// is finished, so what only stage one needed can be let go of.
+    pub first_done: &'a (dyn Fn() + Sync),
+}
+
+/// What [`Elastic::room`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    /// Another worker fits.
+    More,
+    /// As many as there should be.
+    Enough,
+    /// Too many: one should stop once its item is finished.
+    Fewer,
+}
+
+impl Elastic<'_> {
+    /// The same number of workers from beginning to end.
+    #[must_use]
+    pub fn fixed(jobs: usize) -> Self {
+        Elastic {
+            start: jobs,
+            most: jobs,
+            every: std::time::Duration::ZERO,
+            room: &|_| Room::Enough,
+            changed: &|_| {},
+            first_done: &|| {},
+        }
+    }
+}
+
+/// The running count, and when it last changed.
+struct Crew {
+    running: usize,
+    since: std::time::Instant,
+}
+
 /// What stage one has finished and stage two has not started.
 struct Handoff<A> {
     ready: std::collections::VecDeque<(usize, A)>,
     /// Producers still running. Zero means the queue will never refill.
     live: usize,
+}
+
+/// Wait until the worker at `place` is one of those that should be running;
+/// `false` when there is nothing left for it to do (D-243).
+///
+/// Places are filled from the bottom, so the count says which run: every
+/// place below it. Only the first one not running asks whether there is room
+/// for it, and only the last one running asks whether there is still room, so
+/// one reading changes the count by one. The first place always runs.
+fn on_the_crew<A>(
+    place: usize,
+    jobs: &Elastic<'_>,
+    crew: &Mutex<Crew>,
+    handoff: &Mutex<Handoff<A>>,
+) -> bool {
+    /// How often a waiting worker looks again. It sleeps rather than waiting
+    /// on `arrived`, which wakes one waiter for each finished item: one that
+    /// is not running would take that wake-up from one that is.
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+    if place == 0 || jobs.most <= jobs.start {
+        return true;
+    }
+    loop {
+        // Nothing to join for: no item is waiting, and perhaps none will be.
+        let waiting = {
+            let Ok(guard) = handoff.lock() else {
+                return false;
+            };
+            if guard.ready.is_empty() && guard.live == 0 {
+                return false;
+            }
+            !guard.ready.is_empty()
+        };
+        let Ok(mut now) = crew.lock() else {
+            return false;
+        };
+        let settled = now.since.elapsed() >= jobs.every;
+        let running = now.running;
+        let changed = if place + 1 == running && settled && (jobs.room)(running) == Room::Fewer {
+            now.running = running - 1;
+            true
+        } else if place == running && settled && waiting && (jobs.room)(running) == Room::More {
+            now.running = running + 1;
+            true
+        } else {
+            false
+        };
+        if changed {
+            now.since = std::time::Instant::now();
+        }
+        let count = now.running;
+        drop(now);
+        if changed {
+            (jobs.changed)(count);
+        }
+        if place < count {
+            return true;
+        }
+        std::thread::sleep(LOOK);
+    }
 }
 
 /// Wait for the next finished item, or `None` when there will not be one.
@@ -1038,7 +1172,7 @@ mod tests {
             &items,
             &(0..20).collect::<Vec<_>>(),
             1,
-            1,
+            &Elastic::fixed(1),
             &Cancel::new(),
             &Requeue {
                 later: &later,
@@ -1094,7 +1228,7 @@ mod tests {
             &items,
             &(0..10).collect::<Vec<_>>(),
             2,
-            2,
+            &Elastic::fixed(2),
             &Cancel::new(),
             &Requeue {
                 later: &later,
@@ -1152,7 +1286,7 @@ mod tests {
             &items,
             &(0..50).collect::<Vec<_>>(),
             1,
-            1,
+            &Elastic::fixed(1),
             &Cancel::new(),
             &Requeue {
                 later: &later,
@@ -1193,7 +1327,7 @@ mod tests {
             &items,
             &(0..12).collect::<Vec<_>>(),
             1,
-            1,
+            &Elastic::fixed(1),
             &Cancel::new(),
             &Requeue {
                 later: &later,
@@ -1232,7 +1366,7 @@ mod tests {
             &items,
             &(0..30).collect::<Vec<_>>(),
             1,
-            1,
+            &Elastic::fixed(1),
             &Cancel::new(),
             &Requeue {
                 later: &later,
@@ -1270,7 +1404,7 @@ mod tests {
                 &items,
                 &[0, 1, 2],
                 1,
-                1,
+                &Elastic::fixed(1),
                 &cancel,
                 &Requeue {
                     later: &later,
@@ -1373,5 +1507,131 @@ mod tests {
             assert_eq!(a, vec![0, 1, 2], "first stage, jobs = {f}/{g}");
             assert_eq!(b, vec![0, 2, 4], "second stage, jobs = {f}/{g}");
         }
+    }
+
+    /// A film of `n` items that arrive at once, drawn by `jobs`: the most
+    /// that ran together, what every item came back as, and the counts the
+    /// pool said it moved to.
+    fn drawn(n: usize, jobs: &Elastic<'_>, each: Duration) -> (usize, usize) {
+        let items: Vec<usize> = (0..n).collect();
+        let order = items.clone();
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (_, seconds) = pipeline_requeuing(
+            &items,
+            &order,
+            4,
+            jobs,
+            &Cancel::new(),
+            &Requeue::never(),
+            |_, item| Ok::<usize, ()>(*item),
+            |index, item, first| {
+                assert_eq!((index, *item), (*item, *first));
+                let running = now.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(running, Ordering::SeqCst);
+                std::thread::sleep(each);
+                now.fetch_sub(1, Ordering::SeqCst);
+                Ok::<usize, ()>(*item)
+            },
+        );
+        let done = seconds
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| matches!(o, Outcome::Done(Ok(v)) if v == i))
+            .count();
+        (peak.load(Ordering::SeqCst), done)
+    }
+
+    /// D-243. A render that began with room for one takes more once there is
+    /// room, never passes the most it may have, and loses nothing.
+    #[test]
+    fn workers_join_when_there_is_room_and_never_pass_the_most() {
+        let said = Mutex::new(Vec::new());
+        let jobs = Elastic {
+            start: 1,
+            most: 3,
+            every: Duration::ZERO,
+            room: &|_| Room::More,
+            changed: &|n| said.lock().unwrap().push(n),
+            first_done: &|| {},
+        };
+        let (peak, done) = drawn(40, &jobs, Duration::from_millis(20));
+        assert_eq!(done, 40);
+        assert_eq!(peak, 3, "the workers that fitted did not all run");
+        assert_eq!(*said.lock().unwrap(), vec![2, 3]);
+    }
+
+    /// D-243. When memory runs short workers stop one at a time, the last
+    /// one never does, and every item is still drawn.
+    #[test]
+    fn workers_leave_when_there_is_no_room_and_the_last_one_stays() {
+        let asked = AtomicUsize::new(0);
+        let said = Mutex::new(Vec::new());
+        let jobs = Elastic {
+            start: 2,
+            most: 4,
+            every: Duration::ZERO,
+            room: &|_| {
+                // Room for two more, and then for none of them.
+                if asked.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Room::More
+                } else {
+                    Room::Fewer
+                }
+            },
+            changed: &|n| said.lock().unwrap().push(n),
+            first_done: &|| {},
+        };
+        let (_, done) = drawn(60, &jobs, Duration::from_millis(10));
+        assert_eq!(done, 60, "an item was lost when a worker left");
+        let said = said.into_inner().unwrap();
+        assert_eq!(said.last(), Some(&1), "{said:?}");
+        assert!(
+            said.iter().all(|n| (1..=4).contains(n)),
+            "a count nothing allows: {said:?}"
+        );
+    }
+
+    /// D-243. A number the operator gave is a number: nothing asks for room.
+    #[test]
+    fn a_fixed_count_never_changes() {
+        let jobs = Elastic {
+            room: &|_| panic!("a fixed count asked for room"),
+            ..Elastic::fixed(2)
+        };
+        let (peak, done) = drawn(20, &jobs, Duration::from_millis(5));
+        assert_eq!((peak, done), (2, 20));
+    }
+
+    /// D-243. What stage one held is let go of while stage two still has the
+    /// film to draw, and once.
+    #[test]
+    fn stage_one_is_let_go_of_before_stage_two_is_finished() {
+        let calls = AtomicUsize::new(0);
+        let drawn_by_then = AtomicUsize::new(usize::MAX);
+        let drawn = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..12).collect();
+        let jobs = Elastic {
+            first_done: &|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                drawn_by_then.store(drawn.load(Ordering::SeqCst), Ordering::SeqCst);
+            },
+            ..Elastic::fixed(1)
+        };
+        let _ = pipeline_requeuing(
+            &items,
+            &items,
+            3,
+            &jobs,
+            &Cancel::new(),
+            &Requeue::never(),
+            |_, item| Ok::<usize, ()>(*item),
+            |_, _, _| {
+                std::thread::sleep(Duration::from_millis(20));
+                drawn.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), ()>(())
+            },
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(drawn_by_then.load(Ordering::SeqCst) < 12);
     }
 }

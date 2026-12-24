@@ -23,5 +23,11 @@ serde_yaml_ng = "0.10"
 csv           = "1"
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 
+# D-242: the one call that keeps macOS from slowing a render whose window is
+# hidden. Already in the tree under Tauri; safe bindings, no `unsafe` here.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2            = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSProcessInfo", "NSString"] }
+
 [lints]
 workspace = true

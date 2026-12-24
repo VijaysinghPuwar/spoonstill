@@ -783,6 +783,10 @@ enum ProgressView {
         /// What encodes the video, worded for a person (D-199).
         encoder: String,
     },
+    /// The number of scenes drawn at once changed (D-243).
+    Workers {
+        jobs: usize,
+    },
     /// This run plans to use more memory than the machine should give it.
     MemoryPressure {
         jobs: usize,
@@ -2862,6 +2866,7 @@ fn view_of(event: FilmEvent) -> ProgressView {
             duration,
             reused,
         },
+        FilmEvent::Workers { jobs } => ProgressView::Workers { jobs },
         FilmEvent::Retrying { index, id, detail } => ProgressView::Retrying { index, id, detail },
         FilmEvent::Failed { index, id, detail } => ProgressView::Failed { index, id, detail },
         FilmEvent::VoiceWaiting { seconds } => ProgressView::VoiceWaiting { seconds },

@@ -248,6 +248,12 @@ pub enum FilmEvent {
         /// using my graphics card" is answered on every render.
         encoder: String,
     },
+    /// The number of scenes drawn at once changed while the film was being
+    /// made, because memory was freed or ran short (D-243).
+    Workers {
+        /// Scene workers running now.
+        jobs: usize,
+    },
     /// This run is planning to use more memory than the machine should give it
     /// (D-144).
     ///
@@ -655,6 +661,8 @@ pub fn render_project(
     cancel: &Cancel,
     on_event: &(dyn Fn(FilmEvent) + Sync),
 ) -> Result<RenderedFilm, FilmError> {
+    // From the first file read to the last byte of the film (D-242).
+    let _awake = crate::awake::Awake::for_render();
     // The importer can be stopped now (D-186). At n=500 a SIGINT during this
     // phase used to take **1.06 s** to be obeyed against 0.08 s during the
     // pool, and the gap was exactly the validation still to do — which grows
@@ -691,6 +699,9 @@ pub fn render_project(
     };
     let capacity = capacity::plan(project.settings.output_spec, graphics, reserve);
     let jobs = options.jobs.map_or(capacity.jobs, |asked| asked.max(1));
+    // How far that may grow while the film is made (D-243). A number the
+    // operator gave stays that number (D-076).
+    let most_jobs = options.jobs.map_or(capacity.most(), |_| jobs);
     let audio_jobs = options.audio_jobs.max(1);
     let pressure = capacity::pressure(project.settings.output_spec, jobs, graphics);
 
@@ -865,6 +876,7 @@ pub fn render_project(
             options,
             audio_jobs,
             jobs,
+            most_jobs,
             &segments_dir,
             output,
             &encode,
@@ -1637,6 +1649,14 @@ const fn throttle_warning(spoken_any: bool) -> &'static str {
 /// provider's whole ladder of attempts again, not one request.
 const LATER_ROUNDS: u32 = 2;
 
+/// How long a change in the number of scene workers is given before the next
+/// one is considered (D-243).
+///
+/// A 4K worker holds what it is going to hold within about two seconds of
+/// starting. D-234's eight took a machine down because they all started at
+/// once on one reading.
+const WORKERS_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How long a line waits after failing before it is asked for again (D-231).
 ///
 /// Only felt at the end of a run: a line that failed early waits behind every
@@ -1679,6 +1699,7 @@ fn resolve_and_render(
     options: &RenderProjectOptions,
     audio_jobs: usize,
     jobs: usize,
+    most_jobs: usize,
     segments_dir: &Path,
     output: OutputSpec,
     encode: &EncodeSettings,
@@ -1714,8 +1735,9 @@ fn resolve_and_render(
     // thrown away to learn something one `--version` call knew at the start.
     check_voice_service(project, &cache, log)?;
     advise_on_voice_tool(project, &cache, log, on_event);
-    let _warm_voicekit =
-        spoonstill_tts::kokoro::warm_for_render(crate::capacity::total_memory_bytes());
+    let warm_voicekit = std::sync::Mutex::new(Some(spoonstill_tts::kokoro::warm_for_render(
+        crate::capacity::total_memory_bytes(),
+    )));
 
     let project_id = project_id(&project.root);
     let occurrences = occurrences_of(project);
@@ -1764,6 +1786,30 @@ fn resolve_and_render(
         pause: LATER_PAUSE,
         requeued: &requeued,
     };
+    // The scene workers follow the machine (D-243): one more when another
+    // fits, one fewer when memory runs short, a few seconds apart.
+    let graphics = !encode.encoder.is_software();
+    let room = |_| capacity::room_now(output, graphics, capacity::free_memory_bytes());
+    let changed = |running: usize| {
+        log.record(
+            &Event::info("render", "scene workers changed").with("jobs", running.to_string()),
+        );
+        on_event(FilmEvent::Workers { jobs: running });
+    };
+    // Every line is spoken and every word heard: the voice's models leave,
+    // and what they held is there for another scene worker (D-243).
+    let narrated = || {
+        let models = warm_voicekit.lock().ok().and_then(|mut held| held.take());
+        drop(models);
+    };
+    let workers = pool::Elastic {
+        start: jobs,
+        most: most_jobs,
+        every: WORKERS_SETTLE,
+        room: &room,
+        changed: &changed,
+        first_done: &narrated,
+    };
     let (audio_outcomes, segment_outcomes) = std::thread::scope(|scope| {
         scope.spawn(|| {
             // Released whatever happens here: a segment worker waiting on
@@ -1790,7 +1836,7 @@ fn resolve_and_render(
             &project.scenes,
             &order,
             audio_jobs,
-            jobs,
+            &workers,
             cancel,
             &requeue,
             |index, scene: &ResolvedScene| -> Result<ResolvedAudio, AudioError> {
@@ -1803,6 +1849,22 @@ fn resolve_and_render(
                     cancel,
                     log,
                 );
+                // The words are heard here, beside the speaking, and kept
+                // where the scene looks for them, so nothing drawn later has
+                // to load a model (D-243). A failure is not reported from
+                // here: the scene asks again and says so.
+                if let Ok(audio) = &resolved
+                    && let Some(text) = words_to_hear(project, options, scene, audio)
+                {
+                    let _ = heard_words(
+                        project,
+                        audio,
+                        text,
+                        cancel,
+                        u32::try_from(index).unwrap_or(u32::MAX),
+                        &spoonstill_core::diagnostics::Noop,
+                    );
+                }
                 match &resolved {
                     Ok(audio) => on_event(FilmEvent::Audio {
                         index,
@@ -2980,6 +3042,7 @@ fn captions_for(
     // A theme that lights the word being said is timed by the word (D-220):
     // by hearing each word where the voice kit can, by the pauses where not.
     if let Some(highlight) = theme.highlight() {
+        let highlight = highlight.on_frame(&theme.style(), project.settings.output_spec);
         let spoken = audio.kind != SILENT_KIND;
         let speech = if spoken {
             spoonstill_core::speech::Speech::find(&spoonstill_media::audio::levels(&audio.path)?)
@@ -3119,6 +3182,24 @@ fn heard_words(
             None
         }
     }
+}
+
+/// The words a scene's subtitles will need timed by hearing them: the same
+/// three conditions [`captions_for`] hears them under.
+fn words_to_hear<'a>(
+    project: &Project,
+    options: &RenderProjectOptions,
+    scene: &'a ResolvedScene,
+    audio: &ResolvedAudio,
+) -> Option<&'a str> {
+    let burn = options.subtitles.unwrap_or(project.settings.subtitles);
+    let theme = options
+        .subtitle_theme
+        .unwrap_or(project.settings.subtitle_theme);
+    let wanted = (burn || wants_subtitle_file(project, options))
+        && theme.highlight().is_some()
+        && audio.kind != SILENT_KIND;
+    wanted.then_some(scene.spec.caption.as_deref()).flatten()
 }
 
 /// The warning a render gives once, up front, when its subtitles light each

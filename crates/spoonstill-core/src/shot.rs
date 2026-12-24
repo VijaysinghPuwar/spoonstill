@@ -21,9 +21,26 @@ use crate::geometry::Panel;
 use crate::hash::fnv1a_fields;
 
 /// The closest a planned move goes to a panel (D-240): film-maker's
-/// `GENTLE_ZOOM`. Only the reveal, which opens at 1.28, is held back by it. A
+/// `GENTLE_ZOOM`. Only the reveal, which opens at 1.28, is held back by it; the scroll,
+/// whose point is to be closer, is not. A
 /// punch on the cut still adds its own on top while it lasts.
 pub const PANEL_CLOSEST: f64 = 1.25;
+
+/// A panel covering this share of the canvas's width or less is tall enough to
+/// be read down (D-246): 3:4 and narrower in a 16:9 film, not a square.
+pub const TALL_PANEL: f64 = 0.45;
+
+/// The shortest shot a panel is read down in, in estimated seconds.
+const SCROLL_LEAST_SECONDS: f64 = 4.0;
+
+/// How many estimated seconds a scroll takes, on average, to pass one whole
+/// frame. The rule for a pan that does not judder is about seven, and a shot
+/// is planned from its text before it is spoken: on the author's 381 lines
+/// the quickest ran a quarter to a third shorter than planned for.
+const SCROLL_SECONDS_A_FRAME: f64 = 10.0;
+
+/// The closest a scroll goes, on top of the whole picture.
+const SCROLL_CLOSEST: f64 = 0.6;
 
 /// One key of a move.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +76,11 @@ pub enum ShotKind {
     Travel,
     Reveal,
     Drift,
+    /// Down a tall panel from its top edge to its bottom one, close enough
+    /// that it covers about half the frame's width rather than a third: how a
+    /// webtoon is read (D-246). Only for a tall panel, and spoonstill's own —
+    /// the seven above are Recap Forge's.
+    Scroll,
 }
 
 impl ShotKind {
@@ -73,6 +95,7 @@ impl ShotKind {
             ShotKind::Travel => "travel",
             ShotKind::Reveal => "reveal",
             ShotKind::Drift => "drift",
+            ShotKind::Scroll => "scroll",
         }
     }
 }
@@ -198,6 +221,18 @@ fn plan_one(scene: &ShotInput, previous: Option<ShotKind>) -> Shot {
     ];
     if dur > 5.5 {
         options.push((ShotKind::Reveal, 2.5));
+    }
+    // Not to a trusted thought bubble, which has a move of its own, and not
+    // over a system panel, whose words have to stay on screen (D-246).
+    let tall = scene
+        .panel
+        .is_some_and(|panel| panel.height > 0.99 && panel.width <= TALL_PANEL);
+    if tall
+        && dur >= SCROLL_LEAST_SECONDS
+        && scene.bubble.is_none()
+        && scene.energy != SceneEnergy::System
+    {
+        options.push((ShotKind::Scroll, 6.0));
     }
     let set = |opts: &mut Vec<(ShotKind, f64)>, wanted: ShotKind, f: fn(f64) -> f64| {
         for (k, w) in opts.iter_mut() {
@@ -358,8 +393,16 @@ fn plan_one(scene: &ShotInput, previous: Option<ShotKind>) -> Shot {
                 2,
             )
         }
+        ShotKind::Scroll => {
+            // As close as the time allows at a speed the eye can follow: the
+            // window is 1/z of the canvas high, so there are z - 1 frames of
+            // picture to pass.
+            let z = 1.0 + (dur / SCROLL_SECONDS_A_FRAME).min(SCROLL_CLOSEST);
+            let half = 0.5 / z;
+            (two(key(0.0, z, 0.5, half), key(1.0, z, 0.5, 1.0 - half)), 2)
+        }
     };
-    if scene.panel.is_some() {
+    if scene.panel.is_some() && kind != ShotKind::Scroll {
         for key in &mut keys {
             key.z = key.z.min(PANEL_CLOSEST);
         }
@@ -449,6 +492,8 @@ mod tests {
             let shots = plan(&scenes);
             shots
                 .iter()
+                // The one move meant to be closer (D-246).
+                .filter(|s| s.kind != ShotKind::Scroll)
                 .flat_map(|s| s.keys().to_vec())
                 .fold(0.0, |z: f64, k| z.max(k.z))
         };
@@ -613,5 +658,74 @@ mod tests {
             calm_gentle > impact_gentle + 60,
             "calm drift+pull ({calm_gentle}) should clearly exceed impact ({impact_gentle})"
         );
+    }
+
+    fn tall(seed: u64, seconds: f64) -> ShotInput {
+        ShotInput {
+            panel: Some(Panel {
+                width: 0.316,
+                height: 1.0,
+            }),
+            ..input(seed, seconds, None)
+        }
+    }
+
+    /// D-246. A tall panel is read from its top edge to its bottom one, never
+    /// past either, no faster on average than a frame in ten planned seconds.
+    #[test]
+    fn a_scroll_reads_a_tall_panel_from_edge_to_edge_and_not_too_fast() {
+        for seconds in [4.0, 5.0, 9.0] {
+            let mut seen = 0;
+            for seed in 0..400 {
+                let shot = plan_one(&tall(seed, seconds), None);
+                if shot.kind != ShotKind::Scroll {
+                    continue;
+                }
+                seen += 1;
+                let (a, b) = (shot.keys()[0], shot.last());
+                assert!((a.cy - 0.5 / a.z).abs() < 1e-9, "starts at the top: {a:?}");
+                assert!(
+                    (b.cy + 0.5 / b.z - 1.0).abs() < 1e-9,
+                    "ends at the bottom: {b:?}"
+                );
+                assert!((a.cx - 0.5).abs() < 1e-9 && (b.cx - 0.5).abs() < 1e-9);
+                let frames_passed = (b.cy - a.cy) * a.z;
+                assert!(frames_passed / seconds <= 1.0 / 10.0 + 1e-9);
+                assert!(a.z > PANEL_CLOSEST, "closer than any other move: {}", a.z);
+            }
+            assert!((80..240).contains(&seen), "{seen} of 400 at {seconds} s");
+        }
+    }
+
+    /// D-246. Nothing else scrolls: not a picture that fills the frame, not a
+    /// square, not a shot too short to follow, not one with a bubble to go to
+    /// or a system panel to read. And never two together.
+    #[test]
+    fn only_a_tall_panel_with_the_time_for_it_scrolls() {
+        let scrolls = |make: &dyn Fn(u64) -> ShotInput| {
+            (0..300).any(|seed| plan_one(&make(seed), None).kind == ShotKind::Scroll)
+        };
+        assert!(scrolls(&|s| tall(s, 5.0)));
+        assert!(!scrolls(&|s| input(s, 5.0, None)));
+        assert!(!scrolls(&|s| tall(s, 3.9)));
+        assert!(!scrolls(&|s| ShotInput {
+            panel: Some(Panel {
+                width: 0.5625,
+                height: 1.0
+            }),
+            ..tall(s, 5.0)
+        }));
+        assert!(!scrolls(&|s| ShotInput {
+            bubble: Some((0.5, 0.2)),
+            ..tall(s, 5.0)
+        }));
+        assert!(!scrolls(&|s| ShotInput {
+            energy: SceneEnergy::System,
+            ..tall(s, 5.0)
+        }));
+        let film: Vec<ShotInput> = (0..200).map(|s| tall(s, 5.0)).collect();
+        for pair in plan(&film).windows(2) {
+            assert!(pair[0].kind != pair[1].kind);
+        }
     }
 }

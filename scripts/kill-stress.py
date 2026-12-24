@@ -105,11 +105,12 @@ if os.path.exists(proj):
     shutil.rmtree(proj)
 os.makedirs(proj)
 for name in sorted(os.listdir(fixture)):
-    if re.fullmatch(r"\d+\.(jpg|txt)", name):
+    if re.fullmatch(r"\d+\.(jpg|png|txt)", name):
         dst = name
-        # every fifth picture is a .png, so swaps mix extensions (D-200)
-        if name.endswith(".jpg") and int(name[:3]) % 5 == 0:
-            dst = name[:-4] + ".png"
+        # every fifth picture is named the other way, so swaps mix extensions
+        # (D-200); the bytes are what is compared, and nothing decodes them
+        if name.endswith((".jpg", ".png")) and int(name[:3]) % 5 == 0:
+            dst = name[:-4] + (".png" if name.endswith(".jpg") else ".jpg")
         # `cp -c` is a macOS clone and Windows has no `cp`; a plain copy is the
         # same bytes everywhere, which is all the harness compares
         shutil.copyfile(os.path.join(fixture, name), os.path.join(proj, dst))

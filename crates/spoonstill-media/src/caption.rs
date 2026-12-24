@@ -1114,6 +1114,10 @@ pub fn render_words(
     // newest word; a boxed one sets the word being said on a box.
     let reveal = highlight.is_some_and(|h| h.reveal);
     let boxed = highlight.and_then(|h| h.boxed);
+    // D-245: a line that is all there from the start, on one plate, with the
+    // words still to come in a colour of their own.
+    let ahead = highlight.and_then(|h| h.ahead);
+    let plate = style.backdrop == Backdrop::Fitted && style.backdrop_fill.is_visible();
     let fonts = Fonts::for_style(&style);
     let frame_w = f64::from(output.width());
     let frame_h = f64::from(output.height());
@@ -1161,10 +1165,13 @@ pub fn render_words(
     let shadow_blur = (style.shadow_blur * px).round().max(0.0) as usize;
     // Room for what may reach past the words: the box's padding, or a newest
     // word drawn a little larger than its place while it pops.
-    let room = if boxed.is_some() {
+    let room = if boxed.is_some() || plate {
         (style.padding_x.max(style.padding_y) * px).ceil() as usize
     } else if reveal {
-        (px * (word_scale - 1.0).max(0.0) * 2.0).ceil() as usize
+        // All of the growth is to the right of the word (D-244), so what the
+        // widest one gains is what may stick out.
+        let widest = words.iter().map(|w| measure(w, px)).fold(0.0, f64::max);
+        (widest.max(px * 2.0) * (word_scale - 1.0).max(0.0)).ceil() as usize
     } else {
         0
     };
@@ -1186,6 +1193,7 @@ pub fn render_words(
     let mut all = Mask::new(canvas_w, canvas_h);
     let mut plain = Mask::new(canvas_w, canvas_h);
     let mut lit = Mask::new(canvas_w, canvas_h);
+    let mut coming = Mask::new(canvas_w, canvas_h);
     let space = space_of(px) as f32;
     let mut pen = bleed as f32;
     // Where the word being said was drawn, for its box: left edge, width, size.
@@ -1195,17 +1203,22 @@ pub fn render_words(
         let place = fonts.measure(word, slot);
         let shown = !reveal || active.is_some_and(|newest| index <= newest);
         if shown {
-            // The newest word of a revealing line pops about its own middle.
-            let (size, left) = if reveal && Some(index) == active {
-                let size = slot * word_scale as f32;
-                (size, pen + (place - fonts.measure(word, size)) / 2.0)
+            // The newest word of a revealing line pops from its own left
+            // edge: nothing is drawn to its right yet, and to its left is the
+            // word before it. Popping about its middle, a long word grew over
+            // the gap — "PrimeCrystals" (D-244).
+            let size = if reveal && Some(index) == active {
+                slot * word_scale as f32
             } else {
-                (slot, pen)
+                slot
             };
+            let left = pen;
             lay(&fonts, &mut all, word, size, left, baseline);
             let own = if Some(index) == active {
                 said = Some((left, fonts.measure(word, size), size));
                 &mut lit
+            } else if ahead.is_some() && active.is_none_or(|now| index > now) {
+                &mut coming
             } else {
                 &mut plain
             };
@@ -1215,6 +1228,19 @@ pub fn render_words(
     }
 
     let mut canvas = Canvas::new(canvas_w as u32, canvas_h as u32);
+    if plate {
+        let (pad_x, pad_y) = (style.padding_x * px, style.padding_y * px);
+        rounded_rect(
+            canvas_w,
+            canvas_h,
+            (bleed as f64 - pad_x) as f32,
+            baseline - ascent - pad_y as f32,
+            (text_w + 2.0 * pad_x) as f32,
+            ascent + descent + 2.0 * pad_y as f32,
+            (style.radius * px) as f32,
+        )
+        .paint(&mut canvas, style.backdrop_fill);
+    }
     if style.shadow.is_visible() {
         all.shadow(shadow_off, shadow_blur)
             .paint(&mut canvas, style.shadow);
@@ -1240,6 +1266,9 @@ pub fn render_words(
     }
     plain.paint(&mut canvas, style.fill);
     lit.paint(&mut canvas, lit_fill);
+    if let Some(colour) = ahead {
+        coming.paint(&mut canvas, colour);
+    }
 
     // The middle of the line, unlit and at full size, is the cue's fixed
     // point on the frame.
@@ -1551,6 +1580,7 @@ pub fn preview(
     // with a word lit — a whole sentence in white would preview a look the
     // film never has (D-220).
     if let Some(highlight) = theme.highlight() {
+        let highlight = highlight.on_frame(&theme.style(), output);
         let words: Vec<&str> = text.split_whitespace().collect();
         if let Some(first) = word_groups(&words, highlight.words, highlight.chars).first() {
             let shown = drawn_words(&words[first.clone()], &highlight);
@@ -1724,6 +1754,126 @@ mod tests {
             (two.x, two.y, two.canvas.width()),
             (three.x, three.y, three.canvas.width())
         );
+    }
+
+    /// The first and last columns with ink at least `solid`, among pixels
+    /// `wanted` accepts.
+    fn columns(image: &WordsImage, wanted: impl Fn(Rgba) -> bool) -> Option<(u32, u32)> {
+        let mut found: Option<(u32, u32)> = None;
+        for x in 0..image.canvas.width() {
+            if (0..image.canvas.height()).any(|y| wanted(image.canvas.pixel(x, y))) {
+                found = Some(found.map_or((x, x), |(first, _)| (first, x)));
+            }
+        }
+        found
+    }
+
+    /// D-244, found on the author's own film: "Prime" and "Crystals" were one
+    /// word while "Crystals" popped in, because it grew about its middle. The
+    /// gap before the newest word is the same at the top of the pop as when
+    /// it has landed, and the word still fits on its picture.
+    #[test]
+    fn a_popping_word_never_closes_the_gap_before_it() {
+        let words: Vec<String> = ["Nine", "hundred", "thousand", "Prime", "Crystals"]
+            .map(String::from)
+            .to_vec();
+        for short_edge in [720, 1080, 2160] {
+            let output = OutputSpec::new(Aspect::Landscape16x9, short_edge, 30).unwrap();
+            let gap = |scale: f64| {
+                let image = render_words(
+                    &words,
+                    Some(4),
+                    scale,
+                    SubtitleTheme::Reveal,
+                    Placement::Bottom,
+                    output,
+                );
+                let solid = |p: Rgba| p.a > 200;
+                let white = columns(&image, |p| solid(p) && p.r > 200 && p.b > 200).unwrap();
+                let yellow = columns(&image, |p| solid(p) && p.r > 200 && p.b < 90).unwrap();
+                assert!(
+                    yellow.1 + 1 < image.canvas.width(),
+                    "the word is cut off at {scale}"
+                );
+                f64::from(yellow.0) - f64::from(white.1)
+            };
+            let (landed, popping) = (gap(1.0), gap(1.15));
+            assert!(landed > 0.0);
+            assert!(
+                (landed - popping).abs() <= landed * 0.2 + 1.0,
+                "{short_edge}p: {landed} px landed, {popping} px while popping"
+            );
+        }
+    }
+
+    /// D-245. The line is all there from its first word: what is said is
+    /// white, what is to come is grey, and neither the words nor the plate
+    /// move as it is read.
+    #[test]
+    fn a_lyric_line_lights_in_place() {
+        let words: Vec<String> = ["enough", "for", "three", "days"]
+            .map(String::from)
+            .to_vec();
+        let draw = |active| {
+            render_words(
+                &words,
+                active,
+                1.0,
+                SubtitleTheme::Lyric,
+                Placement::Bottom,
+                out(),
+            )
+        };
+        let (white, grey) = ((255, 255, 255), (158, 162, 170));
+        let mut last = 0;
+        let mut to_come = usize::MAX;
+        for active in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let image = draw(active);
+            let lit = colour_at(&image, white).0;
+            assert!(active.is_none() == (lit == 0), "{active:?}: {lit}");
+            assert!(lit >= last, "a word went dark at {active:?}");
+            last = lit;
+            // Fewer each time, not none at the end: a white letter's soft
+            // edge on the plate passes through the same grey.
+            let left = colour_at(&image, grey).0;
+            assert!(left < to_come, "{left} then {to_come} at {active:?}");
+            to_come = left;
+            let whole = draw(Some(3));
+            assert_eq!(
+                (image.x, image.y, image.canvas.width()),
+                (whole.x, whole.y, whole.canvas.width())
+            );
+            for y in 0..image.canvas.height() {
+                for x in 0..image.canvas.width() {
+                    assert_eq!(image.canvas.pixel(x, y).a, whole.canvas.pixel(x, y).a);
+                }
+            }
+        }
+    }
+
+    /// D-245. The grey is meant to be read ahead of the voice, so it has to
+    /// be readable over the brightest picture there is: 3:1, WCAG's bar for
+    /// type this large.
+    #[test]
+    fn a_word_to_come_can_be_read_over_white() {
+        let light = |v: f64| {
+            let v = v / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum =
+            |r: f64, g: f64, b: f64| 0.2126 * light(r) + 0.7152 * light(g) + 0.0722 * light(b);
+        let plate = SubtitleTheme::Lyric.style().backdrop_fill;
+        let a = f64::from(plate.a) / 255.0;
+        let over = |c: u8| f64::from(c) * a + 255.0 * (1.0 - a);
+        let behind = lum(over(plate.r), over(plate.g), over(plate.b));
+        let grey = SubtitleTheme::Lyric.highlight().unwrap().ahead.unwrap();
+        let ink = lum(f64::from(grey.r), f64::from(grey.g), f64::from(grey.b));
+        let ratio = (ink + 0.05) / (behind + 0.05);
+        assert!(ratio >= 3.0, "{ratio:.2}:1");
     }
     use spoonstill_core::Aspect;
 

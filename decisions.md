@@ -12922,3 +12922,103 @@ its 146, so a slower voice would have been cut off, asked again and cut off agai
 are not asked for again; the pace; the voice preview; Kokoro and Piper, which run
 here and have no count. This does not get round the limit. A film long enough will
 still meet it, and will still wait.
+
+### D-242 — A render tells macOS it is work somebody asked for · Accepted
+
+macOS slows a program whose windows cannot be seen (App Nap), and nothing here
+had asked it not to. A living picture is drawn inside the program (D-225), so it
+was slowed with it. Found from the author's own film: 381 scenes at 4K in the
+window took 2 h 17 min, at about five frames a second.
+
+Measured on an M2 Pro with 16 GB, 24 of those scenes at 4K, narration ready:
+
+| | Window in front | Window hidden |
+|---|---|---|
+| Before | 136 s, 2 workers | **259 s, 3 workers** |
+| After (with D-243) | 79 s, 4 then 5 workers | **81 s, 5 workers** |
+
+`awake::Awake` holds an `NSProcessInfo` activity from the first file read to the
+end of the join. `UserInitiated` also keeps the Mac from going to sleep on its
+own; the display still turns off, and a closed lid still sleeps it. Foundation
+ends an activity whose token is let go of, so this is a guard with no `unsafe`.
+The test asks `pmset`, not the guard.
+
+**Not done:** Windows. It has throttling of its own (EcoQoS) and nothing here
+has measured it.
+
+### D-243 — The number of scenes drawn at once follows the memory that is free · Accepted
+
+It was settled once, from the memory free at the start (D-234), and kept. The
+same film began while the voice and other programs held most of the machine: two
+workers fitted, and two ran for two hours after the voice had finished. The same
+24 scenes, from a terminal, narration ready: 127 s with two workers, 95 with
+three, 83 with four, **75 with five**, 77 with six.
+
+- A render starts as many as fit, as before, and takes one more when there is
+  room for one and 1 GiB besides. It gives one up when less than 512 MiB is
+  free. Never more than the cores and the memory budget allow (D-144), never
+  fewer than one, and five seconds between changes, so that a new worker's
+  memory is in the next reading: D-234's machine died of several starting on
+  one reading.
+- **A worker that stops finishes its scene first.** Nothing is thrown away, and
+  the film is the same whatever the count (D-077).
+- `--jobs` and `SPOONSTILL_MEMORY_BUDGET_MB` are the operator's answer and are
+  not adjusted.
+- **The voice's models leave when the last line is spoken**, up to 2.8 GB on
+  this Mac. The words are heard for the subtitles beside the speaking now, not
+  while a scene is drawn, so nothing needs the models again.
+- Each change is in the log and on both control surfaces.
+
+**The whole film**, 381 scenes at 4K, recap camera, Kokoro, `reveal`, nothing
+cached: **33 min 46 s**, from a terminal, against the 2 h 17 min of the render
+that led here; the same 53 492 frames, no scene failed, 3.2 GB at the most. Not
+one variable changed but three: the window, the worker count (five the whole
+way) and what else the Mac was doing. Drawn again it encoded nothing and came
+out byte for byte the same.
+
+**Not measured:** a render giving a worker up on a machine truly short of
+memory. The pool's half is tested with a stand-in reading.
+
+### D-244 — A popping word grows away from the word before it · Accepted
+
+In `reveal` the newest word pops in from 115%, and grew about its own middle: a
+long word covered the gap to its left, and "Prime Crystals" was read as
+"PrimeCrystals" for a sixth of a second. It grows from its left edge now, where
+nothing is drawn yet. A `reveal` scene is drawn again once; no other look's key
+has moved.
+
+### D-245 — `lyric`: the whole line on a plate, lighting as it is said · Accepted
+
+The author's pictures have lettering drawn into them, and every word-timed look
+sets bare letters over it. `lyric` puts the line on a dark plate, whole from its
+first word, grey, each word turning white as it is said and staying so. Nothing
+pops, grows or moves (D-221's reasons). The grey is at least 3:1 over a white
+picture, which is WCAG's bar for large type; a test computes it.
+
+**A long line is cut to the frame it is on.** `reveal` and `lyric` hold about
+forty characters. In a 9:16 film that line was shrunk to four tenths of its
+size. It is cut into more lines instead and shrunk by a fifth at most. 16:9 is
+unchanged.
+
+The first draft never lit a word: `Highlight::lights` did not know of the new
+field, so one picture served a whole cue. Tests that drew single pictures
+passed. It was seen in the film.
+
+### D-246 — A tall panel may be read down · Accepted
+
+D-240 shows a tall picture whole, a third of a 16:9 frame wide, and left
+scrolling undone. 76 of the author's 381 pictures are tall, and many hold two or
+three panels one above another. The recap camera has an eighth move for them,
+`scroll`: close enough to cover up to about half the frame's width, from the top
+edge to the bottom.
+
+- Only a panel 0.45 of the canvas wide or less, in a shot planned at four
+  seconds or more, with no thought bubble to go to and no system panel to keep
+  readable. About one such shot in five to one in three; never two together.
+- **How fast.** Camera makers' rule for a pan without judder is seven seconds or
+  more for a thing to cross the frame. The shot is planned from the text before
+  it is spoken, and the quickest lines ran a quarter to a third short of the
+  plan, so it is planned at ten: on 51 of the author's tall scenes the ten
+  scrolls ran from 6.9 to 11.3 seconds a frame.
+- It is spoonstill's own. The other seven moves are Recap Forge's, and a scene
+  that is not a tall panel draws exactly what it drew.
