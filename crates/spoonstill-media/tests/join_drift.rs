@@ -270,7 +270,8 @@ fn sixty_beeps_are_heard_on_their_own_scenes() {
     ask.args(["-v", "error", "-select_streams", "v:0"])
         .args(["-show_entries", "stream=start_time", "-of", "csv=p=0"])
         .input(&film.path);
-    assert_eq!(answer(&ask), b"0.021333\n");
+    // Its line ends as the system's lines do.
+    assert_eq!(answer(&ask).trim_ascii_end(), b"0.021333");
     for (scene, at) in beeps.iter().enumerate() {
         let due = 1024 + scene * frames as usize * 1_600 + BEEP;
         assert!(

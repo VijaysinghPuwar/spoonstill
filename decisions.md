@@ -13057,7 +13057,10 @@ most of the time, and much of what it was asked to do was not needed.
 - **The vignette of a living picture.** FFmpeg worked it out again for every
   pixel of every frame, 9.5 ms of processor a frame against 3.3 for encoding it.
   It is one table now, laid on by the program that draws the frame anyway. The
-  three planes of a frame are the same, bit for bit, as the filter's.
+  three planes of a frame are the same, bit for bit, as the filter's. That is
+  checked on one frame given to both, not on two films: on Intel, FFmpeg's scaler
+  leaves a picture of one colour a level off in a row here and there, and a film
+  enlarges its still by one amount for `zoompan` and by another for the drawer.
 - **The drawer** reads its picture sixteen pixels at a time from rows with a
   spare edge, rather than asking for each pixel whether it is outside. Same
   pixels, less than half the time.

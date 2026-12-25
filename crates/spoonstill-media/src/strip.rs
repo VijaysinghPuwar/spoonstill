@@ -323,7 +323,9 @@ pub(crate) fn read_back(path: &Path, (width, height): (usize, usize)) -> Vec<(u6
         .args(["-hide_banner", "-v", "warning", "-y", "-f", "mov"])
         .input(path)
         .args(["-fps_mode", "passthrough", "-pix_fmt", "rgba"])
-        .args(["-f", "rawvideo"])
+        // Raw pictures cannot hold the file's own notes, and since 9.1 FFmpeg
+        // says so for each it drops unless it was asked for none.
+        .args(["-map_metadata", "-1", "-f", "rawvideo"])
         .arg(&raw);
     run(&pictures);
     let mut times = FfmpegCommand::new(tools.ffprobe());

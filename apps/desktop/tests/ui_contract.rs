@@ -1580,8 +1580,11 @@ fn pre_render_preparation_progress_is_drawn_on_the_render_screen() {
 #[test]
 fn nothing_that_offers_the_recap_camera_promises_an_effect_on_every_cut() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // With the line endings the repository has: a Windows checkout writes CRLF.
     let of = |path: &str| {
-        std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+        std::fs::read_to_string(root.join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .replace("\r\n", "\n")
     };
     // As it reads, wherever its lines happen to break.
     let said = |text: &str| {

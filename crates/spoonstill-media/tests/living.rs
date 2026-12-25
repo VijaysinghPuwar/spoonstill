@@ -216,27 +216,61 @@ fn the_near_box_slides_against_the_far_field_by_recap_forges_amount() {
     }
 }
 
-/// D-247. The vignette was FFmpeg's, a mask it worked out again in every scene
-/// and laid over every frame; for a drawn picture it is the drawer's own. A
-/// picture of one colour looks the same wherever the camera is, so what is left
-/// to compare is the grade and the vignette — and the segment that `zoompan`'s
-/// path makes and the one the drawer makes hold the same frames, bit for bit.
+/// How far apart two stretches of `yuv420p` frames are: the largest difference
+/// between the averages of two 16 by 16 blocks in the same place.
+fn furthest(a: &[u8], b: &[u8], (w, h): (usize, usize)) -> f64 {
+    let planes = [
+        (0, w, h),
+        (w * h, w / 2, h / 2),
+        (w * h * 5 / 4, w / 2, h / 2),
+    ];
+    let frame = w * h * 3 / 2;
+    let mut most: f64 = 0.0;
+    for (a, b) in a.chunks_exact(frame).zip(b.chunks_exact(frame)) {
+        for (from, wide, high) in planes {
+            for top in (0..high).step_by(16) {
+                for left in (0..wide).step_by(16) {
+                    let rows = top..(top + 16).min(high);
+                    let across = left..(left + 16).min(wide);
+                    let pixels = (rows.len() * across.len()) as f64;
+                    let sum = |of: &[u8]| -> f64 {
+                        let row = |y: usize| &of[from + y * wide..][across.clone()];
+                        rows.clone().flat_map(row).map(|&v| f64::from(v)).sum()
+                    };
+                    most = most.max((sum(a) - sum(b)).abs() / pixels);
+                }
+            }
+        }
+    }
+    most
+}
+
+/// D-247. After its camera a drawn picture gets what `zoompan`'s gets: the
+/// grade, and one vignette. A picture of one colour looks the same wherever the
+/// camera is, so those are all there is to see in it.
+///
+/// Block by block and not byte by byte, because on Intel FFmpeg's scaler leaves
+/// such a picture a level off in a row here and there, and the two paths enlarge
+/// it by different amounts. That the two vignettes are the same bytes is held in
+/// `living.rs`, on one frame given to both.
 #[test]
-fn the_drawn_vignette_is_the_filters_bit_for_bit() {
+fn a_drawn_picture_has_the_grade_and_the_vignette_zoompans_has() {
     let dir = common::out_dir("living-vignette");
     let depth = depth_map(&dir);
     let output = OutputSpec::new(Aspect::Landscape16x9, 720, 30).unwrap();
-    let hash_of_frames = |segment: &Path| {
-        let out = segment.with_extension("md5");
+    let (w, h) = (output.width() as usize, output.height() as usize);
+    let frames_of = |segment: &Path| {
+        let raw = segment.with_extension("yuv");
         let mut c = FfmpegCommand::new(common::tools().ffmpeg());
         c.args(["-hide_banner", "-loglevel", "error", "-y"])
             .input(segment)
-            .args(["-map", "0:v", "-f", "framemd5"])
-            .arg(&out);
+            .args(["-map", "0:v", "-f", "rawvideo"])
+            .arg(&raw);
         common::run(c);
-        std::fs::read_to_string(out).expect("a line a frame")
+        let frames = std::fs::read(&raw).expect("the frames");
+        let _ = std::fs::remove_file(&raw);
+        frames
     };
-    let mut films = Vec::new();
     for colour in ["0x8a5f3c", "0x1d3f86", "0xe9e4d8"] {
         let picture = dir.join(format!("{colour}.png"));
         let mut c = FfmpegCommand::new(common::tools().ffmpeg());
@@ -269,19 +303,27 @@ fn the_drawn_vignette_is_the_filters_bit_for_bit() {
                 &mut |_| {},
             )
             .unwrap_or_else(|e| panic!("{colour} {path}: {e}"));
-            hash_of_frames(&out)
+            frames_of(&out)
         };
         let filtered = segment(None);
         let drawn = segment(Some(LivingShot {
             depth: depth.clone(),
             living: flat(0.0),
         }));
-        assert_eq!(filtered, drawn, "{colour}");
-        assert!(filtered.lines().filter(|l| !l.starts_with('#')).count() >= 15);
-        films.push(filtered);
+        assert_eq!(filtered.len(), drawn.len(), "{colour}");
+        assert!(
+            filtered.len() >= 15 * w * h * 3 / 2,
+            "{colour}: half a second"
+        );
+        let apart = furthest(&filtered, &drawn, (w, h));
+        println!("{colour}: no block's average is further apart than {apart:.2} levels");
+        assert!(apart < 1.0, "{colour}: {apart:.2} levels apart");
+        // The vignette is there to be compared: a corner keeps four fifths of
+        // the light above black that the middle has.
+        let light = |x: usize, y: usize| f64::from(drawn[y * w + x]) - 16.0;
+        let corner = light(2, 2) / light(w / 2, h / 2);
+        assert!((0.75..0.86).contains(&corner), "{colour}: {corner:.2}");
     }
-    films.dedup();
-    assert_eq!(films.len(), 3, "three colours are three films");
 }
 
 /// D-250. An FFmpeg that takes its frames from us is not waited for on Stop.

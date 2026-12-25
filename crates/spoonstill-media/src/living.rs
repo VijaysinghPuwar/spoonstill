@@ -750,10 +750,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn the_fast_frame_drawer_matches_the_pixel_by_pixel_reference() {
+    /// A drawer over a canvas of noise and a map as uneven, part way through a
+    /// push that turns and breathes.
+    fn noisy((out_w, out_h): (usize, usize), crop: [f32; 4], beside: Option<Beside>) -> Drawer {
         use spoonstill_core::shot::{Ease, Key, ShotKind};
 
+        let (cw, ch) = (out_w + 64, out_h + 36);
+        let y: Vec<u8> = (0..cw * ch)
+            .map(|k| ((k * 37 + (k / cw) * 13) & 0xff) as u8)
+            .collect();
+        let u: Vec<u8> = (0..(cw / 2) * (ch / 2))
+            .map(|k| ((k * 19 + 41) & 0xff) as u8)
+            .collect();
+        let v: Vec<u8> = (0..(cw / 2) * (ch / 2))
+            .map(|k| ((k * 53 + 97) & 0xff) as u8)
+            .collect();
+        let near: Vec<f32> = (0..64 * 36)
+            .map(|k| ((k * 29) % 100) as f32 / 100.0)
+            .collect();
+        Drawer {
+            canvas: Canvas::new(cw, ch, y, u, v),
+            vignette: Vignette::for_size(out_w, out_h),
+            depth: DepthMap {
+                width: 64,
+                height: 36,
+                near,
+                grid: vec![0.5; 64 * 64],
+            },
+            shot: Shot {
+                kind: ShotKind::Push,
+                keys: [
+                    Key {
+                        t: 0.0,
+                        z: 1.01,
+                        cx: 0.5,
+                        cy: 0.5,
+                    },
+                    Key {
+                        t: 1.0,
+                        z: 1.15,
+                        cx: 0.68,
+                        cy: 0.38,
+                    },
+                    Key {
+                        t: 1.0,
+                        z: 1.15,
+                        cx: 0.68,
+                        cy: 0.38,
+                    },
+                ],
+                count: 2,
+                eases: [Ease::Even; 2],
+                bubble: true,
+            },
+            living: Living {
+                amp: 0.0085,
+                dx: 1.0,
+                dy: -0.22,
+                focus: 0.42,
+                phase: 1.35,
+                breath: 0.0035,
+                rot: 0.62,
+            },
+            frames: 90,
+            fps: 30,
+            out_w,
+            out_h,
+            crop,
+            beside,
+            scale: 1.32,
+        }
+    }
+
+    #[test]
+    fn the_fast_frame_drawer_matches_the_pixel_by_pixel_reference() {
         fn bilinear_ref(plane: &[u8], w: usize, h: usize, x: f32, y: f32) -> u8 {
             let x = x.clamp(0.0, (w - 1) as f32);
             let y = y.clamp(0.0, (h - 1) as f32);
@@ -879,71 +949,7 @@ mod tests {
             (320, 180, [-1.0, 0.0, 3.0, 1.0], Some(Beside::Across)),
             (320, 180, [0.0, -0.5, 1.0, 2.0], Some(Beside::Down)),
         ] {
-            let (cw, ch) = (out_w + 64, out_h + 36);
-            let y: Vec<u8> = (0..cw * ch)
-                .map(|k| ((k * 37 + (k / cw) * 13) & 0xff) as u8)
-                .collect();
-            let u: Vec<u8> = (0..(cw / 2) * (ch / 2))
-                .map(|k| ((k * 19 + 41) & 0xff) as u8)
-                .collect();
-            let v: Vec<u8> = (0..(cw / 2) * (ch / 2))
-                .map(|k| ((k * 53 + 97) & 0xff) as u8)
-                .collect();
-            let near: Vec<f32> = (0..64 * 36)
-                .map(|k| ((k * 29) % 100) as f32 / 100.0)
-                .collect();
-            let drawer = Drawer {
-                canvas: Canvas::new(cw, ch, y, u, v),
-                vignette: Vignette::for_size(out_w, out_h),
-                depth: DepthMap {
-                    width: 64,
-                    height: 36,
-                    near,
-                    grid: vec![0.5; 64 * 64],
-                },
-                shot: Shot {
-                    kind: ShotKind::Push,
-                    keys: [
-                        Key {
-                            t: 0.0,
-                            z: 1.01,
-                            cx: 0.5,
-                            cy: 0.5,
-                        },
-                        Key {
-                            t: 1.0,
-                            z: 1.15,
-                            cx: 0.68,
-                            cy: 0.38,
-                        },
-                        Key {
-                            t: 1.0,
-                            z: 1.15,
-                            cx: 0.68,
-                            cy: 0.38,
-                        },
-                    ],
-                    count: 2,
-                    eases: [Ease::Even; 2],
-                    bubble: true,
-                },
-                living: Living {
-                    amp: 0.0085,
-                    dx: 1.0,
-                    dy: -0.22,
-                    focus: 0.42,
-                    phase: 1.35,
-                    breath: 0.0035,
-                    rot: 0.62,
-                },
-                frames: 90,
-                fps: 30,
-                out_w,
-                out_h,
-                crop,
-                beside,
-                scale: 1.32,
-            };
+            let drawer = noisy((out_w, out_h), crop, beside);
 
             let mut fast = vec![0u8; drawer.frame_len()];
             let mut slow = vec![0u8; drawer.frame_len()];
@@ -980,5 +986,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// D-247. The vignette was FFmpeg's, a mask it worked out again in every
+    /// scene and laid over every frame, as it still does after `zoompan`. A
+    /// frame drawn with it, and the same frame drawn without and given to that
+    /// filter, are the same bytes.
+    ///
+    /// One frame for both, never two films: on Intel, FFmpeg's scaler leaves a
+    /// row here and there a level off, and a film's still is enlarged by one
+    /// amount for `zoompan` and by another for the drawer.
+    #[test]
+    fn the_drawn_vignette_is_ffmpegs_bit_for_bit() {
+        use spoonstill_core::geometry::Aspect;
+        use spoonstill_core::motion::{Anchor, Camera, MotionKind, MotionSpec};
+
+        let dir = std::env::temp_dir().join(format!("spoonstill-vignette-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder of its own");
+        let raw = dir.join("plain.yuv");
+        for aspect in [
+            Aspect::Landscape16x9,
+            Aspect::Portrait9x16,
+            Aspect::Square1x1,
+        ] {
+            let output = OutputSpec::new(aspect, 720, 30).expect("a size");
+            let (w, h) = (output.width() as usize, output.height() as usize);
+            let mut drawer = noisy((w, h), [0.02, 0.0, 0.96, 1.0], None);
+            let mut drawn = vec![0; drawer.frame_len()];
+            drawer.draw(45, &mut drawn);
+            // 255 of 255 is all of its light.
+            drawer.vignette = Arc::new(Vignette {
+                width: w,
+                height: h,
+                luma: vec![255; w * h],
+                chroma: vec![255; (w / 2) * (h / 2)],
+            });
+            let mut plain = vec![0; drawer.frame_len()];
+            drawer.draw(45, &mut plain);
+            std::fs::write(&raw, &plain).expect("the plain frame");
+
+            let mut spec =
+                MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap);
+            spec.shot = Some(drawer.shot);
+            let still = SourceGeometry::new(1600, 900, 1, 1).expect("a size");
+            let chain = motion::build_filter(still, output, Fit::Crop, spec, 1);
+            let (_, vignette) = chain
+                .split_once(",format=yuv420p[vg")
+                .expect("what follows `zoompan` begins with the vignette");
+            let mut command = FfmpegCommand::new(Tools::from_env().ffmpeg());
+            command
+                .args(["-hide_banner", "-loglevel", "error"])
+                .args(["-f", "rawvideo", "-pixel_format", "yuv420p"])
+                .arg("-video_size")
+                .arg(format!("{w}x{h}"))
+                .input(&raw)
+                .arg("-vf")
+                .arg(format!("format=yuv420p[vg{vignette}"))
+                .args(["-f", "rawvideo", "-"]);
+            let done = command.spawn().and_then(|child| child.wait());
+            let filtered = done.and_then(|done| done.ok()).expect("it runs").stdout;
+
+            let apart = |a: &[u8], b: &[u8]| {
+                assert_eq!(a.len(), b.len(), "{aspect:?}");
+                a.iter().zip(b).filter(|(a, b)| a != b).count()
+            };
+            assert_eq!(apart(&filtered, &drawn), 0, "{aspect:?}: bytes that differ");
+            assert!(apart(&plain, &drawn) > 0, "{aspect:?}: a vignette shows");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
