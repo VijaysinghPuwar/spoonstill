@@ -296,13 +296,14 @@ struct RenderArgs {
     #[arg(long, conflicts_with = "srt")]
     no_srt: bool,
 
-    /// How the camera cuts and moves: `classic` or `recap` (D-220).
+    /// How the camera moves and the film is cut: `classic` or `recap` (D-220).
     ///
-    /// `recap` lands every cut with a zoom punch — the still opens 10-14% too
-    /// close and settles in a fifth of a second — and eases each move in and
-    /// out, the way story-recap channels cut. `classic` is an even, slow move
-    /// and a plain cut. Without the flag, `camera:` in `project.yaml` decides,
-    /// and without that, `classic`.
+    /// `classic` is an even, slow zoom or pan on every still. `recap` moves
+    /// slowly toward what each picture is about, holds still when there are
+    /// words in it to read, and cuts cleanly: a jump in time may dissolve and a
+    /// real blow may land, never two of them within ten scenes (D-249). Without
+    /// the flag, `camera:` in `project.yaml` decides, and without that,
+    /// `classic`.
     #[arg(long, value_name = "CAMERA")]
     camera: Option<String>,
 
@@ -1804,8 +1805,12 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         FilmEvent::Retrying { id, detail, .. } => {
             eprintln!("  later  {id}: asked again after the other scenes — {detail}");
         }
+        // In a line: the run ends by printing every failure in full.
         FilmEvent::Failed { id, detail, .. } => {
-            eprintln!("  FAILED {id}: {detail}");
+            eprintln!(
+                "  FAILED {id}: {}",
+                detail.lines().next().unwrap_or_default()
+            );
         }
         // The window draws this as a state on its progress line; a terminal
         // has already printed the throttle warning and carries on (D-213).

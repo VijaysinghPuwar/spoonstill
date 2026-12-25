@@ -29,10 +29,13 @@ pub mod command;
 pub mod concat;
 pub mod error;
 pub mod hardware;
+pub mod lettering;
 pub mod living;
 pub mod probe;
 pub mod profile;
 pub mod scene;
+pub mod sound;
+mod strip;
 pub mod tools;
 
 pub use audio::{Normalized, measure, normalize, silence};

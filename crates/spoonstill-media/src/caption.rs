@@ -35,10 +35,15 @@
 //! plate to lift off the photograph, and a theme without one wants the letters
 //! to. Casting both would be a drop shadow on a drop shadow.
 
+use std::ops::Range;
+
 use spoonstill_core::OutputSpec;
 use spoonstill_core::captions::{
-    Backdrop, Placement, Rgba, SubtitleTheme, ThemeStyle, Weight, drawn_words, word_groups,
+    self, After, Backdrop, Cue, DrawnWord, Measure, Placement, Rgba, SpokenWord, SubtitleSpec,
+    SubtitleTheme, ThemeStyle, Timed, Weight,
 };
+use spoonstill_core::phrase::{Script, Widths};
+use spoonstill_core::speech::Speech;
 
 /// The three bundled weights, embedded rather than looked up on the machine.
 ///
@@ -157,43 +162,15 @@ impl Canvas {
     }
 
     /// Composite `colour` over the pixel at `(x, y)`, scaled by `coverage`.
-    ///
-    /// Source-over on straight alpha. Written out rather than reached for from
-    /// a crate because it is eight lines and because getting premultiplication
-    /// wrong here would show up as a dark halo around every letter — the kind
-    /// of defect that survives review by looking like antialiasing.
     fn blend(&mut self, x: u32, y: u32, colour: Rgba, coverage: u8) {
-        if x >= self.width || y >= self.height || coverage == 0 || colour.a == 0 {
-            return;
+        if x < self.width && y < self.height {
+            let at = (y as usize) * (self.width as usize) + (x as usize);
+            blend(
+                &mut self.pixels.as_chunks_mut::<4>().0[at],
+                colour,
+                coverage,
+            );
         }
-        let sa = (u32::from(colour.a) * u32::from(coverage) / 255) as u8;
-        if sa == 0 {
-            return;
-        }
-        let i = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        let da = self.pixels[i + 3];
-
-        let sa32 = u32::from(sa);
-        let da32 = u32::from(da);
-        // out_a = sa + da*(1-sa)
-        let out_a = sa32 + da32 * (255 - sa32) / 255;
-        if out_a == 0 {
-            self.pixels[i..i + 4].fill(0);
-            return;
-        }
-        for c in 0..3 {
-            let sc = u32::from(match c {
-                0 => colour.r,
-                1 => colour.g,
-                _ => colour.b,
-            });
-            let dc = u32::from(self.pixels[i + c]);
-            // Straight-alpha source-over, rounded rather than truncated so a
-            // long chain of blends does not drift dark.
-            let num = sc * sa32 * 255 + dc * da32 * (255 - sa32);
-            self.pixels[i + c] = u8::try_from((num / 255 + out_a / 2) / out_a).unwrap_or(255);
-        }
-        self.pixels[i + 3] = u8::try_from(out_a).unwrap_or(255);
     }
 }
 
@@ -231,14 +208,6 @@ impl Mask {
         }
     }
 
-    fn get(&self, x: usize, y: usize) -> u8 {
-        if x >= self.width || y >= self.height {
-            0
-        } else {
-            self.a[y * self.width + x]
-        }
-    }
-
     /// Take the maximum of what is there and what is being drawn.
     ///
     /// Maximum rather than addition: two glyphs whose antialiased edges touch
@@ -261,131 +230,63 @@ impl Mask {
             return self.clone();
         }
 
-        // Decomposed into the disc's horizontal chords (D-130).
+        // A disc is the union of its rows, and each row is an interval (D-130):
+        // growing by the disc is the maximum, over each row offset, of growing
+        // sideways by that row's half-width.
         //
-        // The disc used to be a list of ~pi*r^2 offsets walked for every pixel,
-        // which is `O(area * r^2)` — and `r` grows with the frame, so the cost
-        // grows with the *fourth* power of the resolution. Measured: `punch` at
-        // 4K took **604 ms for one cue**, against 41 ms at 1080p, a 14.6x step
-        // for a 4x area. At 500 scenes that is ten minutes of drawing text.
-        //
-        // A disc is the union of its rows, and each row is an interval. So
-        // dilating by the disc is the maximum, over each row offset `dy`, of a
-        // *one-dimensional* dilation by that row's half-width — and a 1-D
-        // dilation is `O(1)` per pixel with a sliding-window maximum. That
-        // makes the whole thing `O(area * r)`, and it is the **same kernel**:
-        // the half-widths are the same integers the offset list was built from,
-        // so the output is identical, which is asserted rather than assumed.
-        let r = radius as isize;
-        let mut out = Mask::new(self.width, self.height);
-
-        // Rows sharing a half-width share their work: `dy` and `-dy` always do,
-        // and near the equator several do.
-        let mut cache: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
-
-        for dy in -r..=r {
+        // The intervals nest, narrowest at the disc's top and bottom, so one
+        // row of ink is widened a pixel at a time and raised into the rows it
+        // reaches as each width comes up (D-247). Every step is the larger of
+        // two rows of bytes, which is one instruction for sixteen pixels where
+        // the sliding window this replaced took a dozen for one: `reveal`
+        // spent half of its time here.
+        let half = |dy: usize| {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let half = ((r * r - dy * dy) as f64).sqrt().floor() as usize;
-            // **The clone is deliberate and it is faster than not cloning.**
-            // Measured here, three runs each, 4K, ms per cue — an outside audit
-            // read this as an obvious waste and it is the opposite:
-            //
-            //   variant                        Punch            Classic
-            //   `.clone()`, as shipped         58.3/58.6/58.8   44.8/45.1/45.6
-            //   `&[u8]` shared borrow          62.9/63.0/63.1   48.6/48.6/48.7
-            //   `&mut Vec<u8>` from the entry  70.3/73.3/75.1   52.9/53.0/53.1
-            //
-            // So borrowing costs about 7.5%, and borrowing the way the obvious
-            // fix is written costs 17-23%. The likely reason is that the owned
-            // local is provably not aliased with `out.a`, so the inner maximum
-            // loop optimises, while a reference reached through a `HashMap` is
-            // not — that part is a hypothesis. The measurement is the fact, and
-            // it is the only part worth keeping.
-            //
-            // Reproduce with:
-            //   cargo test --release -p spoonstill-media --test caption_bench \
-            //     -- --ignored --nocapture
-            //
-            // If caption speed is ever worth attacking again, the same table
-            // says where: Punch and Classic are ten times Boxed and Band, and
-            // the two cheap themes are the two with no outline and no shadow.
-            // That is `dilate` and `shadow`, not this copy (D-130).
-            let widened = cache
-                .entry(half)
-                .or_insert_with(|| self.widen_rows(half))
-                .clone();
-
-            for y in 0..self.height {
-                let source = y as isize + dy;
-                if source < 0 || source >= self.height as isize {
-                    continue;
-                }
-                let row = source as usize * self.width;
-                let target = y * self.width;
-                for x in 0..self.width {
-                    let value = widened[row + x];
-                    if value > out.a[target + x] {
-                        out.a[target + x] = value;
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Every row dilated horizontally by `half`, with a sliding-window maximum.
-    ///
-    /// The inner half of [`Mask::dilate`] (D-130). A monotonic deque holds the
-    /// indices whose values could still be the maximum of the window, so each
-    /// pixel is pushed and popped at most once and the pass is `O(width)` per
-    /// row however wide the window is.
-    fn widen_rows(&self, half: usize) -> Vec<u8> {
-        let mut out = vec![0u8; self.width * self.height];
-        if self.width == 0 {
-            return out;
-        }
-        let half = half as isize;
-        let mut window: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-
+            let half = ((radius * radius - dy * dy) as f64).sqrt().floor() as usize;
+            half
+        };
+        let width = self.width;
+        let mut out = Mask::new(width, self.height);
+        let mut wide = vec![0u8; width];
         for y in 0..self.height {
-            let row = y * self.width;
-            window.clear();
-            // Prime the window with everything the first pixel can see.
-            let mut next = 0isize;
-            for x in 0..self.width {
-                let last = (x as isize + half).min(self.width as isize - 1);
-                while next <= last {
-                    let value = self.a[row + next as usize];
-                    while window.back().is_some_and(|&i| self.a[row + i] <= value) {
-                        window.pop_back();
+            let row = &self.a[y * width..][..width];
+            if row.iter().all(|a| *a == 0) {
+                continue;
+            }
+            wide.copy_from_slice(row);
+            let mut reached = 0;
+            for dy in (0..=radius).rev() {
+                for by in reached + 1..=half(dy) {
+                    if by < width {
+                        raise_all(&mut wide[by..], &row[..width - by]);
+                        raise_all(&mut wide[..width - by], &row[by..]);
                     }
-                    window.push_back(next as usize);
-                    next += 1;
                 }
-                // Drop what has fallen off the left edge of the window.
-                let first = x as isize - half;
-                while window.front().is_some_and(|&i| (i as isize) < first) {
-                    window.pop_front();
+                reached = half(dy);
+                let above = y.checked_sub(dy);
+                let below = (dy > 0 && y + dy < self.height).then_some(y + dy);
+                for target in above.into_iter().chain(below) {
+                    raise_all(&mut out.a[target * width..][..width], &wide);
                 }
-                out[row + x] = window.front().map_or(0, |&i| self.a[row + i]);
             }
         }
         out
     }
 
-    /// Offset the shape down and to the right, then soften it.
+    /// Widen the shape by `spread`, offset it down and to the right, then
+    /// soften it.
     ///
     /// [`SHADOW_BLUR_PASSES`] box blurs, which is the standard cheap
     /// approximation of a Gaussian and is indistinguishable from one at the
     /// radii a drop shadow uses.
-    fn shadow(&self, offset: usize, blur: usize) -> Mask {
+    fn shadow(&self, spread: usize, offset: usize, blur: usize) -> Mask {
+        let widened = (spread > 0).then(|| self.dilate(spread));
+        let caster = widened.as_ref().unwrap_or(self);
         let mut out = Mask::new(self.width, self.height);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                if x >= offset && y >= offset {
-                    out.a[y * self.width + x] = self.get(x - offset, y - offset);
-                }
-            }
+        let kept = self.width.saturating_sub(offset);
+        for y in offset..self.height {
+            let from = &caster.a[(y - offset) * self.width..][..kept];
+            out.a[y * self.width..][self.width - kept..][..kept].copy_from_slice(from);
         }
         for _ in 0..SHADOW_BLUR_PASSES {
             if blur > 0 {
@@ -413,46 +314,63 @@ impl Mask {
     /// changing it would change every rendered frame, and this is a
     /// performance decision — a test asserts the output is byte-identical.
     fn box_blur(&self, radius: usize) -> Mask {
+        let (width, height) = (self.width, self.height);
         let span = (radius * 2 + 1) as u32;
 
-        let mut mid = Mask::new(self.width, self.height);
-        for y in 0..self.height {
-            let row = y * self.width;
+        let mut mid = Mask::new(width, height);
+        // An empty row blurs to an empty row, and a caption has plenty: the
+        // room its shadow needs above and below the letters (D-247).
+        let mut inked = vec![false; height];
+        let rows = self.a.chunks_exact(width.max(1));
+        let blurred = mid.a.chunks_exact_mut(width.max(1));
+        for ((row, blurred), inked) in rows.zip(blurred).zip(&mut inked) {
+            *inked = row.iter().any(|a| *a > 0);
+            if !*inked {
+                continue;
+            }
             // The window for x = 0 reaches from -r to +r; everything left of
             // the mask is zero, so it starts as the first r+1 samples.
-            let mut sum: u32 = (0..=radius.min(self.width.saturating_sub(1)))
-                .map(|x| u32::from(self.a[row + x]))
-                .sum();
-            for x in 0..self.width {
-                mid.a[row + x] = u8::try_from(sum / span).unwrap_or(255);
+            let mut sum: u32 = row.iter().take(radius + 1).map(|a| u32::from(*a)).sum();
+            for (x, to) in blurred.iter_mut().enumerate() {
+                *to = u8::try_from(sum / span).unwrap_or(255);
                 // Slide: the sample entering on the right, the one leaving on
                 // the left. Both are zero when they fall outside.
-                let entering = x + radius + 1;
-                if entering < self.width {
-                    sum += u32::from(self.a[row + entering]);
-                }
-                if x + 1 >= radius + 1 {
-                    let leaving = x + 1 - (radius + 1);
-                    sum -= u32::from(self.a[row + leaving]);
+                sum += row.get(x + radius + 1).map_or(0, |a| u32::from(*a));
+                if x >= radius {
+                    sum -= u32::from(row[x - radius]);
                 }
             }
         }
 
-        let mut out = Mask::new(self.width, self.height);
-        for x in 0..self.width {
-            let mut sum: u32 = (0..=radius.min(self.height.saturating_sub(1)))
-                .map(|y| u32::from(mid.a[y * self.width + x]))
-                .sum();
-            for y in 0..self.height {
-                out.a[y * self.width + x] = u8::try_from(sum / span).unwrap_or(255);
-                let entering = y + radius + 1;
-                if entering < self.height {
-                    sum += u32::from(mid.a[entering * self.width + x]);
+        // Down the columns, a whole row of sums at a time, so that this pass
+        // reads and writes along rows as the memory is laid out.
+        let mut out = Mask::new(width, height);
+        let mut sums = vec![0u32; width];
+        let slide = |sums: &mut [u32], y: usize, by: fn(u32, u32) -> u32| {
+            if y < height && inked[y] {
+                for (sum, a) in sums.iter_mut().zip(&mid.a[y * width..][..width]) {
+                    *sum = by(*sum, u32::from(*a));
                 }
-                if y + 1 >= radius + 1 {
-                    let leaving = y + 1 - (radius + 1);
-                    sum -= u32::from(mid.a[leaving * self.width + x]);
+            }
+        };
+        for y in 0..radius {
+            slide(&mut sums, y, |sum, a| sum + a);
+        }
+        // `(sum + ½) / span` in floating point, the fraction cut off, is the
+        // whole-number division: a sum is a whole number, so its true quotient
+        // is never nearer than half a `span`th to the next one up, thousands
+        // of times what the rounding can move it.
+        let share = 1.0 / span as f32;
+        for y in 0..height {
+            slide(&mut sums, y + radius, |sum, a| sum + a);
+            for (to, sum) in out.a[y * width..][..width].iter_mut().zip(&sums) {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    *to = ((*sum as f32 + 0.5) * share) as u8;
                 }
+            }
+            if y >= radius {
+                slide(&mut sums, y - radius, |sum, a| sum - a);
             }
         }
         out
@@ -460,18 +378,58 @@ impl Mask {
 
     /// Paint the whole mask onto a canvas in one colour.
     fn paint(&self, canvas: &mut Canvas, colour: Rgba) {
-        if !colour.is_visible() {
+        if !colour.is_visible() || self.width == 0 {
             return;
         }
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let a = self.a[y * self.width + x];
-                if a > 0 {
-                    canvas.blend(x as u32, y as u32, colour, a);
+        let onto = canvas.pixels.chunks_exact_mut(self.width * 4);
+        for (row, line) in self.a.chunks_exact(self.width).zip(onto) {
+            for (coverage, pixel) in row.iter().zip(line.as_chunks_mut::<4>().0) {
+                if *coverage > 0 {
+                    blend(pixel, colour, *coverage);
                 }
             }
         }
     }
+}
+
+/// The larger of two rows, byte by byte, kept in the first.
+fn raise_all(row: &mut [u8], other: &[u8]) {
+    for (to, from) in row.iter_mut().zip(other) {
+        *to = (*to).max(*from);
+    }
+}
+
+/// Composite `colour` over one pixel, scaled by `coverage`.
+///
+/// Source-over on straight alpha. Written out rather than reached for from a
+/// crate because it is a dozen lines and because getting premultiplication
+/// wrong here would show up as a dark halo around every letter — the kind of
+/// defect that survives review by looking like antialiasing.
+fn blend(pixel: &mut [u8; 4], colour: Rgba, coverage: u8) {
+    let sa = u32::from(colour.a) * u32::from(coverage) / 255;
+    if sa == 0 {
+        return;
+    }
+    let da = u32::from(pixel[3]);
+    // Onto nothing, or covering everything, the colour is simply what is there
+    // — and nearly every pixel of a caption is one or the other (D-247). It is
+    // what the arithmetic below comes to, without its three divisions.
+    if da == 0 || sa == 255 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *pixel = [colour.r, colour.g, colour.b, sa as u8];
+        }
+        return;
+    }
+    // out_a = sa + da*(1-sa)
+    let out_a = sa + da * (255 - sa) / 255;
+    for (to, from) in pixel.iter_mut().zip([colour.r, colour.g, colour.b]) {
+        // Rounded rather than truncated, so a long chain of blends does not
+        // drift dark.
+        let num = u32::from(from) * sa * 255 + u32::from(*to) * da * (255 - sa);
+        *to = u8::try_from((num / 255 + out_a / 2) / out_a).unwrap_or(255);
+    }
+    pixel[3] = u8::try_from(out_a).unwrap_or(255);
 }
 
 /// One bundled face, seen by both the rasterizer and the shaper.
@@ -911,6 +869,12 @@ fn wrap(fonts: &Fonts, text: &str, px: f32, limit: f32) -> Vec<String> {
     lines
 }
 
+/// How many lines a cue may have and still be worth breaking well. No look puts
+/// up more than three. A cue of hundreds is a book beside a two-second
+/// recording, which nobody can read however it is broken, and weighing it took
+/// twenty seconds and half a gigabyte (D-253).
+const LINES_WORTH_CHOOSING: usize = 8;
+
 /// Re-wrap to the same number of lines, as evenly as they will go.
 ///
 /// Greedy wrapping fills each line to the brim and leaves whatever is left on
@@ -923,7 +887,7 @@ fn wrap(fonts: &Fonts, text: &str, px: f32, limit: f32) -> Vec<String> {
 /// equal. Found by bisection, which costs a dozen measurements of text that is
 /// at most a couple of lines long.
 fn balance(fonts: &Fonts, text: &str, px: f32, limit: f32, lines: usize) -> Vec<String> {
-    if lines < 2 {
+    if !(2..=LINES_WORTH_CHOOSING).contains(&lines) {
         return wrap(fonts, text, px, limit);
     }
     let (mut lo, mut hi) = (0.0_f32, limit);
@@ -945,7 +909,113 @@ fn balance(fonts: &Fonts, text: &str, px: f32, limit: f32, lines: usize) -> Vec<
     }
 }
 
-/// Draw one cue.
+/// A cue's text as the theme writes it.
+fn cased(text: &str, style: &ThemeStyle) -> String {
+    if style.uppercase {
+        text.to_uppercase()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The type size a cue is drawn at and the lines it wraps to, evenly.
+fn fit(fonts: &Fonts, text: &str, style: &ThemeStyle, output: OutputSpec) -> (f32, Vec<String>) {
+    let limit = (style.max_width * f64::from(output.width())) as f32;
+
+    // Fit the cue into the theme's line budget by shrinking the type, not by
+    // narrowing the text. Six percent a step is small enough that the operator
+    // reads it as "this line is a bit long" rather than as a different theme.
+    let base_px = (style.size * f64::from(output.height())).max(8.0);
+    let mut px = base_px;
+    let mut lines = wrap(fonts, text, px as f32, limit);
+    while lines.len() as u32 > style.max_lines && px > base_px * MIN_SHRINK {
+        px = (px * 0.94).max(base_px * MIN_SHRINK);
+        lines = wrap(fonts, text, px as f32, limit);
+    }
+    let px_f = px as f32;
+    let lines = balance(fonts, text, px_f, limit, lines.len());
+    (px_f, lines)
+}
+
+/// One scene's caption, cut and timed for a look on a frame, its lines broken
+/// where they read best (D-248).
+///
+/// The one place a caption is cut: the film burns this in, the subtitle file is
+/// written from it, and the window's preview is a picture of it — so none of
+/// the three can show words the others do not, or in other pieces.
+#[must_use]
+pub fn cut(
+    text: &str,
+    seconds: f64,
+    theme: SubtitleTheme,
+    output: OutputSpec,
+    heard: Option<&[SpokenWord]>,
+    speech: Option<&Speech>,
+) -> Timed {
+    if let Some(highlight) = theme.highlight() {
+        let ruler = Ruler::new(theme, output);
+        return captions::word_timed(text, seconds, &highlight, &ruler, heard, speech);
+    }
+    let style = theme.style();
+    let mut timed = captions::timed(text, seconds, style.max_chars, speech);
+    if style.max_lines > 1 {
+        let fonts = Fonts::for_style(&style);
+        for cue in &mut timed.cues {
+            cue.breaks = better_breaks(&cue.text, &fonts, &style, output);
+        }
+    }
+    timed
+}
+
+/// How much better a cue must read to be broken anywhere but where the even
+/// wrap breaks it: less than an ordinary word's difference is not worth a
+/// ragged pair of lines.
+const WORTH_BREAKING: f64 = 0.25;
+
+/// Where a cue's lines break, when somewhere reads better than the even wrap's
+/// own choice; empty when that is as good as any, or the cue is one line.
+fn better_breaks(text: &str, fonts: &Fonts, style: &ThemeStyle, output: OutputSpec) -> Vec<usize> {
+    let shown = cased(text, style);
+    let (px, lines) = fit(fonts, &shown, style, output);
+    if !(2..=LINES_WORTH_CHOOSING).contains(&lines.len()) {
+        return Vec::new();
+    }
+    let limit = style.max_width * f64::from(output.width());
+    let script = Script::new(text);
+    let widths = Widths::new(&script, f64::from(fonts.measure(" ", px)) / limit, |word| {
+        f64::from(fonts.measure(&cased(word, style), px)) / limit
+    });
+    // The even wrap breaks at spaces, so its breaks are counted in them.
+    let mut spaced = 0;
+    let even: Vec<usize> = lines[..lines.len() - 1]
+        .iter()
+        .map(|line| {
+            spaced += line.split_whitespace().count();
+            (0..script.len())
+                .find(|&at| script.token(at) >= spaced)
+                .unwrap_or(script.len())
+        })
+        .collect();
+    let all = 0..script.len();
+    match script.onto(all.clone(), lines.len(), &widths) {
+        Some(best) if best.cost + WORTH_BREAKING < script.reads(all, &even, &widths) => best.breaks,
+        _ => Vec::new(),
+    }
+}
+
+/// Draw one cue on the lines chosen for it ([`cut`]), or on the even wrap's.
+#[must_use]
+pub fn draw_cue(
+    cue: &Cue,
+    theme: SubtitleTheme,
+    placement: Placement,
+    output: OutputSpec,
+) -> CaptionImage {
+    let chosen = (!cue.breaks.is_empty()).then(|| cue.lines());
+    render_lines(&cue.text, chosen, theme, placement, output)
+}
+
+/// Draw one cue's text.
 ///
 /// The returned image is always the full width of `output`, so the caller
 /// overlays it at `x=0`.
@@ -961,34 +1031,28 @@ pub fn render_cue(
     placement: Placement,
     output: OutputSpec,
 ) -> CaptionImage {
+    render_lines(text, None, theme, placement, output)
+}
+
+/// [`render_cue`], on the lines `chosen` for it when there are any.
+fn render_lines(
+    text: &str,
+    chosen: Option<Vec<String>>,
+    theme: SubtitleTheme,
+    placement: Placement,
+    output: OutputSpec,
+) -> CaptionImage {
     let style = theme.style();
-    let upper;
-    let text = if style.uppercase {
-        upper = text.to_uppercase();
-        &upper
-    } else {
-        text
-    };
-    let frame_w = output.width();
-    let frame_h = output.height();
     let fonts = Fonts::for_style(&style);
-
-    let limit = (style.max_width * f64::from(frame_w)) as f32;
-
-    // Fit the cue into the theme's line budget by shrinking the type, not by
-    // narrowing the text. Six percent a step is small enough that the operator
-    // reads it as "this line is a bit long" rather than as a different theme.
-    let base_px = (style.size * f64::from(frame_h)).max(8.0);
-    let mut px = base_px;
-    let mut lines = wrap(&fonts, text, px as f32, limit);
-    while lines.len() as u32 > style.max_lines && px > base_px * MIN_SHRINK {
-        px = (px * 0.94).max(base_px * MIN_SHRINK);
-        lines = wrap(&fonts, text, px as f32, limit);
+    let limit = (style.max_width * f64::from(output.width())) as f32;
+    let (mut px_f, mut lines) = fit(&fonts, &cased(text, &style), &style, output);
+    if let Some(chosen) = chosen
+        && chosen.len() == lines.len()
+    {
+        lines = chosen.iter().map(|line| cased(line, &style)).collect();
     }
-    let mut px_f = px as f32;
-    let mut lines = balance(&fonts, text, px_f, limit, lines.len());
 
-    // A single word wider than the frame is one line, so the loop above never
+    // A single word wider than the frame is one line, so the fitting above never
     // shrinks for it and it ran off both edges (D-208: found by a stress run's
     // 66-letter word in `recap`, and reachable in every theme with a longer
     // one). Shrink until the widest line fits. A line that already fits is
@@ -1001,7 +1065,7 @@ pub fn render_cue(
         px_f = (px_f * limit / widest * 0.99).max(8.0);
     }
 
-    // The loop above tries to reach `max_lines` by shrinking the type and gives
+    // The fitting tries to reach `max_lines` by shrinking the type and gives
     // up at `MIN_SHRINK`. Nothing then stopped `draw` from allocating a band as
     // tall as however many lines were left over — and a band taller than the
     // frame cannot be shown, so those pixels are cost with no picture in them.
@@ -1029,8 +1093,9 @@ pub fn render_cue(
     let outline_r = (style.outline_width * f64::from(px_f)).round().max(0.0) as f32;
     let shadow_off = (style.shadow_offset * f64::from(px_f)).round().max(0.0) as f32;
     let shadow_blur = (style.shadow_blur * f64::from(px_f)).round().max(0.0) as f32;
+    let spread = (style.shadow_spread * f64::from(px_f)).round().max(0.0) as f32;
     #[allow(clippy::cast_precision_loss)]
-    let margin = outline_r + shadow_off + shadow_blur * SHADOW_BLUR_PASSES as f32;
+    let margin = outline_r.max(spread) + shadow_off + shadow_blur * SHADOW_BLUR_PASSES as f32;
 
     // The faces `draw` is about to use, so the clamp is computed against the
     // band that will actually be built and not against a taller one that could
@@ -1064,12 +1129,8 @@ pub fn render_cue(
     draw(&fonts, &lines, px_f, &style, placement, output)
 }
 
-/// One moment of a word-timed cue, drawn, and where its top-left corner goes
-/// on the frame (D-220).
-///
-/// Tight rather than the full frame width: the scene renderer stacks every
-/// moment of a scene into one stream, and the frame's empty sides would be
-/// most of its bytes. The position may be negative; the renderer clips.
+/// One moment of a scene's captions, drawn, and where its top-left corner goes
+/// on the frame (D-220). The position may be negative; the renderer clips.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordsImage {
     /// The pixels.
@@ -1080,34 +1141,193 @@ pub struct WordsImage {
     pub y: i64,
 }
 
+impl WordsImage {
+    /// The same picture with nothing round its ink, or `None` when it has no
+    /// ink.
+    ///
+    /// The canvases captions are drawn on are mostly air (D-247): a plain cue's
+    /// is the whole width of the frame, and a revealing line's three times as
+    /// tall as its letters, for the word that pops.
+    pub(crate) fn trimmed(&self) -> Option<WordsImage> {
+        let wide = self.canvas.width as usize;
+        let ink = |pixel: &[u8; 4]| pixel[3] > 0;
+        let (mut left, mut right) = (wide, 0);
+        let (mut top, mut bottom) = (0, 0);
+        for (y, row) in self.canvas.pixels.chunks_exact(wide.max(1) * 4).enumerate() {
+            let row = row.as_chunks::<4>().0;
+            let Some(first) = row.iter().position(ink) else {
+                continue;
+            };
+            let last = row.iter().rposition(ink).unwrap_or(first);
+            if right == 0 {
+                top = y;
+            }
+            (left, right) = (left.min(first), right.max(last + 1));
+            bottom = y + 1;
+        }
+        if right == 0 {
+            return None;
+        }
+        let rows = self.canvas.pixels.chunks_exact(wide * 4);
+        let pixels = rows
+            .skip(top)
+            .take(bottom - top)
+            .flat_map(|row| &row[left * 4..right * 4])
+            .copied()
+            .collect();
+        Some(WordsImage {
+            canvas: Canvas {
+                width: (right - left) as u32,
+                height: (bottom - top) as u32,
+                pixels,
+            },
+            x: self.x + left as i64,
+            y: self.y + top as i64,
+        })
+    }
+}
+
+/// One moment of a scene's captions — a cue, its lit word, and the size it
+/// pops in at, as [`crate::scene::moments`] has them — drawn in its look.
+///
+/// Every picture of a caption comes from here, the film's and the preview's
+/// alike.
+pub(crate) fn draw_moment(
+    spec: &SubtitleSpec,
+    (cue, lit, scale): (usize, Option<usize>, u64),
+    output: OutputSpec,
+) -> WordsImage {
+    let cue = &spec.cues[cue];
+    let mut image = if let Some(highlight) = spec.theme.highlight() {
+        render_words(
+            &captions::drawn_words(cue, &highlight),
+            lit,
+            f64::from_bits(scale),
+            spec.theme,
+            spec.placement,
+            output,
+        )
+    } else {
+        let image = draw_cue(cue, spec.theme, spec.placement, output);
+        WordsImage {
+            canvas: image.canvas,
+            x: 0,
+            y: i64::from(image.y),
+        }
+    };
+    let lift = (spec.lift * f64::from(output.height())).round() as i64;
+    image.y += match spec.placement {
+        Placement::Bottom => -lift,
+        Placement::Top => lift,
+    };
+    image
+}
+
+/// A look timed by the word, set on a frame: its type at its size, and what is
+/// between two words.
+struct Setting {
+    style: ThemeStyle,
+    fonts: Fonts,
+    /// Type size and longest line, in pixels.
+    size: f64,
+    line: f64,
+    /// What a gap has more than a space, as a share of the type size
+    /// ([`captions::Highlight::room_to_grow`]).
+    room: f64,
+}
+
+impl Setting {
+    fn new(theme: SubtitleTheme, output: OutputSpec) -> Setting {
+        let style = theme.style();
+        let on_frame = theme.on_frame(output);
+        Setting {
+            fonts: Fonts::for_style(&style),
+            size: on_frame.size,
+            line: on_frame.line,
+            room: theme.highlight().map_or(0.0, |look| look.room_to_grow()),
+            style,
+        }
+    }
+
+    fn word(&self, word: &str, px: f64) -> f64 {
+        f64::from(self.fonts.measure(word, px as f32))
+    }
+
+    /// The gap between two words: a space, no narrower than the theme allows,
+    /// the tracking a letter on either side of it would have had, and the room
+    /// a word grows into.
+    fn space(&self, px: f64) -> f64 {
+        self.word(" ", px) + (2.0 * f64::from(self.fonts.tracking) + self.room) * px
+    }
+}
+
+/// How wide a look's words are on a frame, for cutting its cues to what fits
+/// ([`Measure`], D-248).
+pub struct Ruler {
+    setting: Setting,
+    capitals: bool,
+}
+
+impl Ruler {
+    /// For a look timed by the word, on the frame it will be drawn on.
+    #[must_use]
+    pub fn new(theme: SubtitleTheme, output: OutputSpec) -> Ruler {
+        Ruler {
+            setting: Setting::new(theme, output),
+            capitals: theme.highlight().is_some_and(|look| look.capitals),
+        }
+    }
+}
+
+impl Measure for Ruler {
+    fn word(&self, word: &str) -> f64 {
+        let (size, line) = (self.setting.size, self.setting.line);
+        if self.capitals {
+            self.setting.word(&word.to_uppercase(), size) / line
+        } else {
+            self.setting.word(word, size) / line
+        }
+    }
+
+    fn space(&self) -> f64 {
+        self.setting.space(self.setting.size) / self.setting.line
+    }
+}
+
 /// Draw one moment of a word-timed cue (D-220): every word in the theme's
-/// colour, the word being said (`active`) in [`Highlight::fill`] and
+/// colour, the word being said (`active`) in [`Highlight::fill`] and up to
 /// [`Highlight::grow`] times larger on the same baseline, and the whole cue at
 /// `scale` of its size while it pops in.
 ///
 /// `words` are the words as they are drawn — [`drawn_words`] — so this does
-/// no casing of its own. One line always: a cue too wide for the theme's
-/// `max_width` is drawn smaller, by the same amount whichever word is lit, so
-/// a cue never changes size as its words light up. The cue's middle stays on
-/// one line of the frame at every scale and every lit word, so the pop grows
-/// out of the middle and nothing jumps.
+/// no casing of its own. They are on the lines they say they are; a line too
+/// long for the look, which only a cue nobody cut for this frame or a single
+/// long word can be, makes the whole cue smaller.
+///
+/// **Every word keeps its place, whichever is lit** (D-248). The one being said
+/// grows about its own middle into the room beside it
+/// ([`Highlight::room_to_grow`]). The cue's middle stays on one line of the
+/// frame at every scale, so the pop grows out of the middle, and a cue of two
+/// lines has its nearer line where a cue of one would be.
 ///
 /// A theme with no highlight draws every word alike, which is what `active:
 /// None` draws in any theme.
 ///
 /// [`Highlight::fill`]: spoonstill_core::captions::Highlight::fill
 /// [`Highlight::grow`]: spoonstill_core::captions::Highlight::grow
+/// [`Highlight::room_to_grow`]: spoonstill_core::captions::Highlight::room_to_grow
 /// [`drawn_words`]: spoonstill_core::captions::drawn_words
 #[must_use]
 pub fn render_words(
-    words: &[String],
+    words: &[DrawnWord],
     active: Option<usize>,
     scale: f64,
     theme: SubtitleTheme,
     placement: Placement,
     output: OutputSpec,
 ) -> WordsImage {
-    let style = theme.style();
+    let setting = Setting::new(theme, output);
+    let (style, fonts) = (&setting.style, &setting.fonts);
     let highlight = theme.highlight();
     let (grow, lit_fill) = highlight.map_or((1.0, style.fill), |h| (h.grow.max(1.0), h.fill));
     // D-222: a revealing theme hides what is not yet said and pops only the
@@ -1118,7 +1338,6 @@ pub fn render_words(
     // words still to come in a colour of their own.
     let ahead = highlight.and_then(|h| h.ahead);
     let plate = style.backdrop == Backdrop::Fitted && style.backdrop_fill.is_visible();
-    let fonts = Fonts::for_style(&style);
     let frame_w = f64::from(output.width());
     let frame_h = f64::from(output.height());
     let scale = if scale.is_finite() {
@@ -1127,64 +1346,81 @@ pub fn render_words(
         1.0
     };
 
-    let measure = |word: &str, px: f64| f64::from(fonts.measure(word, px as f32));
-    // The gap between two words: a space, no narrower than the theme allows,
-    // and the tracking a letter on either side of it would have had.
-    let space_of = |px: f64| -> f64 { measure(" ", px) + 2.0 * f64::from(fonts.tracking) * px };
-    #[allow(clippy::cast_precision_loss)]
-    let gaps = words.len().saturating_sub(1) as f64;
-    let plain_width = |px: f64| -> f64 {
-        words.iter().map(|w| measure(w, px)).sum::<f64>() + space_of(px) * gaps
+    let mut lines: Vec<Range<usize>> = Vec::new();
+    for (at, word) in words.iter().enumerate() {
+        match lines.last_mut() {
+            Some(line) if word.after != After::Line => line.end = at + 1,
+            _ => lines.push(at..at + 1),
+        }
+    }
+    let width_of = |line: &Range<usize>, px: f64| -> f64 {
+        let spaces = words[line.clone()]
+            .iter()
+            .skip(1)
+            .filter(|word| word.after == After::Space)
+            .count();
+        #[allow(clippy::cast_precision_loss)]
+        let spaces = spaces as f64;
+        words[line.clone()]
+            .iter()
+            .map(|word| setting.word(&word.text, px))
+            .sum::<f64>()
+            + setting.space(px) * spaces
     };
-    // Fitted once for the cue, with its widest word lit, so lighting another
-    // never makes the rest shrink.
-    let base = (style.size * frame_h).max(8.0);
-    let widest_growth = words
-        .iter()
-        .map(|w| measure(w, base * grow) - measure(w, base))
-        .fold(0.0_f64, f64::max);
-    let full = plain_width(base) + widest_growth;
-    let limit = style.max_width * frame_w;
-    let fit = if full > limit && full > 0.0 {
-        limit / full
+    let widest = |px: f64| {
+        lines
+            .iter()
+            .map(|line| width_of(line, px))
+            .fold(0.0, f64::max)
+    };
+    let full = widest(setting.size);
+    let fitted = if full > setting.line && full > 0.0 {
+        (setting.size * (setting.line / full)).max(4.0)
     } else {
-        1.0
+        setting.size.max(4.0)
     };
-    let fitted = (base * fit).max(4.0);
     // The pop scales the whole cue, except in a revealing theme, where it is
     // the newest word's and every word keeps the place it will have.
     let (cue_scale, word_scale) = if reveal { (1.0, scale) } else { (scale, 1.0) };
     let px = fitted * cue_scale;
-    let size_of = |index: usize| if Some(index) == active { px * grow } else { px };
 
-    let line = words.join(" ");
-    let lines = [line];
-    let (ascent, descent) = fonts.line_metrics(&lines, (px * grow * word_scale.max(1.0)) as f32);
+    let text = [words
+        .iter()
+        .map(|word| word.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")];
+    let (ascent, descent) = fonts.line_metrics(&text, (px * grow * word_scale.max(1.0)) as f32);
     let outline_r = (style.outline_width * px).round().max(0.0) as usize;
     let shadow_off = (style.shadow_offset * px).round().max(0.0) as usize;
     let shadow_blur = (style.shadow_blur * px).round().max(0.0) as usize;
-    // Room for what may reach past the words: the box's padding, or a newest
-    // word drawn a little larger than its place while it pops.
+    let spread = (style.shadow_spread * px).round().max(0.0) as usize;
+    // Room for what may reach past the words: the box's padding, a newest word
+    // drawn a little larger than its place while it pops, or the word being
+    // said grown into the room beside it.
     let room = if boxed.is_some() || plate {
         (style.padding_x.max(style.padding_y) * px).ceil() as usize
     } else if reveal {
         // All of the growth is to the right of the word (D-244), so what the
         // widest one gains is what may stick out.
-        let widest = words.iter().map(|w| measure(w, px)).fold(0.0, f64::max);
+        let widest = words
+            .iter()
+            .map(|word| setting.word(&word.text, px))
+            .fold(0.0, f64::max);
         (widest.max(px * 2.0) * (word_scale - 1.0).max(0.0)).ceil() as usize
     } else {
-        0
+        (setting.room * px).ceil() as usize
     };
-    let bleed = outline_r + shadow_blur * SHADOW_BLUR_PASSES + room;
+    let bleed = outline_r.max(spread) + shadow_blur * SHADOW_BLUR_PASSES + room;
 
-    let text_w: f64 = words
-        .iter()
-        .enumerate()
-        .map(|(i, w)| measure(w, size_of(i)))
-        .sum::<f64>()
-        + space_of(px) * gaps;
+    let text_w = widest(px);
+    let line_height = (px * style.line_spacing).round();
+    #[allow(clippy::cast_precision_loss)]
+    let below_first = line_height * lines.len().saturating_sub(1) as f64;
     let canvas_w = text_w.ceil().max(1.0) as usize + 2 * bleed + shadow_off;
-    let canvas_h = f64::from(ascent + descent).ceil().max(1.0) as usize + 2 * bleed + shadow_off;
+    let canvas_h = f64::from(ascent + descent).ceil().max(1.0) as usize
+        + below_first as usize
+        + 2 * bleed
+        + shadow_off;
     let baseline = bleed as f32 + ascent;
 
     // Three masks: every word for the edge and the shadow, and the plain and
@@ -1194,37 +1430,53 @@ pub fn render_words(
     let mut plain = Mask::new(canvas_w, canvas_h);
     let mut lit = Mask::new(canvas_w, canvas_h);
     let mut coming = Mask::new(canvas_w, canvas_h);
-    let space = space_of(px) as f32;
-    let mut pen = bleed as f32;
-    // Where the word being said was drawn, for its box: left edge, width, size.
-    let mut said: Option<(f32, f32, f32)> = None;
-    for (index, word) in words.iter().enumerate() {
-        let slot = size_of(index) as f32;
-        let place = fonts.measure(word, slot);
-        let shown = !reveal || active.is_some_and(|newest| index <= newest);
-        if shown {
-            // The newest word of a revealing line pops from its own left
-            // edge: nothing is drawn to its right yet, and to its left is the
-            // word before it. Popping about its middle, a long word grew over
-            // the gap — "PrimeCrystals" (D-244).
-            let size = if reveal && Some(index) == active {
-                slot * word_scale as f32
-            } else {
-                slot
+    let space = setting.space(px) as f32;
+    // Where the word being said was drawn, for its box: left edge, baseline,
+    // width, size.
+    let mut said: Option<(f32, f32, f32, f32)> = None;
+    for (row, line) in lines.iter().enumerate() {
+        let mut pen = bleed as f32 + ((text_w - width_of(line, px)) / 2.0) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let baseline = baseline + line_height as f32 * row as f32;
+        for index in line.clone() {
+            let word = words[index].text.as_str();
+            let own_px = px as f32;
+            let place = fonts.measure(word, own_px);
+            let shown = !reveal || active.is_some_and(|newest| index <= newest);
+            if shown {
+                let mut size = own_px;
+                let mut left = pen;
+                if Some(index) == active {
+                    if reveal {
+                        // The newest word of a revealing line pops from its own
+                        // left edge: nothing is drawn to its right yet, and to
+                        // its left is the word before it. Popping about its
+                        // middle, a long word grew over the gap —
+                        // "PrimeCrystals" (D-244).
+                        size = own_px * word_scale as f32;
+                    } else if grow > 1.0 && place > 0.0 {
+                        let most = 1.0 + 2.0 * setting.room * px / f64::from(place);
+                        size = (px * grow.min(most)) as f32;
+                        left = pen - (fonts.measure(word, size) - place) / 2.0;
+                    }
+                }
+                lay(fonts, &mut all, word, size, left, baseline);
+                let own = if Some(index) == active {
+                    said = Some((left, baseline, fonts.measure(word, size), size));
+                    &mut lit
+                } else if ahead.is_some() && active.is_none_or(|now| index > now) {
+                    &mut coming
+                } else {
+                    &mut plain
+                };
+                lay(fonts, own, word, size, left, baseline);
+            }
+            let gap = match words[line.clone()].get(index + 1 - line.start) {
+                Some(next) if next.after == After::Space => space,
+                _ => 0.0,
             };
-            let left = pen;
-            lay(&fonts, &mut all, word, size, left, baseline);
-            let own = if Some(index) == active {
-                said = Some((left, fonts.measure(word, size), size));
-                &mut lit
-            } else if ahead.is_some() && active.is_none_or(|now| index > now) {
-                &mut coming
-            } else {
-                &mut plain
-            };
-            lay(&fonts, own, word, size, left, baseline);
+            pen += place + gap;
         }
-        pen += place + space;
     }
 
     let mut canvas = Canvas::new(canvas_w as u32, canvas_h as u32);
@@ -1236,21 +1488,21 @@ pub fn render_words(
             (bleed as f64 - pad_x) as f32,
             baseline - ascent - pad_y as f32,
             (text_w + 2.0 * pad_x) as f32,
-            ascent + descent + 2.0 * pad_y as f32,
+            ascent + descent + below_first as f32 + 2.0 * pad_y as f32,
             (style.radius * px) as f32,
         )
         .paint(&mut canvas, style.backdrop_fill);
     }
     if style.shadow.is_visible() {
-        all.shadow(shadow_off, shadow_blur)
+        all.shadow(spread, shadow_off, shadow_blur)
             .paint(&mut canvas, style.shadow);
     }
     if style.outline.is_visible() && outline_r > 0 {
         all.dilate(outline_r).paint(&mut canvas, style.outline);
     }
     // The box goes over the shadow and under the letters.
-    if let (Some(colour), Some((left, width, size))) = (boxed, said) {
-        let (word_ascent, word_descent) = fonts.line_metrics(&lines, size);
+    if let (Some(colour), Some((left, baseline, width, size))) = (boxed, said) {
+        let (word_ascent, word_descent) = fonts.line_metrics(&text, size);
         let pad_x = style.padding_x as f32 * size;
         let pad_y = style.padding_y as f32 * size;
         rounded_rect(
@@ -1271,16 +1523,25 @@ pub fn render_words(
     }
 
     // The middle of the line, unlit and at full size, is the cue's fixed
-    // point on the frame.
-    let (full_ascent, full_descent) = fonts.line_metrics(&lines, fitted as f32);
+    // point on the frame. A phrase stands on its own face's metrics whatever
+    // else is on the line, or a sentence with a Hindi word in it would sit
+    // higher than the one before it.
+    let metrics = |px: f64| {
+        if highlight.is_some_and(|look| look.is_phrase()) {
+            fonts.line_metrics(&[], px as f32)
+        } else {
+            fonts.line_metrics(&text, px as f32)
+        }
+    };
+    let (full_ascent, full_descent) = metrics(fitted);
     let half = f64::from(full_ascent + full_descent) / 2.0;
     let margin = style.margin * frame_h;
-    let middle = match placement {
-        Placement::Bottom => frame_h - margin - half,
-        Placement::Top => margin + half,
+    let (own_ascent, own_descent) = metrics(px);
+    let above_middle = f64::from(own_ascent - own_descent) / 2.0;
+    let baseline_on_frame = match placement {
+        Placement::Bottom => frame_h - margin - half + above_middle - below_first,
+        Placement::Top => margin + half + above_middle,
     };
-    let (own_ascent, own_descent) = fonts.line_metrics(&lines, px as f32);
-    let baseline_on_frame = middle + f64::from(own_ascent - own_descent) / 2.0;
     WordsImage {
         canvas,
         x: ((frame_w - text_w) / 2.0).round() as i64 - bleed as i64,
@@ -1393,6 +1654,7 @@ fn draw(
     let outline_r = (style.outline_width * f64::from(px)).round().max(0.0) as usize;
     let shadow_off = (style.shadow_offset * f64::from(px)).round().max(0.0) as usize;
     let shadow_blur = (style.shadow_blur * f64::from(px)).round().max(0.0) as usize;
+    let spread = (style.shadow_spread * f64::from(px)).round().max(0.0) as usize;
 
     // Room for what spills outside the box: the outline in every direction,
     // the shadow down and to the right, the blur in every direction. Kept
@@ -1404,8 +1666,9 @@ fn draw(
     // box blurs, and three passes of radius r spread 3r, so reserving 2r cut
     // the outermost ring off against the canvas edge. Downward is the binding
     // direction, because the offset moves the shadow that way.
-    let bleed_up = outline_r + shadow_blur * SHADOW_BLUR_PASSES;
-    let bleed_down = outline_r + shadow_off + shadow_blur * SHADOW_BLUR_PASSES;
+    let edge = outline_r.max(spread);
+    let bleed_up = edge + shadow_blur * SHADOW_BLUR_PASSES;
+    let bleed_down = edge + shadow_off + shadow_blur * SHADOW_BLUR_PASSES;
 
     let box_h = (text_h + pad_y * 2.0).ceil() as usize;
     let box_w = match style.backdrop {
@@ -1463,7 +1726,7 @@ fn draw(
     if style.shadow.is_visible() {
         let caster = plate.as_ref().unwrap_or(&glyphs);
         caster
-            .shadow(shadow_off, shadow_blur)
+            .shadow(spread, shadow_off, shadow_blur)
             .paint(&mut canvas, style.shadow);
     }
     if let Some(plate) = &plate {
@@ -1559,7 +1822,23 @@ fn rounded_rect(width: usize, height: usize, x: f32, y: f32, w: f32, h: f32, rad
     mask
 }
 
-/// A whole frame showing what a theme looks like, for the window's chooser.
+/// What a film with these subtitles shows at `seconds` into the scene, and
+/// where on the frame it goes; `None` where it shows none.
+///
+/// The film's own pictures and the film's own choosing between them: the
+/// moments are [`crate::scene::moments`]', which the renderer writes out, not
+/// a likeness of them.
+#[must_use]
+pub fn shown_at(spec: &SubtitleSpec, seconds: f64, output: OutputSpec) -> Option<WordsImage> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let frame = (seconds.max(0.0) * f64::from(output.fps())).floor() as u64;
+    let moments = crate::scene::moments(spec, output.fps());
+    let (_, moment) = moments.iter().rfind(|(from, _)| *from <= frame)?;
+    Some(draw_moment(spec, (*moment)?, output))
+}
+
+/// A whole frame showing what a film with these subtitles looks like at
+/// `seconds` into the scene, for the window's chooser.
 ///
 /// Rendered by the code that renders the film — not by CSS that resembles it.
 /// A preview drawn a second way is a preview that can be wrong, and the only
@@ -1569,43 +1848,18 @@ fn rounded_rect(width: usize, height: usize, x: f32, y: f32, w: f32, h: f32, rad
 /// The backdrop is deliberately not flat: a translucent plate over a flat grey
 /// tells you nothing, and half of these themes are translucent.
 #[must_use]
-pub fn preview(
-    text: &str,
-    theme: SubtitleTheme,
-    placement: Placement,
-    output: OutputSpec,
-) -> Canvas {
+pub fn preview(spec: &SubtitleSpec, seconds: f64, output: OutputSpec) -> Canvas {
     let mut canvas = preview_frame(output);
-    // A word-timed theme is shown as it is seen: the first of its short cues,
-    // with a word lit — a whole sentence in white would preview a look the
-    // film never has (D-220).
-    if let Some(highlight) = theme.highlight() {
-        let highlight = highlight.on_frame(&theme.style(), output);
-        let words: Vec<&str> = text.split_whitespace().collect();
-        if let Some(first) = word_groups(&words, highlight.words, highlight.chars).first() {
-            let shown = drawn_words(&words[first.clone()], &highlight);
-            let lit = Some(1.min(shown.len() - 1));
-            let image = render_words(&shown, lit, 1.0, theme, placement, output);
-            for y in 0..image.canvas.height() {
-                for x in 0..image.canvas.width() {
-                    let p = image.canvas.pixel(x, y);
-                    let (fx, fy) = (image.x + i64::from(x), image.y + i64::from(y));
-                    if p.a > 0
-                        && let (Ok(fx), Ok(fy)) = (u32::try_from(fx), u32::try_from(fy))
-                    {
-                        canvas.blend(fx, fy, Rgba::new(p.r, p.g, p.b, 255), p.a);
-                    }
+    if let Some(image) = shown_at(spec, seconds, output) {
+        for y in 0..image.canvas.height() {
+            for x in 0..image.canvas.width() {
+                let p = image.canvas.pixel(x, y);
+                let (fx, fy) = (image.x + i64::from(x), image.y + i64::from(y));
+                if p.a > 0
+                    && let (Ok(fx), Ok(fy)) = (u32::try_from(fx), u32::try_from(fy))
+                {
+                    canvas.blend(fx, fy, Rgba::new(p.r, p.g, p.b, 255), p.a);
                 }
-            }
-        }
-        return canvas;
-    }
-    let caption = render_cue(text, theme, placement, output);
-    for y in 0..caption.canvas.height() {
-        for x in 0..caption.canvas.width() {
-            let p = caption.canvas.pixel(x, y);
-            if p.a > 0 {
-                canvas.blend(x, caption.y + y, Rgba::new(p.r, p.g, p.b, 255), p.a);
             }
         }
     }
@@ -1649,6 +1903,28 @@ pub fn preview_frame(output: OutputSpec) -> Canvas {
 mod tests {
     use super::*;
 
+    impl Mask {
+        /// The coverage at a point, nothing off the edge.
+        fn get(&self, x: usize, y: usize) -> u8 {
+            if x >= self.width || y >= self.height {
+                0
+            } else {
+                self.a[y * self.width + x]
+            }
+        }
+    }
+
+    /// Words on one line, a space between each.
+    fn in_a_row(words: &[&str]) -> Vec<DrawnWord> {
+        words
+            .iter()
+            .map(|word| DrawnWord {
+                text: (*word).to_owned(),
+                after: After::Space,
+            })
+            .collect()
+    }
+
     /// Where on a word picture a colour is: how many pixels, and their mean x.
     fn colour_at(image: &WordsImage, wanted: (u8, u8, u8)) -> (usize, f64) {
         let (mut n, mut sum) = (0usize, 0f64);
@@ -1671,7 +1947,7 @@ mod tests {
     #[test]
     fn a_boxed_theme_sets_the_word_being_said_on_its_box() {
         let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
-        let words: Vec<String> = ["THE", "LAST", "THING"].map(String::from).to_vec();
+        let words = in_a_row(&["THE", "LAST", "THING"]);
         let purple = (124, 58, 237);
         let first = render_words(
             &words,
@@ -1718,7 +1994,7 @@ mod tests {
     #[test]
     fn a_revealing_line_shows_only_what_has_been_said() {
         let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
-        let words: Vec<String> = ["one", "two", "three"].map(String::from).to_vec();
+        let words = in_a_row(&["one", "two", "three"]);
         let white = (255, 255, 255);
         let yellow = (255, 214, 10);
         let two = render_words(
@@ -1774,9 +2050,7 @@ mod tests {
     /// it has landed, and the word still fits on its picture.
     #[test]
     fn a_popping_word_never_closes_the_gap_before_it() {
-        let words: Vec<String> = ["Nine", "hundred", "thousand", "Prime", "Crystals"]
-            .map(String::from)
-            .to_vec();
+        let words = in_a_row(&["Nine", "hundred", "thousand", "Prime", "Crystals"]);
         for short_edge in [720, 1080, 2160] {
             let output = OutputSpec::new(Aspect::Landscape16x9, short_edge, 30).unwrap();
             let gap = |scale: f64| {
@@ -1811,9 +2085,7 @@ mod tests {
     /// move as it is read.
     #[test]
     fn a_lyric_line_lights_in_place() {
-        let words: Vec<String> = ["enough", "for", "three", "days"]
-            .map(String::from)
-            .to_vec();
+        let words = in_a_row(&["enough", "for", "three", "days"]);
         let draw = |active| {
             render_words(
                 &words,
@@ -1982,6 +2254,112 @@ mod tests {
     }
 
     /// Long text wraps rather than running off the side.
+    /// D-248. Captions that keep clear of a sign are the same captions, further
+    /// in from the edge they are at by what was asked for, in every look and at
+    /// every moment.
+    #[test]
+    fn a_lifted_caption_is_the_same_caption_further_in() {
+        let output = out();
+        for theme in SubtitleTheme::ALL {
+            for placement in Placement::ALL {
+                let at = |lift: f64| SubtitleSpec {
+                    theme,
+                    placement,
+                    lift,
+                    cues: cut("The ferry came in late.", 3.0, theme, output, None, None).cues,
+                };
+                let (own, lifted) = (at(0.0), at(0.1));
+                for seconds in [0.02, 0.6, 1.4] {
+                    let own = shown_at(&own, seconds, output).expect("a caption");
+                    let lifted = shown_at(&lifted, seconds, output).expect("a caption");
+                    assert!(lifted.canvas == own.canvas && lifted.x == own.x, "{theme}");
+                    let further_in = match placement {
+                        Placement::Bottom => own.y - lifted.y,
+                        Placement::Top => lifted.y - own.y,
+                    };
+                    assert_eq!(further_in, 108, "{theme} {placement} at {seconds}");
+                }
+            }
+        }
+    }
+
+    /// D-248. Where a look says its captions go is where their letters are, at
+    /// both ends and in every shape of film — which is what it is asked before
+    /// a caption is moved off a sign. And it is not said generously: a full
+    /// caption reaches most of the way across what it claims.
+    #[test]
+    fn a_captions_letters_are_inside_the_place_it_claims() {
+        // One letter after another as wide as they come, in English and in
+        // Hindi, whose marks go over the letters and under them, and a line
+        // that fits on one. With each, how far its marks reach, in type sizes.
+        let texts = [
+            (
+                "Mwomwo Wamwemm swam womwam wamwom mwomm awm Mwamwom wommaw mammow.",
+                0.0,
+            ),
+            (
+                "घाटी के ऊपर बर्फ़ गिर रही थी और बूढ़ा चौकीदार दीया लेकर बाहर निकला।",
+                0.2,
+            ),
+            ("It rained.", 0.0),
+        ];
+        for aspect in Aspect::ALL {
+            let output = OutputSpec::new(aspect, 1080, 30).expect("a size it renders");
+            let (w, h) = (f64::from(output.width()), f64::from(output.height()));
+            for theme in [SubtitleTheme::Episode, SubtitleTheme::Follow] {
+                for placement in [Placement::Bottom, Placement::Top] {
+                    let own = theme.area(placement, output);
+                    let (mut widest, mut tallest) = (0.0_f64, 0.0_f64);
+                    for (text, marks) in texts {
+                        // And a pixel for the row they were rounded to.
+                        let marks = (marks * theme.on_frame(output).size + 1.0) / h;
+                        let cues = cut(text, 6.0, theme, output, None, None).cues;
+                        assert!(!cues.is_empty());
+                        for cue in cues {
+                            let seconds = (cue.start + cue.end) / 2.0;
+                            let spec = SubtitleSpec {
+                                theme,
+                                placement,
+                                lift: 0.0,
+                                cues: vec![cue],
+                            };
+                            let image = shown_at(&spec, seconds, output).expect("it is up");
+                            // The letters, and not the shadow under them.
+                            let letter = |p: Rgba| p.a == 255 && p.r > 200;
+                            let (left, right) = columns(&image, letter).expect("letters");
+                            let rows: Vec<u32> = (0..image.canvas.height())
+                                .filter(|y| {
+                                    (0..image.canvas.width())
+                                        .any(|x| letter(image.canvas.pixel(x, *y)))
+                                })
+                                .collect();
+                            let x = |column: u32| (image.x + i64::from(column)) as f64 / w;
+                            let y = |row: u32| (image.y + i64::from(row)) as f64 / h;
+                            let (top, bottom) = (y(rows[0]), y(rows[rows.len() - 1]));
+                            assert!(
+                                x(left) >= own.left
+                                    && x(right) <= own.right
+                                    && top >= own.top - marks
+                                    && bottom <= own.bottom + marks,
+                                "{theme} {aspect} {placement:?} {text:?}: letters from {:.3},{top:.3} \
+                                 to {:.3},{bottom:.3}, and it claims {own:?}",
+                                x(left),
+                                x(right),
+                            );
+                            widest = widest.max(x(right) - x(left));
+                            tallest = tallest.max(bottom - top);
+                        }
+                    }
+                    assert!(
+                        widest > 0.7 * (own.right - own.left)
+                            && tallest > 0.9 * (own.bottom - own.top),
+                        "{theme} {aspect}: {widest:.3} by {tallest:.3} of {own:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_long_cue_wraps_within_the_theme_width() {
         let long = "By seven the harbour was full, and the boats that had waited \
@@ -2099,12 +2477,14 @@ mod tests {
     #[test]
     fn the_preview_is_an_opaque_frame_with_the_caption_in_it() {
         let small = OutputSpec::new(Aspect::Landscape16x9, 360, 30).expect("360p");
-        let canvas = preview(
-            "A quiet morning.",
-            SubtitleTheme::Band,
-            Placement::Bottom,
-            small,
-        );
+        let theme = SubtitleTheme::Band;
+        let spec = SubtitleSpec {
+            theme,
+            placement: Placement::Bottom,
+            lift: 0.0,
+            cues: cut("A quiet morning.", 2.0, theme, small, None, None).cues,
+        };
+        let canvas = preview(&spec, 1.0, small);
         assert_eq!((canvas.width(), canvas.height()), (640, 360));
         assert!(
             canvas.bytes().chunks_exact(4).all(|p| p[3] == 255),
@@ -2747,7 +3127,7 @@ mod tests {
         // Word-timed cues with tracking (`Cinematic`) must widen inter-word
         // spaces alongside inter-letter spaces so words do not run together.
         let one = render_words(
-            &["THEBLASTWAVE".to_owned()],
+            &in_a_row(&["THEBLASTWAVE"]),
             None,
             1.0,
             SubtitleTheme::Cinematic,
@@ -2755,7 +3135,7 @@ mod tests {
             out(),
         );
         let three = render_words(
-            &["THE".to_owned(), "BLAST".to_owned(), "WAVE".to_owned()],
+            &in_a_row(&["THE", "BLAST", "WAVE"]),
             None,
             1.0,
             SubtitleTheme::Cinematic,

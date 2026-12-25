@@ -26,7 +26,7 @@
 
 use spoonstill_core::captions::{Placement, SubtitleTheme};
 use spoonstill_core::geometry::{Aspect, OutputSpec};
-use spoonstill_media::caption::render_cue;
+use spoonstill_media::caption::{cut, render_cue};
 
 fn output() -> OutputSpec {
     OutputSpec::new(Aspect::Landscape16x9, 1080, 30).expect("1080p is a valid output")
@@ -154,7 +154,8 @@ fn a_word_that_cannot_be_broken_still_fits_a_small_frame() {
 fn a_legal_caption_file_on_a_short_scene_stays_inside_the_frame() {
     let text = "word ".repeat(52_400); // ~256 KiB, the D-126 ceiling
     let theme = SubtitleTheme::Classic;
-    let cues = spoonstill_core::captions::cues(&text, 3.0, theme.style().max_chars);
+    let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).expect("1080p");
+    let cues = cut(&text, 3.0, theme, output, None, None).cues;
 
     let longest = cues
         .iter()
@@ -167,7 +168,10 @@ fn a_legal_caption_file_on_a_short_scene_stays_inside_the_frame() {
         longest.text.chars().count(),
     );
 
-    let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).expect("1080p");
+    // Nobody can read it however its lines are broken, and weighing that took
+    // up to half a gigabyte before anything was drawn (D-253).
+    assert!(longest.breaks.is_empty(), "its breaks were weighed");
+
     let image = render_cue(&longest.text, theme, Placement::Bottom, output);
 
     assert!(

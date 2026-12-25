@@ -103,6 +103,9 @@ pub enum MediaError {
     JoinStopped {
         /// The segment the join stopped at.
         segment: PathBuf,
+        /// Whether that file is gone. Windows keeps one that another program
+        /// has open.
+        discarded: bool,
         /// Its place in the film, counting from one — the scene an operator
         /// can go and look at.
         ordinal: usize,
@@ -162,11 +165,11 @@ impl fmt::Display for MediaError {
                 stderr,
             } => {
                 let code = code.map_or_else(|| "killed by signal".to_string(), |c| c.to_string());
-                write!(
-                    f,
-                    "{program} exited {code}\n  {command}\n{}",
-                    indent(stderr)
-                )
+                write!(f, "{program} exited {code}")?;
+                if let Some(reason) = reason_in(stderr) {
+                    write!(f, ": {reason}")?;
+                }
+                write!(f, "\n  {command}\n{}", indent(stderr))
             }
             MediaError::Timeout { command, waited } => write!(
                 f,
@@ -203,6 +206,7 @@ impl fmt::Display for MediaError {
             }
             MediaError::JoinStopped {
                 segment,
+                discarded,
                 ordinal,
                 of,
                 expected,
@@ -215,8 +219,14 @@ impl fmt::Display for MediaError {
                  Scene {ordinal}'s cached segment is damaged — an intact header over a \
                  picture that stops early, which is what a copy interrupted part way, or a \
                  write to a network volume that failed to close, leaves behind.\n  \
-                 It has been discarded: {path}\n  \
+                 {fate}: {path}\n  \
                  Render again and that one scene is rebuilt.",
+                fate = if *discarded {
+                    "It has been discarded"
+                } else {
+                    "It could not be deleted, so close any program that has it open, and \
+                     delete it"
+                },
                 path = segment.display(),
             ),
             MediaError::Io {
@@ -249,6 +259,40 @@ impl From<spoonstill_core::GeometryError> for MediaError {
     }
 }
 
+/// What the child itself gave as the reason, short enough to be read in a
+/// sentence (D-250): the first line of its stderr that speaks of something
+/// going wrong, because FFmpeg reports causes before cascades (D-159), else
+/// the last it printed. Without the `[filter @ 0x…]` it opens with, which
+/// names a place in the child's memory.
+fn reason_in(stderr: &str) -> Option<String> {
+    const WRONG: [&str; 7] = [
+        "error",
+        "invalid",
+        "fail",
+        "cannot",
+        "could not",
+        "no such",
+        "denied",
+    ];
+    const LONGEST: usize = 120;
+    let lines = || stderr.lines().map(str::trim).filter(|own| !own.is_empty());
+    let line = lines()
+        .find(|own| {
+            let own = own.to_ascii_lowercase();
+            WRONG.iter().any(|sign| own.contains(sign))
+        })
+        .or_else(|| lines().next_back())?;
+    let line = line
+        .strip_prefix('[')
+        .and_then(|own| own.split_once(" @ 0x")?.1.split_once("] "))
+        .map_or(line, |(_, said)| said);
+    let mut said: String = line.chars().take(LONGEST).collect();
+    if said.len() < line.len() {
+        said.push('…');
+    }
+    Some(said)
+}
+
 /// Indent captured stderr so it is visibly the child's output, not ours.
 fn indent(text: &str) -> String {
     text.lines()
@@ -277,6 +321,44 @@ mod tests {
             detail: "0 bytes".into(),
         };
         assert!(e.to_string().contains("scene-147.jpg"));
+    }
+
+    /// D-250. The first line of a failed child is a sentence with its reason
+    /// in it, whatever else it printed and however long a line that was.
+    #[test]
+    fn a_failed_child_gives_its_reason_on_the_first_line() {
+        let said = |stderr: &str| {
+            let error = MediaError::Exit {
+                program: "ffmpeg".to_owned(),
+                command: "ffmpeg -i still.jpg".to_owned(),
+                code: Some(244),
+                stderr: stderr.to_owned(),
+            };
+            let whole = error.to_string();
+            assert!(whole.contains("ffmpeg -i still.jpg"), "{whole}");
+            whole.lines().next().unwrap_or_default().to_owned()
+        };
+        // The cause is reported before what follows from it, and after a
+        // warning that has nothing to do with it.
+        assert_eq!(
+            said(
+                "[swscaler @ 0x7f8] deprecated pixel format used\n\
+                 [h264_nvenc @ 0x5581] OpenEncodeSessionEx failed: out of memory (10)\n\
+                 [out#0/null @ 0x5582] Nothing was written into output file\n"
+            ),
+            "ffmpeg exited 244: OpenEncodeSessionEx failed: out of memory (10)"
+        );
+        // Nothing owns up to anything: the last word it had.
+        assert_eq!(
+            said("frame= 10\nConversion stopped.\n"),
+            "ffmpeg exited 244: Conversion stopped."
+        );
+        assert_eq!(said(""), "ffmpeg exited 244");
+        // An expression of ten thousand characters stays out of the sentence,
+        // and a cut never lands inside a letter.
+        let long = said(&format!("Error while parsing '{}'", "é".repeat(5000)));
+        assert!(long.chars().count() < 160, "{long}");
+        assert!(long.ends_with("é…"), "{long}");
     }
 
     /// A profile mismatch must explain why the check exists at all — the whole

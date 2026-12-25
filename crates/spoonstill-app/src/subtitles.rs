@@ -10,7 +10,7 @@
 //! once — is a chooser that can be wrong, and being wrong about legibility is
 //! the only way it can fail an operator.
 
-use spoonstill_core::captions::{Placement, SubtitleTheme};
+use spoonstill_core::captions::{Cue, Placement, SubtitleSpec, SubtitleTheme};
 use spoonstill_core::{Aspect, OutputSpec};
 
 use crate::import::settings::DEFAULT_THEME;
@@ -24,7 +24,7 @@ pub struct ThemeChoice {
     pub description: &'static str,
     /// Whether this is the one a project gets without asking.
     pub default: bool,
-    /// Whether cues follow each spoken word rather than whole lines.
+    /// Whether the word being said is marked as it is said.
     pub word_timed: bool,
 }
 
@@ -37,7 +37,9 @@ pub fn themes() -> Vec<ThemeChoice> {
             id: theme.as_str(),
             description: theme.description(),
             default: theme == DEFAULT_THEME,
-            word_timed: theme.highlight().is_some(),
+            word_timed: theme
+                .highlight()
+                .is_some_and(|look| look.lights(theme.style().fill)),
         })
         .collect()
 }
@@ -60,7 +62,12 @@ pub struct Preview {
     pub rgba: Vec<u8>,
 }
 
-/// Draw one theme over a stand-in photograph.
+/// Draw one theme over a stand-in photograph: the frame a film with this
+/// caption shows while its first subtitle is up (D-248).
+///
+/// The line is cut into subtitles as the film cuts it, timed by how long it
+/// takes to say, and what is drawn is one moment of the first — with a word
+/// lit, for a look that lights one, as the film lights it.
 ///
 /// `short_edge` is the preview's own size, not the project's — the themes are
 /// defined in fractions of the frame (see `ThemeStyle`), so a small preview is
@@ -111,14 +118,18 @@ pub fn preview(
         // the first of them is what a preview of it is (D-236).
         Some(theme) => {
             let seconds = spoonstill_core::chapter::estimate(text);
-            let cues = spoonstill_core::captions::cues(text, seconds, theme.style().max_chars);
-            let first = cues.first().map_or(text, |cue| cue.text.as_str());
-            let drawn = if theme.highlight().is_some() {
-                text
-            } else {
-                first
+            let cues =
+                spoonstill_media::caption::cut(text, seconds, theme, output, None, None).cues;
+            let at = cues
+                .first()
+                .map_or(0.0, |first| moment_of(first, output.fps()));
+            let spec = SubtitleSpec {
+                theme,
+                placement,
+                lift: 0.0,
+                cues,
             };
-            spoonstill_media::caption::preview(drawn, theme, placement, output)
+            spoonstill_media::caption::preview(&spec, at, output)
         }
         None => spoonstill_media::caption::preview_frame(output),
     };
@@ -127,6 +138,22 @@ pub fn preview(
         height: canvas.height(),
         rgba: canvas.into_bytes(),
     })
+}
+
+/// The moment of a cue that shows what a look does: the middle word of it
+/// being said, once it has landed, or the middle of a cue timed as a whole.
+fn moment_of(cue: &Cue, fps: u32) -> f64 {
+    let middle = cue.words.len() / 2;
+    if middle >= cue.words.len() {
+        return (cue.start + cue.end) / 2.0;
+    }
+    let next = cue
+        .words
+        .get(middle + 1)
+        .map_or(cue.end, |word| word.start)
+        .min(cue.end);
+    // A frame before the next word: a word that pops has landed by then.
+    (next - 1.5 / f64::from(fps)).max(cue.words[middle].start)
 }
 
 #[cfg(test)]

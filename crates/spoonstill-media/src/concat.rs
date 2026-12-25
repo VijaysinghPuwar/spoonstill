@@ -7,6 +7,9 @@
 //! segment with **exit code 0 and no warning** (D-041), so the gate has to be
 //! ours and it has to run before the join, not after.
 //!
+//! The pictures come from the segments and the sound does not: it is one track
+//! made for the whole film ([`crate::sound`], D-251).
+//!
 //! ## The list file is the one text format in this codebase
 //!
 //! Everything else reaches FFmpeg as an argument vector (D-011, D-052), where
@@ -32,6 +35,7 @@ use crate::error::MediaError;
 use crate::probe::{self, DEFAULT_PROBE_TIMEOUT, ProbeResult};
 use crate::profile::{self, SegmentProfile};
 use crate::scene::Cancel;
+use crate::sound::Sound;
 use crate::tools::Tools;
 
 /// Ceiling for the join itself.
@@ -49,14 +53,13 @@ pub fn duration_tolerance(fps: u32) -> f64 {
     1.0 / f64::from(fps.max(1))
 }
 
-/// One AAC frame, in seconds.
+/// One AAC packet, in seconds.
 ///
-/// The container's duration is the longest track's, and an AAC track carries
-/// priming samples the video does not — measured here, a joined film's
-/// container duration sits exactly 1024 samples (21.3 ms) above its video
-/// duration, whether it holds two segments or six (`ffmpeg-findings.md` §10c).
-/// So the container is allowed that much slack and the **video stream** is
-/// what the frame-exactness gate is actually applied to.
+/// The container's duration is the longest track's, and the sound is longer
+/// than the picture: it starts with one packet of silence, which every encode
+/// does, and its last packet is a whole one wherever the film ends inside it
+/// (`ffmpeg-findings.md` §10c, D-251). So the container is allowed those two
+/// and the **video stream** is what the frame-exactness gate is applied to.
 pub const AAC_FRAME_SECONDS: f64 = 1024.0 / 48_000.0;
 
 /// What the film must turn out to be.
@@ -146,6 +149,7 @@ pub fn stopped_at(segment_frames: &[u64], actual: u64) -> Option<usize> {
 pub fn concat(
     tools: &Tools,
     segments: &[PathBuf],
+    sound: &Sound,
     dest: &Path,
     expect: &Expectation<'_>,
     cancel: &Cancel,
@@ -153,7 +157,7 @@ pub fn concat(
 ) -> Result<Film, MediaError> {
     let list = write_list(segments, expect.segment_frames, expect.fps, dest)?;
 
-    let result = run(tools, &list, segments, dest, expect, cancel, log);
+    let result = run(tools, &list, segments, sound, dest, expect, cancel, log);
 
     // The list is scaffolding, not an artifact. It goes whether or not the
     // join worked — a leftover `.concat-*.txt` in a project folder is the kind
@@ -162,10 +166,35 @@ pub fn concat(
     result
 }
 
+/// Whether a segment can be copied from its first packet to its last, which is
+/// what the join asks of it and its header cannot say.
+///
+/// Reading a whole segment takes FFmpeg some sixty milliseconds, so it is asked
+/// of them all only when a join has stopped at one (D-252).
+///
+/// # Errors
+///
+/// FFmpeg could not be asked, or the run was stopped: nothing is known of the
+/// segment.
+pub fn reads_through(tools: &Tools, segment: &Path, cancel: &Cancel) -> Result<bool, MediaError> {
+    let mut command = FfmpegCommand::new(tools.ffmpeg());
+    command
+        .args(["-hide_banner", "-nostats", "-loglevel", "error", "-xerror"])
+        .input(segment)
+        .args(["-map", "0:v:0", "-c", "copy"])
+        .args(["-bsf:v", "h264_mp4toannexb", "-f", "null", "-"]);
+    let finished = command
+        .spawn()?
+        .wait_until_cancellable(CONCAT_TIMEOUT, cancel)?;
+    Ok(finished.status.success())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     tools: &Tools,
     list: &Path,
     segments: &[PathBuf],
+    sound: &Sound,
     dest: &Path,
     expect: &Expectation<'_>,
     cancel: &Cancel,
@@ -200,7 +229,12 @@ fn run(
         // paths, and this list was written four lines ago by us.
         .args(["-f", "concat", "-safe", "0"])
         .input(list)
-        .args(["-c", "copy"])
+        // The scenes' pictures and the film's one track of sound: the sound
+        // inside the scenes, joined packet by packet, is longer than the film
+        // to any player that plays packets end to end (D-251).
+        .args(["-f", "aac"])
+        .input(&sound.path)
+        .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"])
         // D-206: the film's own edit list in the track's clock, not in
         // milliseconds, so the length it declares is the length it has.
         .arg("-movie_timescale")
@@ -243,7 +277,7 @@ fn run(
         finished.ok()?;
     }
 
-    let film = validate(tools, &temporary_path, segments, expect, log)?;
+    let film = validate(tools, &temporary_path, segments, sound, expect, log)?;
 
     publish(temporary, dest, cancel, &display)?;
 
@@ -298,13 +332,14 @@ fn publish(
 ///    moment one goes missing;
 /// 3. the video stream's duration, within one frame.
 ///
-/// The **container's** duration is checked last and most loosely, because it
-/// is the longest track's, and AAC priming makes the audio track outlast the
-/// video by one AAC frame.
+/// The sound is counted the same way, packet by packet. The **container's**
+/// duration is checked last and most loosely, because it is the longest
+/// track's, and the sound outlasts the picture by up to two packets.
 fn validate(
     tools: &Tools,
     path: &Path,
     segments: &[PathBuf],
+    sound: &Sound,
     expect: &Expectation<'_>,
     log: &dyn Diagnostics,
 ) -> Result<Film, MediaError> {
@@ -358,9 +393,10 @@ fn validate(
             // unusable: it passed the header checks and the picture is not
             // there, which is the same judgement `render_one` makes when a
             // cached segment fails its probe.
-            let _ = std::fs::remove_file(&segments[index]);
+            let discarded = std::fs::remove_file(&segments[index]).is_ok();
             return Err(MediaError::JoinStopped {
                 segment: segments[index].clone(),
+                discarded,
                 ordinal: index + 1,
                 of: segments.len(),
                 expected: expect.frames,
@@ -371,6 +407,17 @@ fn validate(
             field: "nb_frames",
             expected: expect.frames.to_string(),
             actual: declared.to_string(),
+        });
+    }
+
+    // Every packet of the track and no other. One more or less is a fiftieth
+    // of a second that whatever comes after it is out by (D-251).
+    let packets = probed.audio().and_then(|audio| audio.nb_frames);
+    if packets != Some(sound.packets) {
+        wrong.push(profile::Mismatch {
+            field: "packets of sound",
+            expected: sound.packets.to_string(),
+            actual: packets.map_or_else(|| "<undeclared>".to_owned(), |n| n.to_string()),
         });
     }
 
@@ -397,7 +444,7 @@ fn validate(
             detail: "the joined film declares no usable duration".into(),
         })?;
 
-    let container_tolerance = tolerance + AAC_FRAME_SECONDS;
+    let container_tolerance = tolerance + 2.0 * AAC_FRAME_SECONDS;
     if (container - expect.duration).abs() > container_tolerance {
         wrong.push(profile::Mismatch {
             field: "duration",
@@ -641,14 +688,15 @@ mod tests {
     /// not just that it is an error.
     #[test]
     fn the_report_names_the_scene_the_file_and_the_way_out() {
-        let error = MediaError::JoinStopped {
+        let stopped = |discarded| MediaError::JoinStopped {
             segment: PathBuf::from("/p/.spoonstill/segments/seg-9c1d8ae0f0e62406.mp4"),
+            discarded,
             ordinal: 23,
             of: 50,
             expected: 10522,
             actual: 4244,
         };
-        let text = error.to_string();
+        let text = stopped(true).to_string();
         for wanted in [
             "scene 23 of 50",
             "4244 frames of 10522",
@@ -659,6 +707,10 @@ mod tests {
         ] {
             assert!(text.contains(wanted), "{wanted:?} missing from:\n{text}");
         }
+        // A file another program holds open stays where it is on Windows.
+        let text = stopped(false).to_string();
+        assert!(!text.contains("discarded"), "{text}");
+        assert!(text.contains("could not be deleted"), "{text}");
     }
 
     /// A scratch directory named after the test, so two tests cannot collide
@@ -795,6 +847,11 @@ mod tests {
         let error = concat(
             &Tools::at(dir.join("no-such-ffmpeg"), dir.join("no-such-ffprobe")),
             &segments,
+            &Sound {
+                path: dir.join("sound.aac"),
+                packets: 20,
+                reused: false,
+            },
             &dest,
             &Expectation {
                 profile: &profile,
@@ -854,8 +911,8 @@ mod tests {
         // Never a division by zero, whatever a caller passes.
         assert!(duration_tolerance(0).is_finite());
 
-        // The container gets one AAC frame of extra slack, and no more: at
-        // 30 fps that is 33 ms of frame plus 21 ms of priming, which is still
+        // The container gets two AAC packets of extra slack, and no more: at
+        // 30 fps that is 33 ms of frame plus 43 ms of sound, which is still
         // far below the 2 s a single dropped scene would move it by.
         const { assert!(AAC_FRAME_SECONDS > 0.021 && AAC_FRAME_SECONDS < 0.022) };
     }

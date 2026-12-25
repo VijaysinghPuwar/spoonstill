@@ -233,9 +233,9 @@ pub fn still(width: u32, height: u32) -> PathBuf {
 
 /// A black still with one white rectangle in its exact centre (D-220).
 ///
-/// What the recap camera's punch is measured with: the rectangle's width on
-/// screen is the zoom, read off one row of pixels, so "the shot opens 10% too
-/// close" is a number a test can check rather than a look somebody judged.
+/// What the recap camera is measured with: the rectangle's width on screen is
+/// the zoom, read off one row of pixels, so "the shot opens at its own size"
+/// is a number a test can check rather than a look somebody judged.
 pub fn boxed_still(width: u32, height: u32, box_width: u32, box_height: u32) -> PathBuf {
     let path = media_dir().join(format!(
         "boxed-{width}x{height}-{box_width}x{box_height}.png"

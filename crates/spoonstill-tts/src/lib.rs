@@ -422,15 +422,25 @@ pub fn reading_of(provider: &str, text: &str) -> Option<&'static str> {
 /// **Never the whole line.** A diagnostics bundle is a file the operator sends
 /// to us (D-016), and their script is their content — enough to identify the
 /// row, not enough to reconstruct the film.
+///
+/// On one line, however the script breaks it: the window shows the first line
+/// of a failure, and what went wrong comes after these words (D-253).
 #[must_use]
 pub fn opening(text: &str) -> String {
     const LIMIT: usize = 48;
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= LIMIT {
-        return trimmed.to_owned();
+    let mut shown = String::new();
+    for word in text.split_whitespace() {
+        if !shown.is_empty() {
+            shown.push(' ');
+        }
+        shown.push_str(word);
+        if let Some((end, _)) = shown.char_indices().nth(LIMIT) {
+            shown.truncate(end);
+            shown.push('…');
+            break;
+        }
     }
-    let head: String = trimmed.chars().take(LIMIT).collect();
-    format!("{head}…")
+    shown
 }
 
 #[cfg(test)]
@@ -476,6 +486,12 @@ mod tests {
         assert!(shown.ends_with('…'));
         assert!(shown.chars().count() < long.chars().count());
         assert_eq!(opening("  short line  "), "short line");
+        assert_eq!(
+            opening("\"Who is it?\"\r\n\r\nNo answer."),
+            "\"Who is it?\" No answer."
+        );
+        assert_eq!(opening(&"a".repeat(48)), "a".repeat(48));
+        assert_eq!(opening(&"अ".repeat(49)), format!("{}…", "अ".repeat(48)));
     }
 
     #[test]

@@ -96,11 +96,13 @@ fn one_cue(text: &str, start: f64, end: f64, theme: SubtitleTheme) -> SubtitleSp
     SubtitleSpec {
         theme,
         placement: Placement::Bottom,
+        lift: 0.0,
         cues: vec![Cue {
             text: text.to_string(),
             start,
             end,
             words: Vec::new(),
+            breaks: Vec::new(),
         }],
     }
 }
@@ -154,18 +156,21 @@ fn consecutive_cues_tile_without_a_seam() {
     let spec = SubtitleSpec {
         theme: SubtitleTheme::Band,
         placement: Placement::Bottom,
+        lift: 0.0,
         cues: vec![
             Cue {
                 text: "First half.".into(),
                 start: 0.0,
                 end: 1.5,
                 words: Vec::new(),
+                breaks: Vec::new(),
             },
             Cue {
                 text: "Second half, which is a good deal longer than the first.".into(),
                 start: 1.5,
                 end: NARRATION,
                 words: Vec::new(),
+                breaks: Vec::new(),
             },
         ],
     };
@@ -235,6 +240,7 @@ fn a_spec_with_no_cues_renders_the_same_bytes_as_none() {
         Some(SubtitleSpec {
             theme: SubtitleTheme::Punch,
             placement: Placement::Bottom,
+            lift: 0.0,
             cues: Vec::new(),
         }),
     );

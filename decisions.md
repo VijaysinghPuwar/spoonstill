@@ -441,6 +441,9 @@ pinned fields of the segment profile (D-040) and asserted per segment.
 
 ### D-040 — One segment per scene; concat only after all are valid · Accepted
 
+> **Amended by D-251:** the picture is joined with a stream copy; the sound of the
+> finished film is one track, encoded once, not the segments' own packets.
+
 Pin the canonical segment profile in **one** constant and assert it before
 concat: codec / profile / level, pixel format, width, height, SAR, frame rate,
 time base, audio codec, sample format, sample rate, channel count and layout,
@@ -617,6 +620,9 @@ directories, separate outputs — so the only cost is memory, and that is what
 `--jobs` is for.
 
 ### D-078 — The film is asserted on its video stream, not its container duration · Accepted
+
+> **Amended by D-251:** still true of the picture. The sound is now asserted as
+> well: the film must hold exactly the packets its track was written with.
 
 plan.md §M2's gate is "the film's duration equals the sum of the resolved scene
 durations, within one frame". Measured while building it, that gate as stated
@@ -11176,6 +11182,9 @@ photograph twice is a mistake or a title card is the author's call.
 
 ### D-220 — Recap Forge's look: the Recap camera, karaoke subtitles, and voices on this computer · Accepted
 
+> **Amended by D-250:** a word-timed caption reaches FFmpeg as one small video,
+> not as a file of frames and an expression with a term for each of them.
+
 **Asked 2026-12-06**: take the subtitles, the zoom and *"all other things"* from
 Recap Forge, the author's own Python tool, install the voice it uses, and do it
 without slop. Recap Forge's source was read, and where a number exists there it
@@ -11232,6 +11241,10 @@ that size, and the warning names both places.
   rest of the flow is covered by the click-through above, not by hand.
 
 ### D-221 — A cut under the Recap camera punches, and sometimes whips or dissolves · Accepted
+
+> **Superseded 2026-12-25 by D-249:** a cut is a clean cut, and at most one in
+> ten scenes has an accent. What is below is why the effects were tried, and why
+> the size and the length of a punch distracted.
 
 **Asked 2026-12-07**, with Recap Forge's own preview of the Samir chapter
 (`Test_preview.mp4`): *"you did not add the sense effect which it does"* and
@@ -11310,6 +11323,9 @@ bundling them is a separate decision about the binary's size.
 
 ### D-223 — A shot with a thought bubble moves to it, and only when it is sure · Accepted
 
+> **Amended by D-249:** a shot still goes to a thought bubble, at the gentler
+> speed every shot has now.
+
 **Asked 2026-12-07**, with a picture from the Samir chapter: *"There is one
 scene or effect in which it does to the cloud bubble and it should only happen
 when there is a cloud bubble"* — and, of the picture, *"like this if it happens
@@ -11366,6 +11382,9 @@ middle, and the slide begins on the far side; with the focus removed it fails.
   kit installed since this change: the render says so once and moves on.
 
 ### D-224 — The Recap camera is Recap Forge's, measured shot by shot against the reference · Accepted
+
+> **Superseded 2026-12-25 by D-249:** the moves are slower than the reference's
+> and are limited by speed, not by size.
 
 **Asked 2026-12-07**, with the reference film again: *"analyse this screen by
 screen and then make the effect like that"*.
@@ -11531,6 +11550,9 @@ encoders idle behind the unoptimised drawer. `spoonstill-core` and
 `spoonstill-media` are now optimised in debug builds too.
 
 ### D-227 — Faster cold renders, visual scene mood in the Recap camera, and four OFL genre subtitle looks · Accepted
+
+> **Amended by D-249:** the lists of words that chose a cut's effect are gone. The
+> four subtitle looks and the reading of a picture's mood stay.
 
 **Asked 2026-12-15**, over the 280-scene Samir chapter and the Recap Forge
 reference: speed up cold Recap renders without weakening any profile or cache
@@ -13006,6 +13028,9 @@ passed. It was seen in the film.
 
 ### D-246 — A tall panel may be read down · Accepted
 
+> **Amended by D-249:** only a strip of panels is read down. A tall picture that
+> is one drawing is shown whole.
+
 D-240 shows a tall picture whole, a third of a 16:9 frame wide, and left
 scrolling undone. 76 of the author's 381 pictures are tall, and many hold two or
 three panels one above another. The recap camera has an eighth move for them,
@@ -13022,3 +13047,434 @@ edge to the bottom.
   scrolls ran from 6.9 to 11.3 seconds a frame.
 - It is spoonstill's own. The other seven moves are Recap Forge's, and a scene
   that is not a tall panel draws exactly what it drew.
+
+### D-247 — The same pictures, drawn for less · Accepted
+
+Profiled first, on 80 scenes of a manhwa chapter (12,808 frames at 1080p) with
+the graphics card encoding and everything readable already read. FFmpeg took
+most of the time, and much of what it was asked to do was not needed.
+
+- **The vignette of a living picture.** FFmpeg worked it out again for every
+  pixel of every frame, 9.5 ms of processor a frame against 3.3 for encoding it.
+  It is one table now, laid on by the program that draws the frame anyway. The
+  three planes of a frame are the same, bit for bit, as the filter's.
+- **The drawer** reads its picture sixteen pixels at a time from rows with a
+  spare edge, rather than asking for each pixel whether it is outside. Same
+  pixels, less than half the time.
+- **A caption's edge and shadow** are grown and blurred along rows, the way
+  D-130 did for a plain cue, for the looks timed by the word as well. Same
+  pixels: 800 plain cues compared, and a hash of every word-timed one that did
+  not change on purpose.
+- **A caption is handed to FFmpeg as the box round its letters** rather than the
+  whole frame's width, and D-250 packs those boxes.
+- **Counting a finished scene's frames** decodes them, and no longer runs the
+  filter that smooths their edges, which nothing looks at: 519 ms of processor a
+  scene rather than 666. 160 damaged copies were judged alike both ways.
+
+Medians of three runs taking turns on an M2 Pro, every narration and reading kept
+and every scene drawn anew. The middle column is this decision by itself, with the
+cuts, the captions and the join of 0.1.38. The last is 0.1.39, whose plain cuts
+ask for less (D-249) and whose captions are packed (D-250).
+
+| | 0.1.38 | these changes alone | 0.1.39 |
+|---|---|---|---|
+| Recap, no subtitles | 81.2 s | 71.2 s | **70.6 s** |
+| its processor time and memory | 481 s, 1.20 GB | 245 s, 1.22 GB | **201 s, 0.76 GB** |
+| Recap, `reveal` | 86.5 s | 71.2 s | **71.4 s** |
+| its processor time and memory | 530 s, 1.64 GB | 266 s, 1.49 GB | **225 s, 0.96 GB** |
+| its working files at their largest | 912 MB | 622 MB | **378 MB** |
+| Classic, `classic` | 70.4 s | 71.4 s | **72.2 s** |
+| its processor time and memory | 215 s, 1.33 GB | 200 s, 1.29 GB | **211 s, 1.30 GB** |
+
+With the processor encoding, one run each: Recap with `reveal` 171.9 s, 143.4 s
+and 131.7 s; Classic 128.7 s, 125.7 s and 126.5 s.
+
+A whole film of 572 scenes and 50 min 40 s, Recap with `episode` at 1080p, took
+14 min 13 s from nothing, reading every picture and timing every word included,
+and 27 s when nothing had changed.
+
+**What is left.** The encoder chip gives about 190 frames a second here at 1080p
+however many scenes share it, so with the card encoding no engine work can take
+these 80 scenes under about 67 s. That is all Classic was ever waiting for. What
+it takes longer now is the film's one sound track (D-251).
+
+### D-248 — A caption is cut where a reader would pause, and two looks for a long episode · Accepted
+
+**Asked 2026-12-25**, for narrated comics of fifty minutes: subtitles that can be
+read for a whole episode. All twenty looks were rendered over the author's
+pictures and looked at first. What was wrong was shared by nearly all of them,
+so that came first; the new looks came last.
+
+**Where a line breaks.** A caption was cut where its width ran out, with a list
+of words it must not end on. So *"She fed the goats three times a day"* could be
+parted as *"three | times a day"*. Every place a line can be broken has a cost
+now (`core::phrase`): nothing at a full stop, little at a comma, a lot between a
+number and what it counts, a first name and a surname, *"the"* and its noun. One
+scale cuts the cues, picks the words a look shows at once and breaks a caption
+over two lines. It is lists of articles, prepositions, auxiliaries and pronouns,
+and a few endings, not a grammar.
+
+Hindi has its own lists. Its small words come after the noun, so the costliest
+break is *before* them (*"मकान | की"*), and two of its words are each two: `पर` is
+*"on"* after a noun and *"but"* after a comma or a verb. Of fifty-six made-up
+lines `reveal` parted twelve inside a phrase (*"सारे | पहरेदार"*, *"उसकी |
+बहन"*), and parts one now. *"डॉ."* no longer ends a sentence, in a caption or in a
+chapter being cut.
+
+Three things the scale alone got wrong, found by reading all of a film's
+captions one after another:
+
+- The reader that times the words often puts a comma's pause one word late, and
+  the cut went where the voice was said to stop: *"When the ferry stopped,
+  Orrin | walked down the ramp"*. A pause heard one word after a mark is the
+  mark's.
+- *"Nobody spoke a word. A cold wind / came in through the broken window."* A line
+  that ends one sentence and begins the next is worse the more of it the first
+  one took, and two cues are better.
+- *"…in the grey winter rain | until it was done."* A few words left over at the
+  end of a sentence are gone before they are read. A tail holds twenty letters
+  or stays with what is before it, unless the sentence is that short.
+
+Judged by a parser that knows none of those lists (spaCy's): how many of the
+breaks fall inside a phrase, in 0.1.38 and now. First all 572 scenes of the
+author's film with the words as they were heard, then 676 lines of two other
+chapters.
+
+| | between captions | between two lines | captions under 0.9 s |
+|---|---|---|---|
+| `classic` | 11.5% → **0** | 55.9% → **1.3%** | 0 → 0 |
+| `boxed` | 12.5% → **0** | 54.3% → **1.6%** | 0 → 0 |
+| `reveal` | 23.7% → **1.9%** | | 249 → 80 |
+| `lyric` | 21.7% → **1.8%** | | 238 → 67 |
+| `storybook` | 26.3% → **3.5%** | | 287 → 146 |
+| `karaoke` | 31.5% → **17.6%** | | 1,613 → 953 |
+| `pop` | 51.3% → **27.0%** | | 3,222 → 2,109 |
+| `episode`, `follow` | **0.9%** | **2.7%** | 17 |
+| *other chapters:* `classic` | 16.5% → **0.8%** | 57.7% → **1.1%** | 0 → 0 |
+| `reveal` | 27.5% → **3.0%** | | 234 → 53 |
+| `episode`, `follow` | **1.4%** | **3.9%** | 19 |
+
+A look that shows two words at a time still parts phrases: that is what it does.
+In a 9:16 film a line of `episode` holds about twenty-five letters and 18% of its
+line breaks fall inside a phrase, against 55% for `classic` before.
+
+**Words keep their places.** `karaoke`, `cinematic` and `storybook` centred the
+line again every time the lit word grew, so the whole line shook. A cue's words
+are laid out once, with room for the one that grows.
+
+**Type is measured on the frame it is on.** The heavy looks held forty characters
+whatever the shape and shrank them in a 9:16 film. The words are cut to the
+width instead, by their own shaped widths.
+
+**`episode`** is for watching a long film: natural case, a whole phrase on one or
+two lines, a fine edge and a soft wide shadow. **`follow`** is the same caption,
+and the word being said turns pale gold. It is whole from its first word,
+nothing moves, and only the colour changes. The nearest look was `lyric`, which
+needs a plate to be read on and greys the words still to come.
+
+Their shadow was found by measuring. On fifteen frames of the author's film, by
+WCAG's contrast between the letters and what is round them: with an ordinary
+soft shadow the middle of it was 5.35 and 29% of the letters stood at less than
+3:1. Spread wide and blurred wider, still with no visible box: 9.92, and 2.5%.
+`classic` is 17.19 and 3.7%, `storybook` 11.07 and 11.4%.
+
+**They keep off writing in the picture.** A caption over a sign or a status
+window hides both. When the picture has lettering where the captions would go
+(D-249 reads for it), that scene's captions go just above it, as a subtitler
+has them above a name in the lower third. A whole scene's, never one of them,
+and the cut hides the change. Only these two looks do it: the others stay where
+an operator has learned they are.
+
+At first they crossed to the top instead. In a whole film 22 scenes of 572 did,
+and looking at each of them showed why not: under a panel's top edge is where
+its faces are. They cross now only when above the sign would be the middle of
+the picture and nothing is written at the other end. And four of the 22 had moved
+for a label nobody could read, so letters less than two fifths of the captions'
+own size are not stepped aside for.
+
+**The preview is the film.** It drew its own version of a caption: the whole line
+in a word-timed look, no lit word. It now cuts and draws the caption with the
+film's own code, at the moment its middle word is said. A test compares the two
+at every frame a caption changes, for all twenty-two looks.
+
+**One pixel.** FFmpeg's `overlay` can only place a picture on an even row and
+column of 4:2:0 video and rounds down without saying so. A caption laid out on
+an odd row was burned in one pixel higher than laid out, and at coloured edges
+the colour could be off by 45 levels of 255. Captions now start and end on even
+rows and columns, so some captions of an older film are a pixel lower than they
+were. Nothing else about a cue drawn whole has changed: 800 of them were
+compared byte for byte.
+
+The words of a script and its punctuation are never changed, in the picture or
+in the `.srt`. One thing is put in: the space between two sentences typed with
+none (*"He left.Nobody followed"*). 68 of the 184 scripts of one real project had
+such a place, and a look that leaves quotation marks out showed *"there?Only"*.
+Existing films draw their captioned scenes again once.
+
+### D-249 — A Recap film cuts · Accepted
+
+**Asked 2026-12-25**: *"Make a clean straight cut its normal result while
+retaining gentle, purposeful camera motion"*, and at most one noticeable accent
+in any ten scenes. This supersedes D-221 (most cuts punch), the size of D-223's
+move into a thought bubble, D-224 (Recap Forge's moves number for number) and
+the keyword lists of D-227. What stays of them: moves aim at what the picture is
+about, a push or a pan goes to a thought bubble when there is one, no two shots
+in a row move the same way, and the grade.
+
+**Measured first**, on 80 scenes of a manhwa chapter: 0.1.38 put an effect on all
+79 cuts (48 punches, 16 whips, 10 dissolves, 5 dips to black). Two of the dips
+were on lines that mention an age and a deadline; the one real jump in time got
+a whip. Pans stood still, crossed at up to 1,295 pixels a second and stood still
+again, because a window that reaches the picture's edge halfway stops there.
+
+**A cut is a cut.** No filter, no frame of the scene before, nothing in the key.
+The film opens out of black.
+
+**Two accents.** A short dissolve where the story jumps in time or place, and a
+small push that settles in 0.4 s where something is really struck. Never two in
+ten scenes, the opening among them: the strongest of its neighbours is kept, and
+the rest cut. Nothing is filled in, so a quiet film may have none. The log says
+which scenes and why.
+
+**What earns one** (`core::accent`). Time is a phrase that opens the line, *"three
+weeks later"*; not an age, not *"ago"*, not a deadline or a plan (*"By the next
+morning, you must have the money"*), not a memory (*"That night still haunted
+her"*) and not a figure of speech (*"The day turned into a disaster"*). Or the
+line before broke off on it, *"…and she locked the gate. The next morning,"*,
+because the next picture is that morning. That was found on a second chapter, of
+184 scenes, whose only three jumps in time were all said that way and all cut
+plainly; none of the other cuts in 1,248 scenes changed. A blow needs two of three
+witnesses that do not know of each other: a sound (*"Crack!"*), force that does
+something to a thing (*"split the door in two"*, not *"split into groups"*), and
+the kit seeing action in the picture. Without the kit there are two witnesses,
+and both are needed. A keyword alone never does it: *"exploded into laughter"*
+and a spell called *Thunder Crash* cut. And it has to be told of within about a
+second of the cut, because that is where the push is. In the second chapter one
+came two seconds into its scene, and the push was over before it.
+
+**The camera has a speed limit, not a size** (`core::shot`): no move is planned
+to go more than about 4% closer in a second, or 3.4% of the frame's width
+sideways. A scene is planned from its words, so one that is said faster than
+that moves a little faster: in the whole film below the quickest was 5% in a
+second. On the same 80 scenes the middle shot slides at 14 pixels a second at its
+quickest, where it was 144. A settle is quicker, for its 0.4 s, and a tall strip
+is still read down at D-246's pace.
+
+- `reveal` holds the whole picture until the line turns — a dash, an ellipsis, a
+  colon — and then goes closer.
+- `context` starts close after a blow and eases out to show what it did.
+- `steady` is a picture with writing in it, held as good as still.
+
+**A drawing keeps its head.** D-246 reads about a third of all tall pictures
+down, because a tall picture may be a strip of panels. In the film this was
+looked at on, none is. Seven of its 21 tall pictures were read down, five of them
+a figure with the head at the top, and 37% of the picture was gone when the scene
+ended, the face first. So a picture is looked at for a gutter (`core::gutter`): a
+straight band from side to side, level or at a slant, nearly white or nearly
+black, with drawing up against both its edges. Only a strip is read down, and one
+drawing is shown whole. Of 1,064 pictures from two films 32 were found to be
+panels one above another, all of them rightly, and none of the 50 tall ones. Two
+square ones with a thin black gutter were missed, which costs nothing. Thirty tall
+strips were put together from real panels, and all were found but the eight whose
+gutter was at a slant and under ten pixels wide.
+
+The seven, drawn again, showed the same fault made small. A closer window leaves
+something out, and it left out whatever was away from the thing it went to: a tilt
+to something low ended with the frame's edge through the speaker's eyes. A
+detector of drawn faces (used to check this, not a part of spoonstill) found one
+in 532 of the film's pictures. Four hundredths off the top of the picture cuts none of those
+faces by a quarter; a tenth off the top cuts 54, and a tenth off the bottom two. So
+no move takes more than 3.5% off a picture's top (`HEADROOM`), and the rest comes
+off the bottom. A tilt lived on that room, so there are none; a drift is what is
+left of it. Of the 80 scenes above 69 have a face in them, and 0.1.38 cut one by a
+quarter or more in 13. Now it is none, there and in the whole film.
+
+**Writing is found without the kit** (`core::lettering`): marks of one height and
+one width of stroke, in a straight row, eight or more of them. The kit was asked
+first and named one lettered picture of sixteen. Over the 572 pictures of the
+film it finds 131, about three of them wrongly, and misses six with small or
+drawn lettering. On 274 pictures by another artist it finds 28, about eight
+wrongly. A mistake costs little either way: a picture held still, or a caption a
+little higher than it need be. A line over or under one that was found is asked
+for less, because a sign's second line is no longer chance: that is how
+*"SCORE +3"* is seen, whose plus sign makes it too uneven to be believed alone.
+It changes no camera, only where a caption may stand. Where it is found is saved
+to the last digit. It was saved to four at first, so a caption that steps aside
+for writing stood a hair away from where it had been when the film was rendered
+again, and seven of the 572 scenes were drawn twice with nothing changed.
+
+**Order.** A planned shot is the whole of what a scene's key says about its
+motion, so moving a scene draws again only what the move changed, in projects
+from before D-153 as well.
+
+**On a whole film**, 572 scenes and fifty minutes: the fade it opens with, 548
+cuts with nothing on them, and 23 dissolves, twenty of them for a jump in time
+and five for a change of place, two being both. Four of the plain cuts land with
+a settle. The closest two accents are ten scenes apart, and 45 is the longest
+stretch without one. Lines in Hindi are read by the same rules, with lists of
+their own.
+
+### D-250 — A scene's captions reach FFmpeg as one small video · Accepted
+
+**Reported 2026-12-25**, with a picture of the Render screen: one scene of 184
+failed, twice, with *"Cannot allocate memory"* and thirty lines of FFmpeg's own
+command running out of its card. Such a scene should simply be rendered, with
+nothing for the operator to do. The machine had memory to spare.
+
+**The limit.** A word-timed look changes its picture several times a second. The
+pictures went to FFmpeg as a file of raw frames, and a `setpts` expression said
+when each of them began: `0+gte(N,1)*9+gte(N,2)*7+…`, one term for each. FFmpeg
+only goes so deep into an expression, and past that it answers with the error
+for no memory left: 99 pictures were drawn and the hundredth was not. The scene
+that failed was 8.9 seconds of quick speech under `reveal`, 102 pictures. The
+longest of the other 183 had 92.
+
+**Now** the captions of a scene are one lossless video with one frame for each
+picture (`media::strip`, QuickTime's own run-length codec, 32 bits a pixel), and
+the time each begins is written in the file, where a video has always kept it.
+No expression, so no limit on how many words a scene may have. One input and one
+`overlay` whatever the look, timed by the word or not.
+
+Nothing about the picture changed: twelve looks, timed by the word and not,
+rendered by both ways gave the same 960 segments, byte for byte. The file is
+smaller too. The scene above wrote 298 MB of raw frames at 4K; the same words
+are 22 MB.
+
+- A scene's captions are drawn and packed before FFmpeg is started. They wait in
+  memory until the box that holds them all is known, up to 128 MB of them, and
+  whatever is past that is drawn a second time rather than kept.
+- **A failure is a sentence.** *"scene 012: ffmpeg exited 244: Cannot allocate
+  memory"*, and the command under *Technical details* for whoever wants it, once
+  and inside its card. The command line prints both; everything is in the
+  activity log as before (D-016).
+- **Stop is quicker.** A drawn scene feeds FFmpeg its frames, and FFmpeg asked to
+  finish politely went on waiting for them; a render that was stopped also went
+  on starting new scenes and killing each. The program is stopped first now, and
+  nothing new is started.
+- A scene drawn again on the processor said *"the graphics card failed"* whatever
+  had gone wrong. It says what did.
+
+### D-251 — The sound of a film is one track · Accepted
+
+**Found 2026-12-25** while checking that a 572-scene film stays in step. By its
+timestamps it did, to the sample. Read the way some programs read a file, it was
+17.6 seconds late by the end.
+
+**Why.** AAC sound is packets of 1,024 samples. A scene is a whole number of
+frames, never a whole number of packets, so each scene's last packet is short
+and says so; and every encoder begins with a packet of silence. Joining the
+scenes copied 572 short packets and 572 silent ones into one track. A player
+that obeys the times in the file hears nothing wrong: Apple's does, and so does
+FFmpeg when it converts the film. **Chrome counts packets instead.** On a
+made-up film of sixty beeps, one a scene, Chrome played the sixtieth 1.7 seconds
+late and over the wrong picture. Taking the sound out of the film first is as
+late, with FFmpeg or with Apple's `afconvert` (`ffmpeg-findings.md` §15).
+
+**Now** the narrations are encoded once, end to end, and the film gets that
+track. The picture is still joined with a stream copy, and the segments keep
+their own sound, so every cached segment is as good as it was and `still
+render-scene` makes a file that can be played.
+
+- **In pieces, side by side.** One encoder for fifty minutes would take 40
+  seconds on one core. The track is cut into pieces of about 44 seconds, each
+  encoded with a few packets of its neighbours round it, and they meet in the
+  quietest moment near the cut. At all 69 joins of the 572-scene film the voice
+  was silent, and in speech the track is as close to the recording as one
+  encoder's: 46.2 dB against 46.4.
+- **Kept** in `.spoonstill/cache/sound`, named by the narrations in their order
+  and their lengths in frames; swept like the segments, with two spare.
+- **Asserted.** The film must hold exactly the packets the track was written
+  with, beside D-078's frames.
+
+Measured on the real film: all 572 recordings begin 21.3 ms after their cut by
+the file's zero, which is where the picture begins too, through Apple's player
+and counting samples alike, with no drift from first to last. The sixty beeps
+are right in Chrome, 58 of the 58 it was asked about.
+
+Making the track adds about eight seconds to a 50-minute film the first time and
+nothing when nothing changed. Every film's file is written a little differently
+than before; no segment is.
+
+### D-252 — A damaged file is replaced by the render that finds it · Accepted
+
+**Found 2026-12-25** by damaging one of every kind of file spoonstill keeps, in
+four ways each: cut in half, a third given back as zeros, filled with something
+else, and emptied. Twenty-eight renders followed. Twenty-three gave the film they
+should have; five did not.
+
+- **A saved scene with a hole in it stopped the film.** Its header was whole, so
+  the reuse check passed it (D-110) and the join stopped there (D-178). The scene
+  was named and thrown away, and the operator was told to render again. **Now the
+  same render does that**: when a join stops at a scene from an earlier render,
+  every saved scene is read through once, the ones that cannot be are drawn
+  again, and the film is joined again. A warning names them. Reading a scene
+  through takes some sixty milliseconds, so it is done only then. A scene drawn
+  a minute ago that reads no better is a failing disk, and is still an error.
+- **A damaged depth map made its scene flat, for good.** The map was trusted for
+  being there, the picture could not be drawn from it, and nothing ever measured
+  it again. **Now a map is whole or it is measured again.** Its length says most
+  of it. A stretch of zeros is found by asking its two halves about each other:
+  where the grown and blurred depth is nothing, the picture's own depth is
+  nothing too, which held for all 576 maps it was tried on.
+
+All twenty-eight now give the film that was there before. Twenty-four are the
+same byte for byte, with the software encoder. The four with a damaged depth map
+are the same to look at: the model rounds a little differently when it reads one
+picture alone than when it reads thirty side by side, so the new map is off by
+one part in 65,535 in places, and of 54 million values in the scene's frames 30
+change, by one level of 255.
+
+**Not looked for:** a hole inside a narration of the right length. A narration is
+checked by its length (D-190), and speech holds silences of its own.
+
+### D-253 — What went wrong once does not stay wrong · Accepted
+
+**Found 2026-12-25** by reading everything changed since 0.1.38 a second time,
+looking only for what could go wrong. Nobody had reported any of it.
+
+**While a film is made**
+
+- **A bug in one scene could hang the whole render.** A worker that ended by a
+  panic was never counted out, so the workers waiting for its scenes waited for
+  good. However a worker ends it is counted out now, the run stops, and the panic
+  is what is reported. The watch on the voice service ends the same way.
+- **A living picture that could not be drawn was drawn flat, and kept.** It is
+  tried twice now. If it is flat all the same the film still gets it, but under a
+  name nothing looks for, so the next render draws the living one.
+- **A picture changed while a damaged scene was being drawn again** (D-252) went
+  into the film as it was before. The second pass is what is joined now. A
+  damaged scene that could not be deleted, because a player has it open, was said
+  to be gone. It is said to be there, and what to do.
+- **A script of a quarter of a megabyte beside a one-second recording** took 21
+  seconds and 596 MB before it was drawn. A cue of more than eight lines cannot
+  be read however it is broken, so its breaks are no longer weighed: 13 seconds,
+  nearly all of it cutting fifty thousand words, and 31 MB.
+
+**In the picture**
+
+- **A sign can move under the captions.** `episode` and `follow` kept clear of
+  writing where it is in the picture, and a pan carries it an eighth of the frame.
+  They keep clear of it wherever the camera takes it, with either camera.
+- **A line that only talks of time to come, or of a habit or a memory, cuts**
+  (D-249). None of the 1,308 lines this was tried on changed: they had no such
+  opening among them, and the next film may.
+- **Shots are planned for the length the scene will have.** A voice asked to read
+  at 1.2 times its pace made every move that much quicker, and a silent still was
+  planned at four seconds whatever it said. A shot under a second and a half goes
+  less far, where it used to go faster.
+
+**In the window**
+
+- One project's failure, its technical details and its *Play the film* button
+  stayed on the Render screen of the next project opened.
+- The subtitle position a `project.yaml` asks for was never shown and never used:
+  the box kept what the last project had left in it.
+- A warning that turns up while a film is made (a damaged scene drawn again) was
+  counted as a note *"about this project"*, on a screen that does not have it. It
+  is said in full.
+- A failure that quotes a line with a line break in it lost everything after the
+  break, the reason with it.
+
+Each has a test that fails without it. For the window that is
+`scripts/ui-render-screen.mjs`, which runs the page's own script: one project
+opened, rendered and failed, then another opened.

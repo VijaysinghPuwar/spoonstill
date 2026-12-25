@@ -547,6 +547,7 @@ button.big { padding: 10px 24px; font-size: 14px; min-width: 230px; }
 
 .whisper { margin: 6px 0 0; color: var(--ink-3); font-size: 12px; text-align: center; max-width: 46ch; }
 .whisper.left { text-align: left; max-width: 66ch; }
+.whisper.lines { white-space: pre-line; overflow-wrap: anywhere; }
 .whisper code, .state code, .sub code { color: var(--ink-2); font-size: 11px; }
 
 /* ------------------------------------------------------------------ panes */
@@ -683,13 +684,18 @@ button.big { padding: 10px 24px; font-size: 14px; min-width: 230px; }
   align-items: flex-start;
 }
 .card .fix { padding: 12px; margin: 0; border: 1px solid var(--line); border-radius: 6px; }
+#stopped { margin: 10px 0 14px; }
 .fix-need { margin: 0; font-size: 13px; line-height: 1.5; color: var(--ink); max-width: 68ch; }
 .fix-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .fix-said { margin: 0; font-size: 12px; line-height: 1.5; color: var(--ink-2); max-width: 68ch; }
 .fix-said.bad { color: var(--warn); }
 .fix details { font-size: 12px; color: var(--ink-2); }
 .fix summary { cursor: pointer; user-select: none; }
-.fix-detail { margin: 6px 0 0; font-size: 11px; color: var(--ink-2); max-width: 78ch; }
+.fix details { max-width: 100%; }
+.fix-detail {
+  margin: 6px 0 0; font-size: 11px; color: var(--ink-2);
+  white-space: pre-wrap; max-height: 240px; overflow: auto;
+}
 
 /* The same button in a problem row, where the row is already tight. */
 .problems .fix-said { display: block; width: 100%; margin-top: 4px; }
@@ -1365,6 +1371,8 @@ button.small { padding: 3px 9px; font-size: 11px; }
   padding-top: 9px;
   padding-bottom: 9px;
 }
+/* Inside the row: outside it, the list cut off all but a line of it. */
+.themes li:focus-visible { outline-offset: -2px; }
 .themes .t-name { font-weight: 600; letter-spacing: -0.005em; }
 
 /* The description is the whole content of the row — what this theme is *for*

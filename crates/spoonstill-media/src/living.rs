@@ -3,10 +3,9 @@
 //! `zoompan` crops and scales; it cannot move one part of a picture against
 //! another, and it cannot turn. A shot with a depth map therefore has its
 //! frames drawn here — Recap Forge's `_camera_and_depth`: the camera's
-//! window, the cut's punch, the turn and the depth travel folded into one
-//! map per frame, and the still sampled once through it — and handed to
-//! FFmpeg raw, where they get the same vignette, colour tail and encoder as
-//! every other frame.
+//! window, the turn and the depth travel folded into one map per frame, and
+//! the still sampled once through it — given the vignette every other frame
+//! gets, and handed to FFmpeg raw for the same colour tail and encoder.
 //!
 //! The still is enlarged once, by FFmpeg (Lanczos, graded), to the size the
 //! shot's closest frame needs, so no frame is enlarged a second time. The
@@ -18,11 +17,12 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use spoonstill_core::geometry::{Fit, OutputSpec, SourceGeometry};
 use spoonstill_core::living::{self, Living};
-use spoonstill_core::motion::{self, MotionSpec};
+use spoonstill_core::motion;
 use spoonstill_core::shot::Shot;
 
 use crate::command::FfmpegCommand;
@@ -38,8 +38,8 @@ pub struct LivingShot {
     pub living: Living,
 }
 
-/// The largest the still is ever enlarged to, as a multiple of the frame:
-/// enough for the closest reveal (1.30), a punch (1.14) and a turn (1.03).
+/// The largest the still is ever enlarged to, as a multiple of the frame: the
+/// closest a tall panel is read down at.
 const MAX_CANVAS: f64 = 1.6;
 
 /// The spacing, in output pixels, of the points the map is worked out at.
@@ -50,6 +50,11 @@ const STEP: usize = 4;
 const LUMA_FX: [f32; STEP] = [0.125, 0.375, 0.625, 0.875];
 const CHROMA_FX: [f32; 2] = [0.25, 0.75];
 
+/// How many pixels are sampled together (D-247). One at a time was four fifths
+/// of what a Recap scene's thread did, and its encoder waited for it; written
+/// as loops over sixteen, the compiler uses the machine's vector instructions.
+const RUN: usize = 16;
+
 /// Reusable per-frame grid and row buffers so [`Drawer::stream`] allocates no
 /// vectors per frame.
 #[derive(Default)]
@@ -58,6 +63,9 @@ struct Scratch {
     map_y: Vec<f32>,
     row_x: Vec<f32>,
     row_y: Vec<f32>,
+    /// Where each pixel of the row being drawn is sampled on the canvas.
+    at_x: Vec<f32>,
+    at_y: Vec<f32>,
 }
 
 /// How long FFmpeg may take to enlarge one still.
@@ -103,12 +111,35 @@ impl DepthMap {
                 .map(|b| f32::from(u16::from_le_bytes([b[0], b[1]])) / 65535.0)
                 .collect()
         };
-        Ok(DepthMap {
+        let map = DepthMap {
             width,
             height,
             near: read16(16, cells),
             grid: read16(16 + 2 * cells, 64 * 64),
-        })
+        };
+        if map.has_a_hole() {
+            return Err(bad("has a stretch of zeros where the picture has depth"));
+        }
+        Ok(map)
+    }
+
+    /// Whether part of the file came back as zeros with its length intact, as a
+    /// disk that lost power can leave it.
+    ///
+    /// The two halves tell of one picture: `near` is the picture's depth grown
+    /// and blurred, and `grid` the depth itself. So where `near` is nothing at
+    /// all, `grid` has nothing either — true of all 576 maps this was tried on
+    /// — and a stretch of zeros in either half is one the other contradicts.
+    fn has_a_hole(&self) -> bool {
+        let nothing = |values: &[f32]| values.iter().all(|value| *value == 0.0);
+        let near_at = |cell: usize| {
+            let across = (2 * (cell % 64) + 1) * self.width / 128;
+            let down = (2 * (cell / 64) + 1) * self.height / 128;
+            self.near[down * self.width + across]
+        };
+        (nothing(&self.grid) && !nothing(&self.near))
+            || (self.grid.iter().enumerate())
+                .any(|(cell, depth)| *depth > 0.01 && near_at(cell) == 0.0)
     }
 
     /// The depth at a point of the picture, before growing and blurring —
@@ -141,6 +172,91 @@ struct Canvas {
     v: Vec<u8>,
 }
 
+impl Canvas {
+    /// The planes, each followed by a spare row and two pixels.
+    ///
+    /// A sample reads the pixel it falls on, the next one, and the two below.
+    /// On the last row or column those run off the picture, where they count
+    /// for nothing — the sample is exactly on the edge — but are still read.
+    /// The spare pixels are what is read there, so [`sample_row`] needs no
+    /// special case for an edge.
+    fn new(width: usize, height: usize, y: Vec<u8>, u: Vec<u8>, v: Vec<u8>) -> Canvas {
+        let spare = |mut plane: Vec<u8>, width: usize| {
+            plane.resize(plane.len() + width + 2, 0);
+            plane
+        };
+        Canvas {
+            width,
+            height,
+            y: spare(y, width),
+            u: spare(u, width / 2),
+            v: spare(v, width / 2),
+        }
+    }
+}
+
+/// The reference's vignette (D-224) for one size of frame: how much of its
+/// light each pixel keeps, of 255.
+struct Vignette {
+    width: usize,
+    height: usize,
+    luma: Vec<u8>,
+    /// Both colours', which are the same.
+    chroma: Vec<u8>,
+}
+
+/// Black, and no colour: what the vignette takes the planes toward.
+const BLACK: u16 = 16;
+const NEUTRAL: u16 = 128;
+
+impl Vignette {
+    fn new(width: usize, height: usize) -> Vignette {
+        let plane = |w: usize, h: usize| -> Vec<u8> {
+            #[allow(clippy::cast_precision_loss)]
+            let kept = |x: usize, y: usize| {
+                255.0 * motion::vignette(x as f64, y as f64, w as f64, h as f64)
+            };
+            // The fraction is cut off, as FFmpeg's `geq` cuts it.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            (0..w * h).map(|k| kept(k % w, k / w) as u8).collect()
+        };
+        Vignette {
+            width,
+            height,
+            luma: plane(width, height),
+            chroma: plane(width / 2, height / 2),
+        }
+    }
+
+    /// The one for this size: worked out once, and kept while the frames stay
+    /// that size, because every scene of a film has the same one.
+    fn for_size(width: usize, height: usize) -> Arc<Vignette> {
+        static LAST: Mutex<Option<Arc<Vignette>>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*last {
+            Some(kept) if (kept.width, kept.height) == (width, height) => Arc::clone(kept),
+            _ => Arc::clone(last.insert(Arc::new(Vignette::new(width, height)))),
+        }
+    }
+}
+
+/// Darken a row by its row of the vignette: each value moved toward `toward`,
+/// keeping `kept` 255ths of its distance, the fraction cut off.
+///
+/// In whole numbers, which sixteen bits hold: the sum is a share of 255
+/// between two bytes, so at most 255², and dividing it by 255 is the two
+/// additions and shifts below — exact for every number under 65 535.
+fn darken(line: &mut [u8], kept: &[u8], toward: u16) {
+    for (px, kept) in line.iter_mut().zip(kept) {
+        let kept = u16::from(*kept);
+        let of_255 = u16::from(*px) * kept + toward * (255 - kept);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *px = ((of_255 + 1 + (of_255 >> 8)) >> 8) as u8;
+        }
+    }
+}
+
 /// The two edges a panel (D-240) has inside the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Beside {
@@ -161,11 +277,10 @@ fn hold(v: f32) -> f32 {
 /// One living shot, ready to draw any of its frames.
 pub struct Drawer {
     canvas: Canvas,
+    vignette: Arc<Vignette>,
     depth: DepthMap,
     shot: Shot,
     living: Living,
-    punch: f64,
-    punch_frames: u32,
     frames: u32,
     fps: u32,
     out_w: usize,
@@ -192,7 +307,6 @@ impl Drawer {
         source: SourceGeometry,
         output: OutputSpec,
         fit: Fit,
-        motion: MotionSpec,
         shot: Shot,
         living_shot: &LivingShot,
         frames: u32,
@@ -201,10 +315,8 @@ impl Drawer {
         let living = living_shot.living;
         let (out_w, out_h) = (output.width() as usize, output.height() as usize);
         let aspect = f64::from(output.width()) / f64::from(output.height());
-        let punch = motion.punch();
         let zmax = shot.keys().iter().map(|k| k.z).fold(1.0, f64::max);
-        let scale = (zmax * (1.0 + punch) * living::turn_cover(living.rot / 2.0, aspect))
-            .clamp(1.0, MAX_CANVAS);
+        let scale = (zmax * living::turn_cover(living.rot / 2.0, aspect)).clamp(1.0, MAX_CANVAS);
         let even = |v: f64| {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let n = (v / 2.0).ceil() as u32 * 2;
@@ -237,11 +349,10 @@ impl Drawer {
         };
         Ok(Drawer {
             canvas,
+            vignette: Vignette::for_size(out_w, out_h),
             depth,
             shot,
             living,
-            punch,
-            punch_frames: motion::punch_frames(output.fps()),
             frames: frames.max(1),
             fps: output.fps(),
             out_w,
@@ -268,10 +379,9 @@ impl Drawer {
     fn camera(&self, i: u32) -> (f64, f64, f64, f64) {
         let p = living::progress(i, self.frames);
         let (z, cx, cy) = living::camera(&self.shot, p);
-        let q = (f64::from(i) / f64::from(self.punch_frames.max(1))).min(1.0);
         let angle = self.living.angle(i, self.frames);
         let aspect = self.out_w as f64 / self.out_h as f64;
-        let z = z * (1.0 + self.punch * (1.0 - q).powi(3)) * living::turn_cover(angle, aspect);
+        let z = z * living::turn_cover(angle, aspect);
         let (cx, cy) = living::clamp(z, cx, cy);
         (z, cx, cy, angle)
     }
@@ -330,21 +440,25 @@ impl Drawer {
             let row_off = gy * gw;
             for gx in 0..gw {
                 let x = (gx * STEP) as f64;
-                let (u, v) = to_canvas(x, y);
+                let (mut u, mut v) = to_canvas(x, y);
                 #[allow(clippy::cast_possible_truncation)]
                 let (px, py) = (x0 + u as f32 * fw, y0 + v as f32 * fh);
-                let here = self.depth.at(px, py);
                 let share = f64::from(match self.beside {
                     None => 1.0,
                     Some(Beside::Across) => hold(px),
                     Some(Beside::Down) => hold(py),
                 });
-                let dd = (here - focus).clamp(-clip, clip);
-                let here64 = f64::from(here);
-                let dd64 = f64::from(dd);
-                let ox = share * (dd64 * -d.sx - d.breath * here64 * (x - half_w));
-                let oy = share * (dd64 * -d.sy - d.breath * here64 * dy_mid);
-                let (u, v) = to_canvas(x + ox, y + oy);
+                // The blur beside a panel does not travel, so what its depth
+                // would be is not looked up.
+                if share > 0.0 {
+                    let here = self.depth.at(px, py);
+                    let dd = (here - focus).clamp(-clip, clip);
+                    let here64 = f64::from(here);
+                    let dd64 = f64::from(dd);
+                    let ox = share * (dd64 * -d.sx - d.breath * here64 * (x - half_w));
+                    let oy = share * (dd64 * -d.sy - d.breath * here64 * dy_mid);
+                    (u, v) = to_canvas(x + ox, y + oy);
+                }
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     map_x[row_off + gx] = (u * cw) as f32;
@@ -368,130 +482,37 @@ impl Drawer {
         };
 
         // Luma: pixel centre (X+½, Y+½) is grid position ((X+½)/STEP, …).
-        // Stepping 4 pixels at a time reuses (rx0, rx1, ry0, ry1) across the
-        // block with exact IEEE-754 quarter-step fractions.
-        let max_lx = (c.width - 1) as f32;
-        let max_ly = (c.height - 1) as f32;
+        // A row at a time: where every pixel of it falls, then the pixels,
+        // [`RUN`] together.
+        scratch.at_x.resize(w, 0.0);
+        scratch.at_y.resize(w, 0.0);
+        let at_x = &mut scratch.at_x[..w];
+        let at_y = &mut scratch.at_y[..w];
         for y in 0..h {
-            let j = y / STEP;
-            fill(j, LUMA_FX[y & 3], row_x, row_y, map_x, map_y);
-            let line = &mut luma[y * w..(y + 1) * w];
-            let mut chunks = line.chunks_exact_mut(STEP);
-            let mut i = 0usize;
-            for block in &mut chunks {
-                let (rx0, dx) = (row_x[i], row_x[i + 1] - row_x[i]);
-                let (ry0, dy) = (row_y[i], row_y[i + 1] - row_y[i]);
-                block[0] = sample_u8(
-                    &c.y,
-                    c.width,
-                    c.height,
-                    max_lx,
-                    max_ly,
-                    rx0 + dx * LUMA_FX[0] - 0.5,
-                    ry0 + dy * LUMA_FX[0] - 0.5,
-                );
-                block[1] = sample_u8(
-                    &c.y,
-                    c.width,
-                    c.height,
-                    max_lx,
-                    max_ly,
-                    rx0 + dx * LUMA_FX[1] - 0.5,
-                    ry0 + dy * LUMA_FX[1] - 0.5,
-                );
-                block[2] = sample_u8(
-                    &c.y,
-                    c.width,
-                    c.height,
-                    max_lx,
-                    max_ly,
-                    rx0 + dx * LUMA_FX[2] - 0.5,
-                    ry0 + dy * LUMA_FX[2] - 0.5,
-                );
-                block[3] = sample_u8(
-                    &c.y,
-                    c.width,
-                    c.height,
-                    max_lx,
-                    max_ly,
-                    rx0 + dx * LUMA_FX[3] - 0.5,
-                    ry0 + dy * LUMA_FX[3] - 0.5,
-                );
-                i += 1;
-            }
-            let rem = chunks.into_remainder();
-            if !rem.is_empty() {
-                let (rx0, dx) = (row_x[i], row_x[i + 1] - row_x[i]);
-                let (ry0, dy) = (row_y[i], row_y[i + 1] - row_y[i]);
-                for (k, px) in rem.iter_mut().enumerate() {
-                    let fx = LUMA_FX[k];
-                    *px = sample_u8(
-                        &c.y,
-                        c.width,
-                        c.height,
-                        max_lx,
-                        max_ly,
-                        rx0 + dx * fx - 0.5,
-                        ry0 + dy * fx - 0.5,
-                    );
-                }
-            }
+            fill(y / STEP, LUMA_FX[y & 3], row_x, row_y, map_x, map_y);
+            positions(row_x, LUMA_FX, at_x, |at| at - 0.5);
+            positions(row_y, LUMA_FX, at_y, |at| at - 0.5);
+            let row = y * w..(y + 1) * w;
+            let line = &mut luma[row.clone()];
+            sample_row(c.width, c.height, at_x, at_y, [(&c.y, line)]);
+            darken(&mut luma[row.clone()], &self.vignette.luma[row], BLACK);
         }
 
-        // Chroma: sample (X, Y) sits at luma (2X+1, 2Y+1), and Cb/Cr share
+        // Chroma: sample (X, Y) sits at luma (2X+1, 2Y+1), and Cb and Cr share
         // the exact same coordinates, clamped indices, and bilinear weights.
         let (hw, hh) = (w / 2, h / 2);
-        let (chw, chh) = (c.width / 2, c.height / 2);
-        let max_cx = (chw - 1) as f32;
-        let max_cy = (chh - 1) as f32;
+        let (at_x, at_y) = (&mut at_x[..hw], &mut at_y[..hw]);
         for y in 0..hh {
-            let j = y / 2;
-            fill(j, CHROMA_FX[y & 1], row_x, row_y, map_x, map_y);
-            let cb_row = &mut cb[y * hw..(y + 1) * hw];
-            let cr_row = &mut cr[y * hw..(y + 1) * hw];
-            let mut cb_chunks = cb_row.chunks_exact_mut(2);
-            let mut cr_chunks = cr_row.chunks_exact_mut(2);
-            let mut i = 0usize;
-            for (cb_pair, cr_pair) in (&mut cb_chunks).zip(&mut cr_chunks) {
-                let (rx0, dx) = (row_x[i], row_x[i + 1] - row_x[i]);
-                let (ry0, dy) = (row_y[i], row_y[i + 1] - row_y[i]);
-                let (u0, v0) = sample_uv(
-                    &c.u,
-                    &c.v,
-                    chw,
-                    chh,
-                    max_cx,
-                    max_cy,
-                    (rx0 + dx * CHROMA_FX[0]) * 0.5 - 0.5,
-                    (ry0 + dy * CHROMA_FX[0]) * 0.5 - 0.5,
-                );
-                let (u1, v1) = sample_uv(
-                    &c.u,
-                    &c.v,
-                    chw,
-                    chh,
-                    max_cx,
-                    max_cy,
-                    (rx0 + dx * CHROMA_FX[1]) * 0.5 - 0.5,
-                    (ry0 + dy * CHROMA_FX[1]) * 0.5 - 0.5,
-                );
-                cb_pair[0] = u0;
-                cr_pair[0] = v0;
-                cb_pair[1] = u1;
-                cr_pair[1] = v1;
-                i += 1;
-            }
-            for (cb_px, cr_px) in cb_chunks
-                .into_remainder()
-                .iter_mut()
-                .zip(cr_chunks.into_remainder())
-            {
-                let sx = (row_x[i] + (row_x[i + 1] - row_x[i]) * CHROMA_FX[0]) * 0.5 - 0.5;
-                let sy = (row_y[i] + (row_y[i + 1] - row_y[i]) * CHROMA_FX[0]) * 0.5 - 0.5;
-                let (u_val, v_val) = sample_uv(&c.u, &c.v, chw, chh, max_cx, max_cy, sx, sy);
-                *cb_px = u_val;
-                *cr_px = v_val;
-            }
+            fill(y / 2, CHROMA_FX[y & 1], row_x, row_y, map_x, map_y);
+            positions(row_x, CHROMA_FX, at_x, |at| at * 0.5 - 0.5);
+            positions(row_y, CHROMA_FX, at_y, |at| at * 0.5 - 0.5);
+            let row = y * hw..(y + 1) * hw;
+            let (cb, cr) = (&mut cb[row.clone()], &mut cr[row.clone()]);
+            let planes = [(&c.u[..], &mut *cb), (&c.v[..], &mut *cr)];
+            sample_row(c.width / 2, c.height / 2, at_x, at_y, planes);
+            let kept = &self.vignette.chroma[row];
+            darken(cb, kept, NEUTRAL);
+            darken(cr, kept, NEUTRAL);
         }
     }
 
@@ -550,101 +571,115 @@ fn canvas(
     let mut bytes = finished.stdout;
     let v = bytes.split_off(w * h + (w / 2) * (h / 2));
     let u = bytes.split_off(w * h);
-    Ok(Canvas {
-        width: w,
-        height: h,
-        y: bytes,
-        u,
-        v,
-    })
+    Ok(Canvas::new(w, h, bytes, u, v))
 }
 
-/// Bilinear sample of a plane, edges held.
-#[cfg(test)]
-fn bilinear_u8(plane: &[u8], w: usize, h: usize, x: f32, y: f32) -> u8 {
-    sample_u8(plane, w, h, (w - 1) as f32, (h - 1) as f32, x, y)
-}
-
+/// Where each pixel of a row is sampled, along one axis: `along` is how far
+/// each of a block's pixels is from one node of the map to the next.
 #[inline(always)]
-fn sample_u8(plane: &[u8], w: usize, h: usize, max_x: f32, max_y: f32, x: f32, y: f32) -> u8 {
-    if x >= 0.0 && x < max_x && y >= 0.0 && y < max_y {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let (x0, y0) = (x as usize, y as usize);
-        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-        let base = y0 * w + x0;
-        let win = &plane[base..base + w + 2];
-        let (p00, p10) = (f32::from(win[0]), f32::from(win[1]));
-        let (p01, p11) = (f32::from(win[w]), f32::from(win[w + 1]));
-        let top = p00 + (p10 - p00) * fx;
-        let bottom = p01 + (p11 - p01) * fx;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        return (top + (bottom - top) * fy + 0.5) as u8;
+fn positions<const N: usize>(
+    nodes: &[f32],
+    along: [f32; N],
+    out: &mut [f32],
+    place: impl Fn(f32) -> f32,
+) {
+    let mut blocks = out.chunks_exact_mut(N);
+    let mut steps = nodes.windows(2);
+    for (block, step) in (&mut blocks).zip(&mut steps) {
+        let by = step[1] - step[0];
+        for (at, far) in block.iter_mut().zip(along) {
+            *at = place(step[0] + by * far);
+        }
     }
-    let x = x.clamp(0.0, max_x);
-    let y = y.clamp(0.0, max_y);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let (x0, y0) = (x as usize, y as usize);
-    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-    let r0 = &plane[y0 * w..y0 * w + w];
-    let r1 = &plane[y1 * w..y1 * w + w];
-    let (p00, p10) = (f32::from(r0[x0]), f32::from(r0[x1]));
-    let (p01, p11) = (f32::from(r1[x0]), f32::from(r1[x1]));
-    let top = p00 + (p10 - p00) * fx;
-    let bottom = p01 + (p11 - p01) * fx;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let v = (top + (bottom - top) * fy + 0.5) as u8;
-    v
+    if let Some(step) = steps.next() {
+        let by = step[1] - step[0];
+        for (at, far) in blocks.into_remainder().iter_mut().zip(along) {
+            *at = place(step[0] + by * far);
+        }
+    }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn sample_uv(
-    u_plane: &[u8],
-    v_plane: &[u8],
+/// Sample a row of pixels from planes that share their size and positions —
+/// the luma alone, or both colours — bilinearly, with the edges held.
+///
+/// The planes are a [`Canvas`]'s: `w` by `h`, and the spare row after them.
+fn sample_row<const PLANES: usize>(
     w: usize,
     h: usize,
-    max_x: f32,
-    max_y: f32,
-    x: f32,
-    y: f32,
-) -> (u8, u8) {
-    if x >= 0.0 && x < max_x && y >= 0.0 && y < max_y {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let (x0, y0) = (x as usize, y as usize);
-        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-        let base = y0 * w + x0;
-        let uw = &u_plane[base..base + w + 2];
-        let vw = &v_plane[base..base + w + 2];
-        let ut = f32::from(uw[0]) + (f32::from(uw[1]) - f32::from(uw[0])) * fx;
-        let ub = f32::from(uw[w]) + (f32::from(uw[w + 1]) - f32::from(uw[w])) * fx;
-        let vt = f32::from(vw[0]) + (f32::from(vw[1]) - f32::from(vw[0])) * fx;
-        let vb = f32::from(vw[w]) + (f32::from(vw[w + 1]) - f32::from(vw[w])) * fx;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        return (
-            (ut + (ub - ut) * fy + 0.5) as u8,
-            (vt + (vb - vt) * fy + 0.5) as u8,
-        );
+    xs: &[f32],
+    ys: &[f32],
+    mut planes: [(&[u8], &mut [u8]); PLANES],
+) {
+    let (runs_x, rest_x) = xs.as_chunks::<RUN>();
+    let (runs_y, rest_y) = ys.as_chunks::<RUN>();
+    for (run, (x, y)) in runs_x.iter().zip(runs_y).enumerate() {
+        let from = run * RUN;
+        let falls = Falls::on(w, h, x, y);
+        for (plane, line) in &mut planes {
+            line[from..from + RUN].copy_from_slice(&falls.sample(plane, w));
+        }
     }
-    let x = x.clamp(0.0, max_x);
-    let y = y.clamp(0.0, max_y);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let (x0, y0) = (x as usize, y as usize);
-    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-    let u0 = &u_plane[y0 * w..y0 * w + w];
-    let u1 = &u_plane[y1 * w..y1 * w + w];
-    let v0 = &v_plane[y0 * w..y0 * w + w];
-    let v1 = &v_plane[y1 * w..y1 * w + w];
-    let ut = f32::from(u0[x0]) + (f32::from(u0[x1]) - f32::from(u0[x0])) * fx;
-    let ub = f32::from(u1[x0]) + (f32::from(u1[x1]) - f32::from(u1[x0])) * fx;
-    let vt = f32::from(v0[x0]) + (f32::from(v0[x1]) - f32::from(v0[x0])) * fx;
-    let vb = f32::from(v1[x0]) + (f32::from(v1[x1]) - f32::from(v1[x0])) * fx;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    (
-        (ut + (ub - ut) * fy + 0.5) as u8,
-        (vt + (vb - vt) * fy + 0.5) as u8,
-    )
+    if !rest_x.is_empty() {
+        let from = runs_x.len() * RUN;
+        let (mut x, mut y) = ([0f32; RUN], [0f32; RUN]);
+        x[..rest_x.len()].copy_from_slice(rest_x);
+        y[..rest_y.len()].copy_from_slice(rest_y);
+        let falls = Falls::on(w, h, &x, &y);
+        for (plane, line) in &mut planes {
+            line[from..].copy_from_slice(&falls.sample(plane, w)[..rest_x.len()]);
+        }
+    }
+}
+
+/// Where a run of samples falls: the first of the four pixels each one lies
+/// between, and how far in from it, across and down.
+struct Falls {
+    first: [u32; RUN],
+    across: [f32; RUN],
+    down: [f32; RUN],
+}
+
+impl Falls {
+    #[inline(always)]
+    fn on(w: usize, h: usize, x: &[f32; RUN], y: &[f32; RUN]) -> Falls {
+        let (max_x, max_y) = ((w - 1) as f32, (h - 1) as f32);
+        #[allow(clippy::cast_possible_truncation)]
+        let stride = w as u32;
+        let mut falls = Falls {
+            first: [0; RUN],
+            across: [0.0; RUN],
+            down: [0.0; RUN],
+        };
+        for k in 0..RUN {
+            let (x, y) = (x[k].clamp(0.0, max_x), y[k].clamp(0.0, max_y));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (x0, y0) = (x as u32, y as u32);
+            falls.across[k] = x - x0 as f32;
+            falls.down[k] = y - y0 as f32;
+            falls.first[k] = y0 * stride + x0;
+        }
+        falls
+    }
+
+    #[inline(always)]
+    fn sample(&self, plane: &[u8], w: usize) -> [u8; RUN] {
+        let mut four = [0u32; RUN];
+        for (four, first) in four.iter_mut().zip(self.first) {
+            let from = &plane[first as usize..][..w + 2];
+            *four = u32::from_le_bytes([from[0], from[1], from[w], from[w + 1]]);
+        }
+        let mut out = [0u8; RUN];
+        for k in 0..RUN {
+            let [p00, p10, p01, p11] = four[k].to_le_bytes().map(f32::from);
+            let top = p00 + (p10 - p00) * self.across[k];
+            let bottom = p01 + (p11 - p01) * self.across[k];
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                out[k] = (top + (bottom - top) * self.down[k] + 0.5) as u8;
+            }
+        }
+        out
+    }
 }
 
 #[inline(always)]
@@ -668,13 +703,20 @@ mod tests {
 
     #[test]
     fn bilinear_lands_on_pixels_and_between_them() {
-        let plane = [0u8, 100, 200, 50];
-        assert_eq!(bilinear_u8(&plane, 2, 2, 0.0, 0.0), 0);
-        assert_eq!(bilinear_u8(&plane, 2, 2, 1.0, 0.0), 100);
-        assert_eq!(bilinear_u8(&plane, 2, 2, 0.5, 0.0), 50);
-        assert_eq!(bilinear_u8(&plane, 2, 2, 0.5, 0.5), 88);
-        // Held at the edges, never read past them.
-        assert_eq!(bilinear_u8(&plane, 2, 2, -3.0, 9.0), 200);
+        let canvas = Canvas::new(2, 2, vec![0, 100, 200, 50], vec![0], vec![0]);
+        let sample = |x: f32, y: f32| {
+            let mut out = [0u8; 1];
+            sample_row(2, 2, &[x], &[y], [(&canvas.y, &mut out)]);
+            out[0]
+        };
+        assert_eq!(sample(0.0, 0.0), 0);
+        assert_eq!(sample(1.0, 0.0), 100);
+        assert_eq!(sample(0.5, 0.0), 50);
+        assert_eq!(sample(0.5, 0.5), 88);
+        // Held at the edges: the spare pixels past them never show.
+        assert_eq!(sample(-3.0, 9.0), 200);
+        assert_eq!(sample(9.0, 9.0), 50);
+        assert_eq!(sample(9.0, 0.5), 75);
     }
 
     #[test]
@@ -688,11 +730,23 @@ mod tests {
         let mut good = b"SSDEPTH1".to_vec();
         good.extend(2u32.to_le_bytes());
         good.extend(2u32.to_le_bytes());
-        good.extend([0u8; 8]);
+        good.extend([0xffu8; 8]);
         good.extend(vec![0xffu8; 2 * 4096]);
         std::fs::write(&path, &good).unwrap();
         let map = DepthMap::read(&path).unwrap();
         assert!((map.subject(0.3, 0.9) - 1.0).abs() < 1e-6);
+
+        // Any part of it given back as zeros, and the length intact.
+        for hole in [16..18, 22..24, 24..24 + 8192] {
+            let mut damaged = good.clone();
+            damaged[hole.clone()].fill(0);
+            std::fs::write(&path, &damaged).unwrap();
+            assert!(DepthMap::read(&path).is_err(), "zeros at {hole:?}");
+        }
+        // A picture with no depth at all is zeros throughout, and whole.
+        good[16..].fill(0);
+        std::fs::write(&path, &good).unwrap();
+        assert!(DepthMap::read(&path).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -796,6 +850,23 @@ mod tests {
                     cr[y * hw + x] = bilinear_ref(&c.v, chw, chh, sx - 0.5, sy - 0.5);
                 }
             }
+
+            // The vignette as FFmpeg's `geq` and `lut2` work it out (D-224).
+            for (plane, pw, ph, toward) in [
+                (&mut *luma, w, h, 16.0),
+                (cb, hw, hh, 128.0),
+                (cr, hw, hh, 128.0),
+            ] {
+                for (k, px) in plane.iter_mut().enumerate() {
+                    let (x, y) = ((k % pw) as f64, (k / pw) as f64);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let kept = (255.0 * motion::vignette(x, y, pw as f64, ph as f64)) as u8;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        *px = ((f64::from(*px) - toward) * f64::from(kept) / 255.0 + toward) as u8;
+                    }
+                }
+            }
         }
 
         // The last two are panels (D-240): the canvas is wider than the
@@ -822,13 +893,8 @@ mod tests {
                 .map(|k| ((k * 29) % 100) as f32 / 100.0)
                 .collect();
             let drawer = Drawer {
-                canvas: Canvas {
-                    width: cw,
-                    height: ch,
-                    y,
-                    u,
-                    v,
-                },
+                canvas: Canvas::new(cw, ch, y, u, v),
+                vignette: Vignette::for_size(out_w, out_h),
                 depth: DepthMap {
                     width: 64,
                     height: 36,
@@ -858,7 +924,7 @@ mod tests {
                         },
                     ],
                     count: 2,
-                    ease: Ease::OutCubic,
+                    eases: [Ease::Even; 2],
                     bubble: true,
                 },
                 living: Living {
@@ -870,8 +936,6 @@ mod tests {
                     breath: 0.0035,
                     rot: 0.62,
                 },
-                punch: 0.12,
-                punch_frames: 7,
                 frames: 90,
                 fps: 30,
                 out_w,

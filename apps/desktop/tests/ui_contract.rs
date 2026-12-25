@@ -308,6 +308,43 @@ fn making_a_project_opens_it_the_same_way_opening_one_does() {
     );
 }
 
+/// D-250. A render that fails says so in a sentence, once, with what FFmpeg
+/// printed folded away under it.
+///
+/// It was drawn as the whole of the error, on two lines of one screen: four
+/// thousand characters of filter graph each, running off the side of the card,
+/// with the reason somewhere in the middle of them.
+#[test]
+fn a_failed_render_is_a_sentence_and_its_details_are_folded() {
+    let js = code_only(&read("app.js"));
+    let rust = read("../src/main.rs");
+
+    let at = js.find("\"render_project\"").expect("the page renders");
+    let caught = &js[at..];
+    let caught = &caught[caught.find("} catch (error) {").expect("it can fail")..];
+    let caught = &caught[..caught.find("} finally {").expect("and ends")];
+    assert!(caught.contains("drawStopped(error)"), "{caught}");
+    assert!(
+        !caught.contains("String(error)") && !caught.contains("note("),
+        "the failure is printed whole, or twice: {caught}"
+    );
+
+    let at = js
+        .find("function drawStopped(")
+        .expect("drawn in one place");
+    let drawn = &js[at..at + js[at..].find("\n}").expect("closed")];
+    for part in ["why?.said", "technical(why.detail)"] {
+        assert!(drawn.contains(part), "{part} is not drawn: {drawn}");
+    }
+    // Both halves come from Rust under those names.
+    let at = rust.find("struct StoppedView {").expect("the view");
+    let view = &rust[at..at + rust[at..].find("\n}").expect("closed")];
+    assert!(
+        view.contains("said: String") && view.contains("detail: String"),
+        "{view}"
+    );
+}
+
 /// D-143. The Output screen's shape and size boxes *send* what they say.
 ///
 /// This is D-106's own lesson, written down as a test: the subtitle position
@@ -1537,6 +1574,49 @@ fn pre_render_preparation_progress_is_drawn_on_the_render_screen() {
     );
 }
 
+/// D-249. The Recap camera cuts, and everything that offers it says so: the
+/// window's own menu, `still render --help`, and the README. Each of them used
+/// to promise a punch or an effect on every cut.
+#[test]
+fn nothing_that_offers_the_recap_camera_promises_an_effect_on_every_cut() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let of = |path: &str| {
+        std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    // As it reads, wherever its lines happen to break.
+    let said = |text: &str| {
+        let words = text.split_whitespace().filter(|word| *word != "///");
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let page = read("app.js");
+    let offers = page
+        .lines()
+        .find(|line| line.contains("\"Recap "))
+        .expect("the page names the Recap camera in its menu");
+    assert!(offers.contains("clean cuts"), "{offers}");
+    let help = of("crates/spoonstill-cli/src/main.rs");
+    let (_, help) = help
+        .split_once("/// How the camera moves")
+        .expect("--camera is documented");
+    let help = said(&help[..help.find("camera: Option<String>").expect("the flag")]);
+    let readme = of("README.md");
+    let (_, camera) = readme.split_once("\n## Camera\n").expect("a chapter");
+    let camera = said(&camera[..camera.find("\n## ").expect("a chapter after it")]);
+    for (place, text) in [
+        ("the menu", offers),
+        ("--help", help.as_str()),
+        ("README.md", camera.as_str()),
+    ] {
+        for gone in ["every cut", "punch", "whip", "dip to black"] {
+            assert!(!text.contains(gone), "{place} still promises: {gone}");
+        }
+    }
+    assert!(
+        help.contains("ten scenes") && camera.contains("No ten"),
+        "the promise it makes"
+    );
+}
+
 #[test]
 fn the_subtitle_preview_canvas_is_not_pinned_to_landscape_in_css() {
     let css = css_code_only(&read("styles.css"));
@@ -1574,8 +1654,19 @@ fn the_subtitle_voice_and_project_lists_are_operable_from_the_keyboard() {
         "custom list row triggers lack Enter/Space keyboard activation"
     );
     assert!(
-        js.contains("ArrowDown") && js.contains("ArrowUp"),
+        ["ArrowDown", "ArrowUp", "Home", "End"]
+            .iter()
+            .all(|key| js.contains(&format!("{key}:"))),
         "the subtitle theme chooser lacks arrow-key stepping"
+    );
+    assert!(
+        js.contains("row.tabIndex = selected ? 0 : -1;"),
+        "every look is a tab stop, so the preview is twenty-three away"
+    );
+    assert!(
+        read("styles.css").contains(".themes li:focus-visible { outline-offset: -2px; }"),
+        "the ring round the look in use is drawn outside its row, where the \
+         list cuts it off"
     );
     assert!(
         js.contains("function auxDialogKeys("),

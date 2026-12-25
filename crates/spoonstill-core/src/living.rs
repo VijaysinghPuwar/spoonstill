@@ -4,9 +4,9 @@
 //! little over every shot — the characters slide against the room behind
 //! them, and the near parts breathe — so a still reads like a camera move on
 //! a real scene. Recap Forge does it with a depth map (Depth Anything V2,
-//! read by the kit) and four numbers per shot. This module is those numbers
-//! and the camera they ride on, number for number from its `plan_living`,
-//! `camera`, `depth_params` and `_depth_offsets`; drawing the frames is
+//! read by the kit) and four numbers per shot. This module is those numbers,
+//! from its `plan_living`, `depth_params` and `_depth_offsets`, and where the
+//! camera they ride on is at each frame; drawing the frames is
 //! `spoonstill-media`'s.
 //!
 //! Also here, because the frames are drawn by spoonstill rather than by
@@ -20,7 +20,7 @@
 use crate::bubble::SceneEnergy;
 use crate::geometry::Panel;
 use crate::hash::fnv1a_fields;
-use crate::shot::{Ease, Key, Shot};
+use crate::shot::{Ease, Key, Shot, ShotKind};
 
 /// How far a shot's near parts travel against its far ones, as a fraction of
 /// the frame's width — Recap Forge's 0.0085 for a picture that fills the
@@ -46,6 +46,10 @@ const PANEL_NARROW: f64 = 0.08;
 pub const SHORT_SECONDS: f64 = 1.4;
 /// See [`SHORT_SECONDS`].
 pub const SHORT_FACTOR: f64 = 0.6;
+
+/// What is left of the travel in a picture with words to read (D-249): the
+/// words and what is behind them come apart by a pixel or two, not by sixteen.
+pub const READING_FACTOR: f64 = 0.3;
 
 /// The near parts' breathing, as Recap Forge sets it for every line but an
 /// impact.
@@ -162,7 +166,24 @@ impl Living {
             } else {
                 BREATH
             },
-            rot: if turns { way * by } else { 0.0 },
+            // A blow landing is one thing happening, and stays one (D-249).
+            rot: if turns && shot.kind != ShotKind::Settle {
+                way * by
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// The same move for a picture with words in it (D-249): hardly any
+    /// travel, no breath and no turn, so that they can be read.
+    #[must_use]
+    pub fn to_be_read(self) -> Living {
+        Living {
+            amp: round_to(self.amp * READING_FACTOR, 5),
+            breath: 0.0,
+            rot: 0.0,
+            ..self
         }
     }
 
@@ -185,7 +206,7 @@ impl Living {
     pub fn at(&self, frame: u32, frames: u32, fps: u32, width: u32) -> Depth {
         let p = progress(frame, frames);
         let t = f64::from(frame) / f64::from(fps.max(1));
-        let travel = 2.0 * ease(Ease::InOutSine, p) - 1.0;
+        let travel = 2.0 * ease(Ease::Soft, p) - 1.0;
         let amp = self.amp * f64::from(width);
         let tau = std::f64::consts::TAU;
         // Recap Forge's sway and breath run on the shot's clock, so its last
@@ -233,20 +254,17 @@ pub fn turn_cover(degrees: f64, aspect: f64) -> f64 {
 #[must_use]
 pub fn camera(shot: &Shot, p: f64) -> (f64, f64, f64) {
     let keys = shot.keys();
-    let between = |a: Key, b: Key| {
+    let between = |leg: usize| {
+        let (a, b): (Key, Key) = (keys[leg], keys[leg + 1]);
         let q = ((p - a.t) / (b.t - a.t).max(1e-6)).clamp(0.0, 1.0);
-        let e = ease(shot.ease, q);
+        let e = ease(shot.eases[leg], q);
         (
             a.z + (b.z - a.z) * e,
             a.cx + (b.cx - a.cx) * e,
             a.cy + (b.cy - a.cy) * e,
         )
     };
-    if keys.len() == 3 && p >= keys[1].t {
-        between(keys[1], keys[2])
-    } else {
-        between(keys[0], keys[1])
-    }
+    between(usize::from(keys.len() == 3 && p >= keys[1].t))
 }
 
 /// The window's middle kept inside the picture at zoom `z`: Recap Forge's
@@ -267,20 +285,16 @@ pub fn progress(frame: u32, frames: u32) -> f64 {
     }
 }
 
-/// Recap Forge's easings.
+/// How far along a move is at `q` of its way: what
+/// `motion::shot_exprs` writes for FFmpeg.
 #[must_use]
 pub fn ease(kind: Ease, q: f64) -> f64 {
     let q = q.clamp(0.0, 1.0);
+    let soft = (1.0 - (std::f64::consts::PI * q).cos()) / 2.0;
     match kind {
-        Ease::InOutSine => (1.0 - (std::f64::consts::PI * q).cos()) / 2.0,
-        Ease::OutCubic => 1.0 - (1.0 - q).powi(3),
-        Ease::InOutCubic => {
-            if q < 0.5 {
-                4.0 * q.powi(3)
-            } else {
-                1.0 - (2.0 - 2.0 * q).powi(3) / 2.0
-            }
-        }
+        Ease::Even => 0.6 * q + 0.4 * soft,
+        Ease::Soft => soft,
+        Ease::Settle => 1.0 - (1.0 - q).powi(3),
     }
 }
 
@@ -311,7 +325,7 @@ mod tests {
             kind,
             keys: [a, b, b],
             count: 2,
-            ease: Ease::InOutSine,
+            eases: [Ease::Even; 2],
             bubble: false,
         }
     }
@@ -439,7 +453,7 @@ mod tests {
                 end,
             ],
             count: 3,
-            ease: Ease::InOutCubic,
+            eases: [Ease::Soft; 2],
             bubble: false,
         };
         let (z, ..) = camera(&three, 0.3);

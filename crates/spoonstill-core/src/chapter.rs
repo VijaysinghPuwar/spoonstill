@@ -605,7 +605,7 @@ pub(crate) fn ends_sentence(word: &str) -> bool {
     // ("J. R."), ends nothing.
     if let Some(stem) = bare.strip_suffix('.') {
         let stem = stem.trim_start_matches(|c: char| !c.is_alphanumeric());
-        if ABBREVIATIONS.contains(&stem.to_lowercase().as_str()) {
+        if ABBREVIATIONS.contains(&stem.to_lowercase().as_str()) || hindi::is_shortened(stem) {
             return false;
         }
         let mut chars = stem.chars();

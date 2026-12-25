@@ -25,8 +25,6 @@
 //! the English line says about time, movement and force, against what these say
 //! of its Hindi.
 
-use crate::bubble::SceneEnergy;
-
 /// Whether a character is written in Devanagari, signs included. The danda and
 /// the double danda are punctuation, and are not.
 const fn is_letter(c: char) -> bool {
@@ -69,6 +67,42 @@ fn words(text: &str) -> Vec<String> {
         .map(fold)
         .filter(|w| !w.is_empty())
         .collect()
+}
+
+/// The words of a line, and whether somebody is saying each of them. A single
+/// quote inside a word or after it is an apostrophe, unless one was opened.
+fn read(text: &str) -> Vec<(String, bool)> {
+    let mut found = Vec::new();
+    let (mut from, mut quoted, mut before) = (0, false, ' ');
+    let own = |piece: &str, quoted| words(piece).into_iter().map(move |word| (word, quoted));
+    for (at, c) in text.char_indices() {
+        let then = match c {
+            '"' => !quoted,
+            '\'' => before.is_whitespace(),
+            '\u{201C}' | '\u{2018}' => true,
+            '\u{201D}' | '\u{2019}' => false,
+            _ => quoted,
+        };
+        if then != quoted {
+            found.extend(own(&text[from..at], quoted));
+            (from, quoted) = (at, then);
+        }
+        before = c;
+    }
+    found.extend(own(&text[from..], quoted));
+    found
+}
+
+/// The first sentence of a line, without the mark it ends on. Three dots do not
+/// end one.
+fn first_sentence(text: &str) -> &str {
+    let mut said = false;
+    let end = text.char_indices().find(|&(at, c)| {
+        said |= is_letter(c);
+        let trails = text[..at].ends_with('.') || text[at + c.len_utf8()..].starts_with('.');
+        said && (matches!(c, '\u{0964}' | '\u{0965}' | '!' | '?') || (c == '.' && !trails))
+    });
+    end.map_or(text, |(at, _)| &text[..at])
 }
 
 /// A word as the cutters hand it over, with its quotes and marks around it.
@@ -185,7 +219,7 @@ const LEANS: [&str; 17] = [
 
 /// Verb endings that lean the same way in the middle of a sentence. Kept apart
 /// from [`LEANS`] because each can also open one.
-const ENDINGS: [&str; 24] = [
+const ENDINGS: [&str; 49] = [
     "रहा",
     "रही",
     "रहे",
@@ -210,7 +244,431 @@ const ENDINGS: [&str; 24] = [
     "वाली",
     "वाले",
     "पाया",
+    "पाई",
+    "पाए",
+    "हुआ",
+    "हुई",
+    "हुए",
+    "होगा",
+    "होगी",
+    "होंगे",
+    "जाता",
+    "जाती",
+    "जाते",
+    "जाएगा",
+    "जाएगी",
+    "जाएंगे",
+    "लगा",
+    "लगी",
+    "लगे",
+    "पडा",
+    "पडी",
+    "पडे",
+    "पडता",
+    "पडती",
+    "पडते",
+    "कर",
+    "करके",
 ];
+
+/// And these, which are no verbs: *"दस साल | बाद"*, *"रात | भर"*, *"छोटा |
+/// सा"*.
+const TRAILING: [&str; 8] = ["बाद", "पहले", "भर", "सा", "सी", "जैसा", "जैसी", "समेत"];
+
+/// Written with a full stop that ends no sentence: *"डॉ. वर्मा"*.
+const ABBREVIATIONS: [&str; 7] = ["डॉ", "प्रो", "मि", "पं", "स्व", "कु", "रु"];
+
+/// Whether a full stop after these letters only shortens them.
+pub(crate) fn is_shortened(stem: &str) -> bool {
+    ABBREVIATIONS.contains(&fold(stem).as_str())
+}
+
+/// What a word is still waiting for when a line is parted after it (D-248).
+///
+/// A caption breaks its lines far more often than a chapter is cut, so this
+/// knows more words than [`leads`] does. Nothing here is a grammar either: a
+/// word is on a list, or it is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waits {
+    /// *"श्रीमती | वर्मा"*
+    AName,
+    /// *"तीन | दिन"*, *"सारे | पहरेदार"*, *"उसकी | बहन"*
+    ItsNoun,
+    /// *"वह | लौटा"*, *"नहीं | आया"*, *"इतनी | तेज़"*
+    TheRest,
+    /// *"पुराने | पुल"*, *"जल्दी | उठा"*
+    WhatItDescribes,
+}
+
+const TITLES: [&str; 26] = [
+    "श्री",
+    "श्रीमती",
+    "श्रीमान",
+    "सुश्री",
+    "कुमारी",
+    "मिस्टर",
+    "मिसेज",
+    "मिस",
+    "डॉ",
+    "डॉक्टर",
+    "प्रो",
+    "प्रोफेसर",
+    "मास्टर",
+    "कप्तान",
+    "कैप्टन",
+    "जनरल",
+    "सेनापति",
+    "पंडित",
+    "पं",
+    "स्वामी",
+    "गुरु",
+    "राजकुमार",
+    "राजकुमारी",
+    "महारानी",
+    "लॉर्ड",
+    "लेडी",
+];
+
+const BEFORE_A_NOUN: [&str; 97] = [
+    // How many, and which of them.
+    "दो",
+    "तीन",
+    "चार",
+    "पांच",
+    "छह",
+    "छः",
+    "सात",
+    "आठ",
+    "नौ",
+    "दस",
+    "ग्यारह",
+    "बारह",
+    "तेरह",
+    "चौदह",
+    "पंद्रह",
+    "सोलह",
+    "अठारह",
+    "बीस",
+    "इक्कीस",
+    "चौबीस",
+    "पच्चीस",
+    "तीस",
+    "चालीस",
+    "पचास",
+    "साठ",
+    "सत्तर",
+    "अस्सी",
+    "नब्बे",
+    "सौ",
+    "हजार",
+    "लाख",
+    "करोड",
+    "हजारों",
+    "सैकडों",
+    "लाखों",
+    "दर्जनों",
+    "डेढ",
+    "ढाई",
+    "आधा",
+    "आधी",
+    "आधे",
+    "पूरा",
+    "पूरी",
+    "पूरे",
+    "सारा",
+    "सारी",
+    "सारे",
+    "सभी",
+    "दोनों",
+    "तीनों",
+    "चारों",
+    "कई",
+    "कुछ",
+    "पहला",
+    "पहली",
+    "दूसरा",
+    "दूसरी",
+    "दूसरे",
+    "तीसरा",
+    "तीसरी",
+    "तीसरे",
+    "आखिरी",
+    "अगला",
+    "अगली",
+    "अगले",
+    "पिछला",
+    "पिछली",
+    "पिछले",
+    // Whose.
+    "उसका",
+    "उसकी",
+    "उसके",
+    "इसका",
+    "इसकी",
+    "इसके",
+    "उनका",
+    "उनकी",
+    "उनके",
+    "इनका",
+    "इनकी",
+    "इनके",
+    "हमारा",
+    "हमारी",
+    "हमारे",
+    "तुम्हारा",
+    "तुम्हारी",
+    "तुम्हारे",
+    "आपका",
+    "आपकी",
+    "आपके",
+    "किसका",
+    "किसकी",
+    "किसके",
+    "जिसका",
+    "जिसकी",
+    "जिसके",
+    "जिस",
+    "किस",
+];
+
+const BEFORE_THE_REST: [&str; 59] = [
+    "मैं",
+    "हम",
+    "तुम",
+    "आप",
+    "तू",
+    "यह",
+    "वह",
+    "वो",
+    "ये",
+    "वे",
+    "वही",
+    "यही",
+    "मैंने",
+    "हमने",
+    "तुमने",
+    "आपने",
+    "उसने",
+    "इसने",
+    "जिसने",
+    "किसने",
+    "उन्होंने",
+    "इन्होंने",
+    "मुझे",
+    "हमें",
+    "तुम्हें",
+    "उसे",
+    "इसे",
+    "जिसे",
+    "किसे",
+    "उन्हें",
+    "इन्हें",
+    "जिन्हें",
+    "उसमें",
+    "तो",
+    "नहीं",
+    "मत",
+    "न",
+    "ना",
+    "इतना",
+    "इतनी",
+    "इतने",
+    "उतना",
+    "उतनी",
+    "उतने",
+    "कितना",
+    "कितनी",
+    "कितने",
+    "ऐसा",
+    "ऐसी",
+    "ऐसे",
+    "काफी",
+    "ज्यादा",
+    "थोडा",
+    "थोडी",
+    "थोडे",
+    "सिर्फ",
+    "केवल",
+    "लगभग",
+    "करीब",
+];
+
+const DESCRIBING: [&str; 62] = [
+    "पुराना",
+    "पुरानी",
+    "पुराने",
+    "नया",
+    "नई",
+    "नए",
+    "बडा",
+    "बडी",
+    "बडे",
+    "छोटा",
+    "छोटी",
+    "छोटे",
+    "लंबा",
+    "लंबी",
+    "लंबे",
+    "ऊंचा",
+    "ऊंची",
+    "ऊंचे",
+    "गहरा",
+    "गहरी",
+    "गहरे",
+    "काला",
+    "काली",
+    "काले",
+    "नीला",
+    "नीली",
+    "नीले",
+    "लाल",
+    "सफेद",
+    "ठंडा",
+    "ठंडी",
+    "ठंडे",
+    "सूखा",
+    "सूखी",
+    "सूखे",
+    "टूटा",
+    "टूटी",
+    "टूटे",
+    "बूढा",
+    "बूढी",
+    "बूढे",
+    "अच्छा",
+    "अच्छी",
+    "अच्छे",
+    "बुरा",
+    "बुरी",
+    "बुरे",
+    "अजीब",
+    "भारी",
+    "विशाल",
+    "अद्भुत",
+    "खतरनाक",
+    "तेज",
+    "जल्दी",
+    "धीरे",
+    "अचानक",
+    "तुरंत",
+    "चुपचाप",
+    "बिल्कुल",
+    "अब",
+    "अभी",
+    "ठीक",
+];
+
+/// Whether a word only stresses the one before it, which may be waiting still:
+/// *"कुछ ही | पलों में"*, *"एक भी | आदमी"*.
+pub(crate) fn stresses(word: &str) -> bool {
+    ["ही", "भी"].contains(&word)
+}
+
+/// Whether the `पर` at this place is *"but"*, which opens a clause, or *"on"*,
+/// which leans on the word before it; `None` for any other word.
+///
+/// *"But"* begins a line, or comes after a mark or a verb: *"उसने बुलाया था पर
+/// कोई नहीं आया"*.
+pub(crate) fn is_but(words: &[&str], at: usize) -> Option<bool> {
+    const TO_BE: [&str; 7] = ["है", "हैं", "था", "थी", "थे", "थीं", "हूं"];
+    if bare(words.get(at)?) != "पर" {
+        return None;
+    }
+    Some(at.checked_sub(1).is_none_or(|before| {
+        let before = words[before];
+        let word = bare(before);
+        !before.ends_with(is_letter)
+            || TO_BE.contains(&word.as_str())
+            || ENDINGS.contains(&word.as_str())
+    }))
+}
+
+/// Whether the word here is the `तो` that answers an *if* or a *when*: *"अगर
+/// वह मुड़ता | तो सब देख लेता"*.
+pub(crate) fn answers(words: &[&str], at: usize) -> bool {
+    const ASKS: [&str; 5] = ["अगर", "यदि", "जब", "जैसे", "ज्योंही"];
+    words.get(at).is_some_and(|word| bare(word) == "तो")
+        && words[..at]
+            .iter()
+            .rev()
+            .take_while(|word| !word.ends_with(['।', '.', '!', '?']))
+            .any(|word| ASKS.contains(&bare(word).as_str()))
+}
+
+/// Whether the word is one that opens a clause, and only stresses or repeats
+/// after a word that waits for more: *"वह | फिर कभी"*, *"तुम | तो जानते हो"*.
+pub(crate) fn may_only_stress(word: &str) -> bool {
+    ["फिर", "तो"].contains(&bare(word).as_str())
+}
+
+/// What a word waits for, or nothing if a line may end on it. A word with a
+/// mark after it is ending something; only a title has a full stop of its own.
+pub(crate) fn waits(word: &str) -> Option<Waits> {
+    let stem = word.strip_suffix('.').filter(|stem| is_shortened(stem));
+    let word = stem.unwrap_or(word);
+    if !word.ends_with(is_letter) {
+        return None;
+    }
+    let word = bare(word);
+    let on = |list: &[&str]| list.contains(&word.as_str());
+    if on(&TITLES) {
+        Some(Waits::AName)
+    } else if on(&BEFORE_A_NOUN) {
+        Some(Waits::ItsNoun)
+    } else if on(&BEFORE_THE_REST) {
+        Some(Waits::TheRest)
+    } else if on(&DESCRIBING) {
+        Some(Waits::WhatItDescribes)
+    } else {
+        None
+    }
+}
+
+/// What a span of time or a length is counted in, and what is said of so much
+/// of it: *"तीन सौ साल | पुराना"*, *"सौ मील | दूर"*.
+const UNITS: [&str; 17] = [
+    "साल",
+    "सालों",
+    "महीने",
+    "महीनों",
+    "हफ्ते",
+    "हफ्तों",
+    "दिन",
+    "दिनों",
+    "घंटे",
+    "घंटों",
+    "मिनट",
+    "सेकंड",
+    "मील",
+    "मीटर",
+    "फुट",
+    "गज",
+    "कदम",
+];
+const AFTER_UNITS: [&str; 15] = [
+    "पुराना",
+    "पुरानी",
+    "पुराने",
+    "दूर",
+    "ऊंचा",
+    "ऊंची",
+    "ऊंचे",
+    "लंबा",
+    "लंबी",
+    "लंबे",
+    "गहरा",
+    "गहरी",
+    "गहरे",
+    "पीछे",
+    "आगे",
+];
+
+/// Whether the two are one measurement.
+pub(crate) fn measures(word: &str, next: &str) -> bool {
+    word.ends_with(is_letter)
+        && UNITS.contains(&bare(word).as_str())
+        && AFTER_UNITS.contains(&bare(next).as_str())
+}
 
 /// Whether a word belongs to the one before it and can never begin a sentence.
 ///
@@ -224,38 +682,39 @@ pub(crate) fn never_begins(word: &str) -> bool {
 /// away from the word it belongs to.
 pub(crate) fn leans(word: &str) -> bool {
     let word = bare(word);
-    LEANS.contains(&word.as_str()) || ENDINGS.contains(&word.as_str())
+    [&LEANS[..], &ENDINGS, &TRAILING]
+        .iter()
+        .any(|list| list.contains(&word.as_str()))
 }
 
-/// Spans of time that, followed by *"later"*, mean the story has moved on. A
-/// moment (*"एक पल बाद"*) has not.
-const SPANS: [&str; 26] = [
-    "देर",
-    "मिनट",
-    "मिनटों",
-    "घंटा",
-    "घंटे",
-    "घंटों",
-    "दिन",
-    "दिनों",
-    "रात",
-    "रातों",
-    "हफ्ता",
-    "हफ्ते",
-    "हफ्तों",
-    "सप्ताह",
-    "महीना",
-    "महीने",
-    "महीनों",
-    "साल",
-    "सालों",
-    "बरस",
-    "बरसों",
-    "वर्ष",
-    "वर्षों",
-    "सदियों",
-    "समय",
-    "वक्त",
+/// Spans of time that, followed by *"later"*, mean the story has moved on, and
+/// how far, on the scale `accent` gives the English ones. A moment (*"एक पल
+/// बाद"*) has not, and the first three are over within a scene.
+const SPANS: [(f64, &[&str]); 4] = [
+    (0.5, &["देर", "मिनट", "मिनटों"]),
+    (1.2, &["घंटा", "घंटे", "घंटों"]),
+    (1.6, &["दिन", "रात", "समय", "वक्त"]),
+    (
+        2.0,
+        &[
+            "दिनों",
+            "रातों",
+            "हफ्ता",
+            "हफ्ते",
+            "हफ्तों",
+            "सप्ताह",
+            "महीना",
+            "महीने",
+            "महीनों",
+            "साल",
+            "सालों",
+            "बरस",
+            "बरसों",
+            "वर्ष",
+            "वर्षों",
+            "सदियों",
+        ],
+    ),
 ];
 
 /// What time does when it passes: बीतना and गुज़रना.
@@ -272,94 +731,134 @@ const PASSED: [&str; 10] = [
     "गुजरने",
 ];
 
+/// How a verb ends that has not happened yet: *लौटूंगा*, *आएगी*, *करेंगे*. Not
+/// every word in *गा* is one: *लगा* began, *भागा* ran, and *आगे* is ahead.
+const TO_COME: [&str; 19] = [
+    "ूंगा",
+    "ूंगी",
+    "ऊंगा",
+    "ऊंगी",
+    "ेगा",
+    "ेगी",
+    "एगा",
+    "एगी",
+    "ेंगे",
+    "ेंगी",
+    "एंगे",
+    "एंगी",
+    "ोगे",
+    "ओगे",
+    "ओगी",
+    "होगा",
+    "होगी",
+    "होंगे",
+    "होंगी",
+];
+
+fn is_to_come(word: &str) -> bool {
+    TO_COME.iter().any(|end| word.ends_with(end))
+}
+
 /// Whether the narration says time has passed, or that the story is now
 /// somewhere else: the Hindi of *"later"*, *"the next morning"*, *"that
 /// night"*, *"three years passed"* and *"meanwhile"*.
 #[must_use]
 pub fn says_time_passed(text: &str) -> bool {
     let words = words(text);
-    let is = |i: usize, list: &[&str]| words.get(i).is_some_and(|w| list.contains(&w.as_str()));
-    (0..words.len()).any(|i| {
-        // कुछ देर बाद, तीन साल बाद, घंटों बाद; कई दिन बीत गए.
-        (is(i, &SPANS) && (is(i + 1, &["बाद"]) || is(i + 1, &PASSED)))
-            // कुछ ही देर के बाद.
-            || (is(i, &SPANS) && is(i + 1, &["के"]) && is(i + 2, &["बाद"]))
-            // अगली सुबह, अगले दिन, अगले महीने.
-            || (is(i, &["अगला", "अगली", "अगले"])
-                && is(i + 1, &["सुबह", "दिन", "रात", "शाम", "दोपहर", "हफ्ते", "महीने", "साल"]))
-            // उस रात, उसी शाम.
-            || (is(i, &["उस", "उसी"]) && is(i + 1, &["रात", "शाम", "सुबह"]))
-            // इस बीच, इसी बीच.
-            || (is(i, &["इस", "इसी"]) && is(i + 1, &["बीच"]))
+    let is = |i: usize, own: &[&str]| words.get(i).is_some_and(|w| own.contains(&w.as_str()));
+    (0..words.len()).any(|at| {
+        // इस बीच, इसी बीच.
+        gone_by(&words, at).is_some() || (is(at, &["इस", "इसी"]) && is(at + 1, &["बीच"]))
     }) || is(0, &["उधर"])
 }
 
-/// Somebody moving fast, or turning: the Hindi of the English list, past tense
-/// and the *"having"* form recaps are written in.
-///
-/// दौड़ाना is left out — *"नज़र दौड़ाई"* is a glance — and so are उड़ना, which
-/// is mostly what someone's senses or enthusiasm does, and पलटना, which is as
-/// often a page or a retort as a person.
-const MOTION: [&str; 36] = [
-    "दौडा",
-    "दौडी",
-    "दौडे",
-    "दौडकर",
-    "दौडते",
-    "भागा",
-    "भागी",
-    "भागे",
-    "भागकर",
-    "भागते",
-    "कूदा",
-    "कूदी",
-    "कूदे",
-    "कूदकर",
-    "झपटा",
-    "झपटी",
-    "झपटे",
-    "झपटकर",
-    "लपका",
-    "लपकी",
-    "लपके",
-    "लपककर",
-    "उछला",
-    "उछली",
-    "उछले",
-    "उछलकर",
-    "मुडा",
-    "मुडी",
-    "मुडे",
-    "मुडकर",
-    "मुडते",
-    "घूमा",
-    "घूमकर",
-    "फेंका",
-    "फेंकी",
-    "फेंककर",
-];
-
-/// Whether the narration moves.
+/// How long a time a line **opens** by saying has gone by (D-249): what a
+/// dissolve is for. *"तीन दिन पहले"* is three days ago, *"तीन दिन बाद शादी
+/// होगी"* has not come yet, *"अगली सुबह तक पैसे देने हैं"* is a deadline, *"इस
+/// बीच"* is the same time in another place, and a time somebody only talks of
+/// has not gone by either.
 #[must_use]
-pub fn moves(text: &str) -> bool {
-    let words = words(text);
-    words.iter().any(|w| MOTION.contains(&w.as_str()))
-        // पीछा किया, पीछा करते — but not उसकी नज़र का पीछा; छलांग लगाई, मारी.
-        || words.windows(2).enumerate().any(|(i, pair)| {
-            (pair[0] == "पीछा"
-                && (pair[1].starts_with("कर") || pair[1].starts_with("कि"))
-                && !(i >= 2 && words[i - 2] == "नजर"))
-                || (pair[0] == "छलांग" && (pair[1].starts_with("लगा") || pair[1].starts_with("मार")))
-        })
+pub fn opens_on_time_passed(text: &str) -> Option<f64> {
+    let sentence = read(first_sentence(text));
+    let has_to_be_done = |pair: &[(String, bool)]| {
+        let (verb, says_so) = (pair[0].0.as_str(), pair[1].0.as_str());
+        ["ना", "नी", "ने"].iter().any(|end| verb.ends_with(end))
+            && ["है", "हैं", "चाहिए"].contains(&says_so)
+    };
+    if (sentence.iter()).any(|(w, _)| w == "पहले" || is_to_come(w))
+        || sentence.windows(2).any(has_to_be_done)
+    {
+        return None;
+    }
+    // As far as somebody speaking, or *"that…"*.
+    let opening: Vec<String> = sentence
+        .into_iter()
+        .take(6)
+        .take_while(|(word, quoted)| !quoted && word != "कि")
+        .map(|(word, _)| word)
+        .collect();
+    (0..opening.len())
+        .filter_map(|at| gone_by(&opening, at))
+        .reduce(f64::max)
 }
 
-/// A blow, a blast, a cry, or the word that announces one.
-const IMPACT: [&str; 29] = [
-    "अचानक",
-    "एकाएक",
-    "तुरंत",
-    "फौरन",
+/// How long a time the words at `at` say has gone by.
+fn gone_by(words: &[String], at: usize) -> Option<f64> {
+    let is = |i: usize, own: &[&str]| words.get(i).is_some_and(|w| own.contains(&w.as_str()));
+    // कुछ देर बाद, तीन साल बाद, घंटों बाद; कुछ ही देर के बाद; कई दिन बीत गए.
+    if let Some((long, _)) = SPANS.iter().find(|(_, own)| is(at, own)) {
+        let later = is(at + 1, &["बाद"]) || (is(at + 1, &["के"]) && is(at + 2, &["बाद"]));
+        return (later || is(at + 1, &PASSED)).then_some(*long);
+    }
+    // अगली सुबह, अगले दिन, अगले महीने.
+    if is(at, &["अगला", "अगली", "अगले"]) {
+        let day = is(at + 1, &["सुबह", "दिन", "रात", "शाम", "दोपहर"]);
+        let long = is(at + 1, &["हफ्ते", "महीने", "साल"]);
+        return (day || long).then_some(if long { 2.0 } else { 1.6 });
+    }
+    // उस रात, उसी शाम.
+    (is(at, &["उस", "उसी"]) && is(at + 1, &["रात", "शाम", "सुबह"])).then_some(1.2)
+}
+
+/// The written sounds of something struck or gone off — *"धड़ाम!"* — and not of
+/// a bell, a splash or a growl.
+const STRUCK: [&str; 15] = [
     "धडाम",
+    "धम",
+    "धम्म",
+    "धांय",
+    "ठांय",
+    "भडाम",
+    "धूम",
+    "बूम",
+    "सटाक",
+    "चटाक",
+    "तडाक",
+    "कडाक",
+    "खटाक",
+    "फटाक",
+    "थड",
+];
+
+/// Where in a line a blow is heard, as a share of its words (D-249): only at
+/// its head, where a line written for a recap puts it.
+#[must_use]
+pub fn sound_at(text: &str) -> Option<f64> {
+    let (first, quoted) = read(text).into_iter().next()?;
+    (!quoted && STRUCK.contains(&first.as_str())).then_some(0.0)
+}
+
+/// Whether the last word of a line is one, so that it falls on the next cut.
+#[must_use]
+pub fn ends_on_a_sound(text: &str) -> bool {
+    let words = read(text);
+    let struck = |(word, quoted): &(String, bool)| !quoted && STRUCK.contains(&word.as_str());
+    words.len() > 1 && words.last().is_some_and(struck)
+}
+
+/// What a blow is in Hindi: not the word that announces one (*"अचानक"*), the
+/// shock of a piece of news, or an attack that is only talked of.
+const BLOWS: [&str; 14] = [
     "धमाका",
     "धमाके",
     "विस्फोट",
@@ -372,62 +871,28 @@ const IMPACT: [&str; 29] = [
     "लातें",
     "थप्पड",
     "तमाचा",
-    "हमला",
-    "हमले",
-    "झटका",
-    "झटके",
-    "झटकों",
-    "सदमा",
-    "सदमे",
     "चकनाचूर",
-    "तहस",
-    "तबाह",
     "ध्वस्त",
-    "नष्ट",
 ];
-const IMPACT_STARTS: [&str; 10] = [
-    "चिल्ला",
-    "चीखा",
-    "चीखी",
-    "चीखे",
-    "चीखते",
-    "चीखकर",
-    "दहाड",
-    "टकरा",
-    "पटक",
-    "कुचल",
-];
+const BLOW_STARTS: [&str; 3] = ["टकरा", "पटक", "कुचल"];
+/// Said of something that has not happened.
+const NOT_SO: [&str; 8] = ["नहीं", "मत", "अगर", "शायद", "सकता", "सकती", "सकते", "मानो"];
 
-/// Written sounds, as a line opens on one: *"धड़ाम!"*, *"ठक-ठक!"*.
-const SOUNDS: [&str; 27] = [
-    "धडाम",
-    "धम",
-    "धम्म",
-    "धांय",
-    "ठांय",
-    "भडाम",
-    "धूम",
-    "बूम",
-    "टन",
-    "टन्न",
-    "टिंग",
-    "डिंग",
-    "छपाक",
-    "सटाक",
-    "चटाक",
-    "तडाक",
-    "कडाक",
-    "खटाक",
-    "फटाक",
-    "ठक",
-    "खट",
-    "झन्न",
-    "छन्न",
-    "सर्र",
-    "घर्र",
-    "गुर्र",
-    "थड",
-];
+/// Where in a line a blow is struck, as a share of its words (D-249).
+#[must_use]
+pub fn blow_at(text: &str) -> Option<f64> {
+    let words = read(text);
+    if (words.iter()).any(|(w, _)| NOT_SO.contains(&w.as_str()) || is_to_come(w)) {
+        return None;
+    }
+    let at = words.iter().position(|(word, quoted)| {
+        let strikes = BLOW_STARTS.iter().any(|start| word.starts_with(start));
+        !quoted && (strikes || BLOWS.contains(&word.as_str()))
+    })?;
+    #[allow(clippy::cast_precision_loss)]
+    let share = at as f64 / words.len() as f64;
+    Some(share)
+}
 
 /// Quiet, slowness, sleep and remembering.
 const CALM: [&str; 17] = [
@@ -450,35 +915,11 @@ const CALM: [&str; 17] = [
     "आहिस्ता",
 ];
 
-/// The editing energy of a Hindi line, by the same rule `bubble` applies to an
-/// English one: two blows, or one said with force, is an impact; a line about
-/// quiet or time, with nothing shouted in it, is calm.
+/// Whether a line is about quiet, memory or time, with nothing shouted in it.
 #[must_use]
-pub fn energy(text: &str) -> SceneEnergy {
-    let words = words(text);
-    let Some(first) = words.first() else {
-        return SceneEnergy::Normal;
-    };
-    let loud = text.contains('!');
-    let hits = words
-        .iter()
-        .filter(|w| {
-            IMPACT.contains(&w.as_str()) || IMPACT_STARTS.iter().any(|start| w.starts_with(start))
-        })
-        .count()
-        // फट पड़ी, फट गया: burst. फट alone is a tear in a shirt.
-        + words
-            .windows(2)
-            .filter(|pair| pair[0] == "फट" && (pair[1].starts_with("पड") || pair[1].starts_with("ग")))
-            .count();
-    let opens_on_a_sound = SOUNDS.contains(&first.as_str());
-    if hits >= 2 || (hits >= 1 && (opens_on_a_sound || loud)) {
-        return SceneEnergy::Impact;
-    }
-    if !loud && (words.iter().any(|w| CALM.contains(&w.as_str())) || says_time_passed(text)) {
-        return SceneEnergy::Calm;
-    }
-    SceneEnergy::Normal
+pub fn is_quiet(text: &str) -> bool {
+    !text.contains('!')
+        && (words(text).iter().any(|w| CALM.contains(&w.as_str())) || says_time_passed(text))
 }
 
 #[cfg(test)]
@@ -489,19 +930,20 @@ mod tests {
     /// chandrabindu in it could never match anything.
     #[test]
     fn every_entry_is_written_the_way_words_are_compared() {
-        let lists: [&[&str]; 12] = [
+        let lists: [&[&str]; 13] = [
             &OPENERS,
             &LEADS,
             &LEANS,
             &ENDINGS,
-            &SPANS,
+            &SPANS.map(|(_, own)| own).concat(),
+            &TO_COME,
             &PASSED,
-            &MOTION,
-            &IMPACT,
-            &IMPACT_STARTS,
-            &SOUNDS,
+            &STRUCK,
+            &BLOWS,
+            &BLOW_STARTS,
+            &NOT_SO,
             &CALM,
-            &["बाद", "अगली", "बीच", "छलांग", "पीछा", "फट", "उधर"],
+            &["बाद", "अगली", "बीच", "उधर", "पहले", "होगी"],
         ];
         for list in lists {
             for (index, entry) in list.iter().enumerate() {
@@ -552,52 +994,112 @@ mod tests {
         }
     }
 
+    /// D-249. A dissolve is for a line that opens on it, of a time longer than
+    /// a scene, that has already gone by. The longer the time, the better the
+    /// case for one.
     #[test]
-    fn a_line_that_moves_is_told_from_one_that_only_uses_the_word() {
-        for line in [
-            "वो दरवाज़े की ओर दौड़ा।",
-            "लड़की मुड़कर चली गई।",
-            "दोनों उस पर झपटे!",
-            "उसने गेंद को ज़ोर से फेंका।",
-            "उसने नदी के पार छलाँग लगाई।",
-            "वो चोर का पीछा कर रहा था।",
+    fn only_an_opening_that_skips_time_opens_on_it() {
+        for (line, long) in [
+            ("तीन साल बाद वो लौटा।", 2.0),
+            ("फिर दो हफ़्ते बाद एक चिट्ठी आई।", 2.0),
+            ("कई महीने बीत गए।", 2.0),
+            ("अगली सुबह रोटी गायब थी।", 1.6),
+            ("दो दिन बाद बारिश थमी, और सब बाहर भागे।", 1.6),
+            ("उस रात कोई नहीं सोया।", 1.2),
+            ("दस मिनट बाद फ़ोन बजा।", 0.5),
+            ("कुछ देर बाद दरवाज़े पर दस्तक हुई।", 0.5),
+            ("अगली सुबह उसे गाँव जाना था।", 1.6),
+            ("अगले दिन वह सामने वाली दुकान पर जाता है।", 1.6),
         ] {
-            assert!(moves(line), "{line}");
+            assert_eq!(opens_on_time_passed(line), Some(long), "{line}");
         }
         for line in [
-            "उसने कमरे में नज़र दौड़ाई।",
-            "वो बड़ा भाग्यशाली था।",
-            "इस भाग में दो कमरे हैं।",
-            "उसका सारा जोश उड़ गया।",
-            "नंबरों में छलाँग आई।",
-            "उसने किताब के पन्ने पलटे।",
-            "\"नहीं!\" उसने पलटकर कहा।",
-            "उसने उसकी नज़र का पीछा किया।",
+            "तीन दिन पहले वो लौटा था।",
+            // It has not come yet, wherever the verb that says so stands.
+            "तीन दिन बाद शादी होगी।",
+            "उसने कहा कि वो ज़रूर तीन दिन बाद आएगा।",
+            "तीन साल बाद वो अपने पुराने गाँव के उसी घर में लौटेगा।",
+            // Or has to be done by then.
+            "अगली सुबह तक तुम्हें पैसे देने हैं।",
+            "अगले हफ़्ते तक यह पुल बनाना है।",
+            "अगली सुबह तुम्हें स्कूल जाना चाहिए।",
+            // Talk of a time.
+            "\"तीन साल बाद मैं लौटूंगा,\" उसने कहा।",
+            "“दो हफ़्ते बाद मेला है,” वीर बोला।",
+            "वीर बोला, 'दो दिन बाद मिलते हैं।'",
+            "माँ बोली कि दो दिन बाद चिट्ठी मिली।",
+            // The same time, in another place.
+            "इस बीच, बाकी लोग खाना खाने लगे थे।",
+            "उधर, महल में सन्नाटा था।",
+            // Its second sentence does.
+            "वीर रुका। तीन साल बाद वो लौटा।",
+            "",
         ] {
-            assert!(!moves(line), "{line}");
+            assert_eq!(opens_on_time_passed(line), None, "{line}");
         }
     }
 
     #[test]
-    fn force_and_quiet_are_read_off_the_line() {
-        use SceneEnergy::{Calm, Impact, Normal};
-        for (line, energy_wanted) in [
-            ("अचानक एक ज़ोरदार धमाका हुआ।", Impact),
-            ("उसने छाती पर लात मारी!", Impact),
-            ("धड़ाम! दीवार टूट गई।", Impact),
-            ("पूरी भीड़ फट पड़ी!", Impact),
-            // One such word, said quietly, is not a blow.
-            ("फिर अचानक उसे याद आया।", Calm),
-            ("वो धीरे से मुस्कुराई।", Calm),
-            ("अगले दिन वो जल्दी उठा।", Calm),
+    fn what_somebody_says_is_not_what_happens() {
+        let quoted = |text: &str| -> Vec<String> {
+            let said = read(text).into_iter().filter(|(_, quoted)| *quoted);
+            said.map(|(word, _)| word).collect()
+        };
+        assert_eq!(quoted("वो बोला, \"रुको ज़रा\" और चला गया।"), ["रुको", "जरा"]);
+        assert_eq!(quoted("‘रुको’ वो बोला। “अब चलो।”"), ["रुको", "अब", "चलो"]);
+        assert_eq!(quoted("Rohan's घर, 'पुराना घर' और गाँव"), ["पुराना", "घर"]);
+        assert_eq!(
+            first_sentence("तीन साल बाद... वो लौटा। अब?"),
+            "तीन साल बाद... वो लौटा"
+        );
+        assert_eq!(first_sentence("\"रुको!\" वो बोला।"), "\"रुको");
+    }
+
+    #[test]
+    fn a_blow_is_heard_and_seen_where_it_falls() {
+        assert_eq!(sound_at("धड़ाम! दीवार टूट गई।"), Some(0.0));
+        assert_eq!(
+            sound_at("दरवाज़ा खुला। धड़ाम!"),
+            None,
+            "that is the next cut's"
+        );
+        assert!(ends_on_a_sound("दरवाज़ा खुला। धड़ाम!"));
+        assert!(!ends_on_a_sound("धड़ाम!") && !ends_on_a_sound("घंटी बजी, टन!"));
+        assert_eq!(sound_at("\"धड़ाम!\" बच्चा चिल्लाया।"), None);
+        assert!(!ends_on_a_sound("बच्चा चिल्लाया, \"धड़ाम!\""));
+        assert_eq!(blow_at("उसने एक मुक्का मारा।"), Some(0.5));
+        assert_eq!(blow_at("गाड़ी पेड़ से टकराई।"), Some(0.75));
+        for line in [
             // लाता is not लात, and सोमवार holds no blow.
-            ("वो रोज़ खाना लाता है!", Normal),
-            ("सोमवार को स्कूल खुलेगा!", Normal),
-            ("वो कमरे में आया।", Normal),
-            ("He slammed the door!", Normal),
-            ("", Normal),
+            "वो रोज़ खाना लाता है!",
+            "सोमवार को स्कूल खुलेगा!",
+            // Announced, and not what was announced.
+            "अचानक उसे एक बात सूझी!",
+            // It has not happened.
+            "अगर उसने लात मारी, तो दरवाज़ा टूटेगा।",
+            "वो उसे मुक्का नहीं मार पाया।",
+            "कल वो दरवाज़े पर एक लात मारेगा।",
+            // Somebody is talking of one.
+            "\"एक मुक्का और बस,\" वीर हँसा।",
+            "He slammed the door!",
+            "",
         ] {
-            assert_eq!(energy(line), energy_wanted, "{line}");
+            assert_eq!(blow_at(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn quiet_is_read_off_the_line() {
+        for line in [
+            "फिर अचानक उसे याद आया।",
+            "वो धीरे से मुस्कुराई।",
+            "अगले दिन वो जल्दी उठा।",
+        ] {
+            assert!(is_quiet(line), "{line}");
+        }
+        for line in ["सुबह हो गई!", "वो कमरे में आया।", "He slammed the door!", ""]
+        {
+            assert!(!is_quiet(line), "{line}");
         }
     }
 

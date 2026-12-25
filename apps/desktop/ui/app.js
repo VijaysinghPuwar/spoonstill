@@ -919,6 +919,7 @@ async function loadNewest(path, serial) {
     voicesLoaded = false;
     themesLoaded = false;
     restoreChoices();
+    clearRender();
   }
 
   // "Choose photos…" is for a folder that has none — not for one whose photos
@@ -1581,19 +1582,32 @@ function drawFix(host, status, onFixed) {
 
   host.append(need, actions, said);
 
-  // Never the first thing anybody sees, and never thrown away either: this is
-  // the path that was tried and the line the tool printed, which is what a
-  // diagnostics report is made of.
-  if (status.detail) {
-    const more = document.createElement("details");
-    const summary = document.createElement("summary");
-    summary.textContent = "Technical details";
-    const detail = document.createElement("p");
-    detail.className = "fix-detail mono wrap";
-    detail.textContent = status.detail;
-    more.append(summary, detail);
-    host.appendChild(more);
-  }
+  if (status.detail) host.appendChild(technical(status.detail));
+}
+
+// Never the first thing anybody sees, and never thrown away either: the path
+// that was tried and what the tool printed, which is what a diagnostics report
+// is made of.
+function technical(text) {
+  const more = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = "Technical details";
+  const detail = document.createElement("p");
+  detail.className = "fix-detail mono wrap";
+  detail.textContent = text;
+  // It scrolls, so the arrow keys have to be able to reach it.
+  detail.tabIndex = 0;
+  more.append(summary, detail);
+  return more;
+}
+
+// Why a render made no film: a line for each scene that failed, and what
+// FFmpeg printed folded away under them. The whole of it used to be the
+// message, and one scene's was four thousand characters (D-250).
+function drawStopped(why) {
+  el("progress-line").textContent = why?.said ?? String(why);
+  el("stopped").replaceChildren(...(why?.detail ? [technical(why.detail)] : []));
+  el("stopped").hidden = !why?.detail;
 }
 
 // The same button for a tool that works but may be out of date (D-207): it
@@ -2227,7 +2241,9 @@ function drawCamera() {
     option.value = choice.id;
     // What it does, in the menu itself: "Recap" alone says nothing until it
     // has been chosen and its sentence appears below.
-    const what = choice.id === "recap" ? "Recap — an effect on every cut" : "Classic — plain cuts";
+    const what = choice.id === "recap"
+      ? "Recap — clean cuts, a camera that follows the story"
+      : "Classic — an even zoom or pan";
     option.textContent = choice.id === project.camera ? `${what} (the project's own)` : what;
     select.appendChild(option);
   }
@@ -2400,7 +2416,7 @@ function lookText() {
   if (!project) return "\u2014";
   // Short enough for the rail: the look's own name says it is subtitles.
   const subtitles = subtitlesOn() ? effectiveTheme() : "no subtitles";
-  const camera = (chosenCamera ?? project.camera) === "recap" ? "Recap cuts" : "plain cuts";
+  const camera = (chosenCamera ?? project.camera) === "recap" ? "Recap camera" : "Classic camera";
   return `${subtitles} \u00b7 ${camera}`;
 }
 
@@ -2450,6 +2466,10 @@ function restoreChoices() {
   chosenFit = null;
   let dir = project.output_dir ?? "";
   let name = project.output_name ?? "";
+  // The project's own answer until this window has been told another, like
+  // every box above. Not what the last project was left on (D-253).
+  el("subs-position").value = project.subtitle_placement;
+  el("subs-file").value = project.subtitle_file ? "srt" : "";
   try {
     const saved = JSON.parse(localStorage.getItem("choices:" + project.root) ?? "{}");
     if (typeof saved.chosenVoice === "string") chosenVoice = saved.chosenVoice;
@@ -2458,11 +2478,9 @@ function restoreChoices() {
     if (saved.subtitlePosition === "top" || saved.subtitlePosition === "bottom") {
       el("subs-position").value = saved.subtitlePosition;
     }
-    // D-214. The project's own answer until this window has been told another
-    // — the same rule as every box above it.
-    el("subs-file").value =
-      (typeof saved.subtitleFile === "boolean" ? saved.subtitleFile : project.subtitle_file)
-        ? "srt" : "";
+    if (typeof saved.subtitleFile === "boolean") {
+      el("subs-file").value = saved.subtitleFile ? "srt" : "";
+    }
     if (typeof saved.outDir === "string" && saved.outDir) dir = saved.outDir;
     if (typeof saved.outName === "string" && saved.outName) name = saved.outName;
     if (typeof saved.chosenAspect === "string") chosenAspect = saved.chosenAspect;
@@ -2486,6 +2504,21 @@ function restoreChoices() {
 }
 
 // ------------------------------------------------------------------ render
+
+// The Render screen as it is before a render: a film, a failure and its
+// technical details belong to the project they were made of (D-253).
+function clearRender() {
+  film = null;
+  live = new Map();
+  el("play").hidden = true;
+  el("reveal-2").hidden = true;
+  el("progress-line").textContent = "Nothing has been rendered in this window yet.";
+  el("stopped").hidden = true;
+  el("bar").classList.remove("preparing");
+  el("bar").style.width = "0";
+  el("live").replaceChildren();
+  el("live-note").textContent = "";
+}
 
 // D-226. Set when the operator has said yes to a film with no sound.
 let silentAgreed = false;
@@ -2530,20 +2563,14 @@ async function render() {
   }
 
   rendering = true;
-  film = null;
-  live = new Map();
+  clearRender();
   el("render").hidden = true;
   el("cancel").hidden = false;
-  el("play").hidden = true;
-  el("reveal-2").hidden = true;
   // An Update offered by the last render is that render's; this one says
   // again if it still applies (D-231). Never FFmpeg's fix: with FFmpeg
   // missing the button that starts this is disabled.
   if (!ffmpegBlocker) el("render-fix").hidden = true;
   buildLive();
-  el("live-note").textContent = "";
-  el("bar").classList.remove("preparing");
-  el("bar").style.width = "0";
   // Named the way the rail names it, not by its id (D-220).
   el("r-voice").textContent = voiceState
     ? `${describe(voiceState.voice) || "chosen per line"} \u2014 ${voiceState.said.toLowerCase()}`
@@ -2636,7 +2663,14 @@ async function render() {
       // discard — an enlarged photograph, a recording paired with nothing.
       // Before the pool, so it is not buried under five minutes of progress.
       // D-226: one line for all of them, not each in full — they are the
-      // notes the Scenes screen already folds, and their text is there.
+      // notes the Scenes screen already folds, and their text is there. What
+      // turns up while the film is being made is in nobody's notes, a damaged
+      // scene drawn again among them, so that is said here (D-253).
+      const detail = String(event.detail);
+      if (!project.problems.some((problem) => detail.endsWith(problem.message))) {
+        note(detail, false);
+        return;
+      }
       warned += 1;
       const said = `${warned} note${warned === 1 ? "" : "s"} about this project \u2014 Show notes on Scenes reads ${warned === 1 ? "it" : "them"}.`;
       note(said, false);
@@ -2768,12 +2802,11 @@ async function render() {
     setStatus(film.path);
   } catch (error) {
     el("bar").classList.remove("preparing");
-    el("progress-line").textContent = String(error);
-    note(String(error), true);
+    drawStopped(error);
     setStatus("Stopped. The film file was not written.");
     // D-205's refusal names the fix; D-207 puts it here rather than in
     // Settings. The phrase is STALE_TOOL's own, pinned by ui_contract.rs.
-    if (String(error).includes(STALE_TOOL_MARK)) {
+    if (el("progress-line").textContent.includes(STALE_TOOL_MARK)) {
       drawUpdate(el("render-fix"), "edge", async () => {
         el("render-fix").hidden = true;
         setStatus("The voice tool is up to date. Press Render to try again.");
@@ -3818,27 +3851,29 @@ function drawThemes(focusOption) {
   const wireThemeRow = (row, id, index, selected) => {
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", String(selected));
-    row.tabIndex = 0;
+    // Tab stops at the list once, on the look in use, and the arrows move from
+    // there: every row was a stop, and the preview was twenty-three away.
+    row.tabIndex = selected ? 0 : -1;
     row.dataset.themeOption = id ?? "";
     row.addEventListener("click", () => chooseTheme(id));
     row.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        chooseTheme(id, true);
-      } else if (event.key === " ") {
-        event.preventDefault();
-      } else if (event.key === "ArrowDown" && index + 1 < optionIds.length) {
-        event.preventDefault();
-        chooseTheme(optionIds[index + 1], true);
-      } else if (event.key === "ArrowUp" && index > 0) {
-        event.preventDefault();
-        chooseTheme(optionIds[index - 1], true);
-      }
+      const last = optionIds.length - 1;
+      const to = {
+        Enter: index,
+        ArrowDown: Math.min(index + 1, last),
+        ArrowUp: Math.max(index - 1, 0),
+        Home: 0,
+        End: last,
+      }[event.key];
+      // At either end the key is still the list's. Left to the page it
+      // scrolled the row it is on out of sight.
+      if (to !== undefined || event.key === " ") event.preventDefault();
+      if (to !== undefined && (to !== index || event.key === "Enter")) chooseTheme(optionIds[to]);
     });
     row.addEventListener("keyup", (event) => {
       if (event.key === " ") {
         event.preventDefault();
-        chooseTheme(id, true);
+        chooseTheme(id);
       }
     });
   };
@@ -3866,7 +3901,7 @@ function drawThemes(focusOption) {
     row.querySelector(".t-desc").textContent = theme.description;
     // D-091 again: the row says which state it is in, rather than leaving a
     // highlight to imply it — and marks the word-timed looks so an operator
-    // scanning twenty themes sees which ones follow each spoken word.
+    // scanning the list sees which ones follow each spoken word.
     row.querySelector(".t-mark").textContent = selected
       ? "\u2713 Selected"
       : theme.default
@@ -3905,7 +3940,8 @@ function chooseTheme(id) {
 function resetSubtitles() {
   chosenSubtitles = null;
   chosenTheme = null;
-  el("subs-file").value = project && project.subtitle_file ? "srt" : "";
+  el("subs-position").value = project?.subtitle_placement ?? "bottom";
+  el("subs-file").value = project?.subtitle_file ? "srt" : "";
   drawThemes();
   rememberChoices();
   updateRender();

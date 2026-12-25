@@ -73,7 +73,8 @@ ui: ## Check the window's JavaScript parses and starts — a webview fails in si
 	@if command -v node >/dev/null 2>&1; then \
 	  for f in apps/desktop/ui/*.js; do node --check "$$f" || exit 1; done && \
 	  node scripts/ui-smoke.mjs apps/desktop/ui/app.js && \
-	  node scripts/ui-open-race.mjs apps/desktop/ui/app.js && echo "  window scripts OK"; \
+	  node scripts/ui-open-race.mjs apps/desktop/ui/app.js && \
+	  node scripts/ui-render-screen.mjs apps/desktop/ui/app.js && echo "  window scripts OK"; \
 	else \
 	  echo "  node is not installed — the window's JavaScript was NOT checked."; \
 	  echo "  brew install node   (or see https://nodejs.org)"; \
@@ -94,7 +95,7 @@ demo: ## Rebuild README.md's demo from a real render of assets/demo/scenes (D-13
 	rm -rf "$(DEMO_DIR)/project"
 	./target/release/still new "$(DEMO_DIR)/project" assets/demo/scenes/*
 	./target/release/still render "$(DEMO_DIR)/project" --out "$(DEMO_DIR)/demo.mp4" \
-	  --camera recap --provider kokoro --voice Atlas --subtitles pop --resolution 720p
+	  --camera recap --provider kokoro --voice Atlas --subtitles follow --resolution 720p
 	ffmpeg -hide_banner -loglevel error -y -i "$(DEMO_DIR)/demo.mp4" -an \
 	  -vf "scale=1024:576:flags=lanczos,format=yuv420p" \
 	  -c:v libsvtav1 -preset 4 -crf 34 -g 300 -svtav1-params tune=0 -loop 0 \

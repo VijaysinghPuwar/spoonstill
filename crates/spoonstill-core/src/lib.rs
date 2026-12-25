@@ -17,17 +17,21 @@
 /// project's name and its on-disk footprint is this one string.
 pub const STATE_DIR: &str = ".spoonstill";
 
+pub mod accent;
 pub mod bubble;
 pub mod captions;
 pub mod chapter;
 pub mod diagnostics;
 pub mod geometry;
+pub mod gutter;
 pub mod hash;
 pub mod hindi;
 pub mod language;
+pub mod lettering;
 pub mod living;
 pub mod motion;
 pub mod path_safety;
+pub mod phrase;
 pub mod project;
 pub mod remedy;
 pub mod shot;

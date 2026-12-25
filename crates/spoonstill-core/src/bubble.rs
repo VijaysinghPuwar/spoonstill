@@ -24,7 +24,7 @@ pub const MIN_PRESENCE: f64 = 0.55;
 pub const MAX_APART: f64 = 0.25;
 
 /// What CLIP saw in the picture as a whole, used alongside the narration's
-/// words to steer Recap camera moves and cut pacing.
+/// words to steer the Recap camera and to tell a blow from a figure of speech.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VisualMood {
     /// An ordinary scene with no dominant action, quiet room, or status screen.
@@ -69,11 +69,11 @@ pub enum SceneEnergy {
     /// Balanced Recap pacing.
     #[default]
     Normal,
-    /// Fast out-cubic push or hard/whip cut, with no floaty depth breath.
+    /// Action: pushes in, and its near parts do not breathe.
     Impact,
-    /// Slower drift or pull, softer dissolves, fewer whips.
+    /// Quiet: drifts, or eases out.
     Calm,
-    /// Steady push or drift so a system status panel stays legible.
+    /// Held steady, so that a system status panel can be read.
     System,
 }
 
@@ -93,122 +93,47 @@ impl SceneEnergy {
 /// Read the scene's editing energy from both its narration text and what CLIP
 /// saw in the picture.
 ///
-/// Either an action picture (explosion, monster, punch, sword, blast) or an
-/// impact line calls for [`SceneEnergy::Impact`]. When neither is an impact, a
-/// system status panel stays [`SceneEnergy::System`] so its text can be read,
-/// and a quiet portrait or reflective line becomes [`SceneEnergy::Calm`].
+/// A picture of action, or a line in which something is struck or broken
+/// ([`crate::accent::strikes`]), is an [`SceneEnergy::Impact`]. When neither
+/// is, a system status panel stays [`SceneEnergy::System`] so its text can be
+/// read, and a quiet portrait or reflective line is [`SceneEnergy::Calm`].
+///
+/// The line used to be read for keywords — *hit*, *suddenly*, *shock* — which
+/// made a scene of every one that so much as mentioned them (D-249).
 #[must_use]
 pub fn scene_energy(text: &str, visual: VisualMood) -> SceneEnergy {
-    let from_text = match text_energy(text) {
-        // A Hindi line has no English words to read, and an English one no
-        // Hindi: whichever has something to say, says it (D-236).
-        SceneEnergy::Normal => crate::hindi::energy(text),
-        read => read,
-    };
-    if visual == VisualMood::Impact || from_text == SceneEnergy::Impact {
+    if visual == VisualMood::Impact || crate::accent::strikes(text) {
         SceneEnergy::Impact
     } else if visual == VisualMood::System {
         SceneEnergy::System
-    } else if visual == VisualMood::Calm || from_text == SceneEnergy::Calm {
+    } else if visual == VisualMood::Calm || is_quiet(text) || crate::hindi::is_quiet(text) {
         SceneEnergy::Calm
     } else {
         SceneEnergy::Normal
     }
 }
 
-fn text_energy(text: &str) -> SceneEnergy {
-    const SOUND_WORDS: &[&str] = &[
-        "whoosh", "woosh", "swoosh", "swish", "fwoosh", "chomp", "munch", "gulp", "crunch",
-        "slurp", "boom", "bang", "crash", "slam", "thud", "thump", "wham", "bam", "pow", "whack",
-        "smack", "crack", "snap", "clang", "clank", "ding", "zap", "roar", "rumble", "sizzle",
-        "splash", "poof", "thwack", "kaboom", "screech", "growl", "click", "clack", "rip", "shing",
-        "shwing", "swing", "whirr", "buzz", "hiss", "drip", "tap", "knock", "boing", "pop",
-        "ka-boom", "ba-dum", "thunk", "clap", "creak", "rattle", "vroom", "ting", "plop", "squish",
-        "tsk",
-    ];
-    const IMPACT_EXACT: &[&str] = &[
-        "boom",
-        "bang",
-        "crash",
-        "struck",
-        "hit",
-        "kaboom",
-        "wham",
-        "pow",
-        "bam",
-        "whack",
-        "suddenly",
-        "instantly",
-    ];
-    const IMPACT_PREFIX: &[&str] = &[
-        "slam",
-        "smash",
-        "explo",
-        "blast",
-        "shatter",
-        "punch",
-        "kick",
-        "strike",
-        "slash",
-        "stab",
-        "roar",
-        "thunder",
-        "collaps",
-        "erupt",
-        "burst",
-        "shock",
-        "scream",
-        "crush",
-        "destroy",
-        "annihilat",
-    ];
-    const CALM_EXACT: &[&str] = &[
-        "later",
-        "meanwhile",
-        "morning",
-        "quietly",
-        "softly",
-        "slowly",
-        "memory",
-    ];
-    const CALM_PREFIX: &[&str] = &["peaceful", "calm", "remember", "dream"];
-    const CALM_PHRASES: &[&str] = &[
+/// Whether a line is about quiet, memory or time, with nothing shouted in it.
+fn is_quiet(text: &str) -> bool {
+    const WORDS: &str = "later meanwhile morning quietly softly slowly memory";
+    const STARTS: &str = "peaceful calm remember dream";
+    const PHRASES: [&str; 5] = [
         "the next day",
-        "the next morning",
-        "years later",
         "year later",
         "years passed",
         "year passed",
         "that night",
     ];
-
     let lower = text.to_lowercase();
-    let tokens: Vec<&str> = lower
+    let quiet = lower
         .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
-        .filter(|w| !w.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return SceneEnergy::Normal;
-    }
-
-    let is_impact = |w: &str| {
-        IMPACT_EXACT.contains(&w) || IMPACT_PREFIX.iter().any(|prefix| w.starts_with(prefix))
-    };
-    let leading_sound = SOUND_WORDS.contains(&tokens[0]);
-    let hits = tokens.iter().filter(|w| is_impact(w)).count();
-    if hits >= 2 || (hits >= 1 && (leading_sound || lower.contains('!'))) {
-        return SceneEnergy::Impact;
-    }
-
-    let is_calm =
-        |w: &str| CALM_EXACT.contains(&w) || CALM_PREFIX.iter().any(|prefix| w.starts_with(prefix));
-    if !lower.contains('!')
-        && (tokens.iter().any(|w| is_calm(w)) || CALM_PHRASES.iter().any(|p| lower.contains(p)))
-    {
-        return SceneEnergy::Calm;
-    }
-
-    SceneEnergy::Normal
+        .any(|word| {
+            WORDS.split_whitespace().any(|w| w == word)
+                || STARTS
+                    .split_whitespace()
+                    .any(|start| word.starts_with(start))
+        });
+    !lower.contains('!') && (quiet || PHRASES.iter().any(|phrase| lower.contains(phrase)))
 }
 
 /// What the kit read in one picture.
@@ -351,6 +276,7 @@ mod tests {
             ("धड़ाम! पूरी दीवार गिर गई।", SceneEnergy::Impact),
             ("कमरे में सन्नाटा छा गया।", SceneEnergy::Calm),
             ("वह बाज़ार से सब्ज़ी लाया।", SceneEnergy::Normal),
+            ("अचानक उसे एक बात सूझी!", SceneEnergy::Normal),
         ] {
             assert_eq!(scene_energy(line, VisualMood::Normal), energy, "{line}");
         }
@@ -384,6 +310,11 @@ mod tests {
         );
         assert_eq!(
             scene_energy("He walked across the yard.", VisualMood::Normal),
+            SceneEnergy::Normal
+        );
+        // D-249: said loudly, about nothing that was hit.
+        assert_eq!(
+            scene_energy("Suddenly, a shocking idea struck her!", VisualMood::Normal),
             SceneEnergy::Normal
         );
     }

@@ -638,13 +638,7 @@ impl SourceGeometry {
         if fit == Fit::Crop {
             return None;
         }
-        // From the ratio itself: `display_width` rounds, and a narrow
-        // anamorphic source would lose a visible part of its width to that.
-        let picture = f64::from(self.width) * f64::from(self.sar_num)
-            / f64::from(self.sar_den)
-            / f64::from(self.height);
-        let frame = f64::from(out.width()) / f64::from(out.height());
-        let shape = picture / frame;
+        let shape = self.shape_on(out);
         if (shape - 1.0).abs() <= SAME_SHAPE {
             return None;
         }
@@ -652,6 +646,31 @@ impl SourceGeometry {
             width: shape.min(1.0),
             height: (1.0 / shape).min(1.0),
         })
+    }
+
+    /// Where a point of this picture is on `out`'s frame while the whole of it
+    /// is shown, both as fractions. Cropped, a point that was cut off is
+    /// outside the frame.
+    #[must_use]
+    pub fn on_frame(&self, out: &OutputSpec, fit: Fit, (x, y): (f64, f64)) -> (f64, f64) {
+        if let Some(panel) = self.panel(out, fit) {
+            return panel.on_canvas((x, y));
+        }
+        let shape = self.shape_on(out);
+        (
+            0.5 + (x - 0.5) * shape.max(1.0),
+            0.5 + (y - 0.5) * (1.0 / shape).max(1.0),
+        )
+    }
+
+    /// How much wider for its height this picture is than `out`'s frame.
+    fn shape_on(&self, out: &OutputSpec) -> f64 {
+        // From the ratio itself: `display_width` rounds, and a narrow
+        // anamorphic source would lose a visible part of its width to that.
+        let picture = f64::from(self.width) * f64::from(self.sar_num)
+            / f64::from(self.sar_den)
+            / f64::from(self.height);
+        picture / (f64::from(out.width()) / f64::from(out.height()))
     }
 
     /// Whether this source is drawn on `out` without being enlarged (D-034).
@@ -1235,6 +1254,33 @@ mod tests {
         assert_eq!(panel.on_canvas((0.5, 0.5)), (0.5, 0.5));
         let (x, y) = panel.on_canvas((1.0, 0.2));
         assert!((x - 0.65).abs() < 1e-12 && (y - 0.2).abs() < 1e-12);
+    }
+
+    /// D-249. Writing is found in the picture and has to be kept clear of on the
+    /// frame, whichever way the picture was put there.
+    #[test]
+    fn a_place_in_the_picture_is_found_on_the_frame() {
+        let landscape = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
+        let square = SourceGeometry::new(1000, 1000, 1, 1).unwrap();
+        let near = |(x, y): (f64, f64), (a, b): (f64, f64)| {
+            assert!((x - a).abs() < 1e-9 && (y - b).abs() < 1e-9, "{x} {y}");
+        };
+        // A panel is 9/16 of the frame's width, in the middle of it.
+        near(
+            square.on_frame(&landscape, Fit::Blur, (0.0, 0.25)),
+            (0.5 - 9.0 / 32.0, 0.25),
+        );
+        // Cropped, it is 16/9 of the frame's height: a corner is off the frame.
+        near(
+            square.on_frame(&landscape, Fit::Crop, (0.0, 0.25)),
+            (0.0, 0.5 - 0.25 * 16.0 / 9.0),
+        );
+        assert!(square.on_frame(&landscape, Fit::Crop, (0.0, 0.0)).1 < 0.0);
+        // One the frame's own shape is where it is.
+        let wide = SourceGeometry::new(1920, 1080, 1, 1).unwrap();
+        for fit in Fit::ALL {
+            near(wide.on_frame(&landscape, fit, (0.2, 0.9)), (0.2, 0.9));
+        }
     }
 
     /// F-13 with D-240: 768x1376 is drawn 602 wide in a 1080p frame, which is

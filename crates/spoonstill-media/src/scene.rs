@@ -18,7 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use spoonstill_core::captions::{Highlight, SubtitleSpec, drawn_words};
+use spoonstill_core::captions::SubtitleSpec;
 use spoonstill_core::diagnostics::{Diagnostics, Event};
 use spoonstill_core::motion::final_frame_filter;
 use spoonstill_core::transition::{Transition, held_frame};
@@ -27,13 +27,14 @@ use spoonstill_core::{
 };
 
 use crate::atomic::{ensure_parent, move_into_place, partial_path};
-use crate::caption;
+use crate::caption::{self, WordsImage};
 use crate::command::{FfmpegCommand, Progress};
 use crate::error::MediaError;
 use crate::hardware::VideoEncoder;
 use crate::living::{Drawer, LivingShot};
 use crate::probe::{self, DEFAULT_PROBE_TIMEOUT, ProbeResult};
 use crate::profile::{self, SegmentProfile};
+use crate::strip::Strip;
 use crate::tools::Tools;
 
 /// Re-exported for the same reason as [`Cancel`]: it belongs with the ladder
@@ -86,6 +87,10 @@ pub struct SceneRequest {
     pub audio: PathBuf,
     /// Where the finished segment belongs.
     pub out: PathBuf,
+    /// Where it goes instead when a living picture in it could not be drawn
+    /// and stands flat (D-225): a good scene, and not the one that was asked
+    /// for, so not to be found again as that one (D-253). `None` is `out`.
+    pub stand_in: Option<PathBuf>,
     /// Output geometry and frame rate.
     pub output: OutputSpec,
     /// What a still that is not the output's shape becomes (D-240): this
@@ -107,10 +112,10 @@ pub struct SceneRequest {
     /// operator turn subtitles on, look, and turn them off again without
     /// re-rendering anything (D-043).
     pub subtitles: Option<SubtitleSpec>,
-    /// The cut into this scene, drawn over its first frames (D-221). `None`
-    /// is a plain cut, and leaves the graph exactly what it was before
-    /// transitions existed — which is what keeps every cached segment of a
-    /// film that never asked for one.
+    /// What this scene opens with, drawn over its first frames (D-221).
+    /// `None` is a plain cut — nearly every one (D-249) — and leaves the graph
+    /// exactly what it was before transitions existed: no filter, and no
+    /// frame of the scene before.
     pub transition: Option<TransitionIn>,
     /// The living picture (D-225): its depth map and how it travels. With a
     /// planned Recap shot, the frames are drawn by spoonstill instead of by
@@ -125,7 +130,7 @@ pub struct SceneRequest {
     pub narration_duration: Option<f64>,
 }
 
-/// How a scene is cut into (D-221).
+/// What a scene opens with, when it does not simply cut (D-221).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransitionIn {
     /// Which effect.
@@ -160,6 +165,7 @@ impl SceneRequest {
             image,
             audio,
             out,
+            stand_in: None,
             output,
             fit: Fit::default(),
             motion: None,
@@ -201,187 +207,51 @@ pub struct RenderedScene {
 /// type three other modules depend on.
 pub use crate::command::Cancel;
 
-/// The caption bands for one scene, written to disk for the length of the run.
+/// A scene's captions, drawn: every picture they show, in a small video beside
+/// the temporary segment, and where on the frame it goes (D-250).
 ///
-/// FFmpeg reads each band as a one-frame `rawvideo` input and `overlay`'s
-/// default `repeatlast` holds it for as long as its `enable` window says. That
-/// is why a cue costs one input and one filter rather than one frame per frame.
+/// **One input and one `overlay`, whatever the look and however many words.**
+/// The pictures are all one size, the smallest box that holds everything
+/// drawn, and the file says when each is up ([`Strip`]), so the command says
+/// nothing that grows with the narration.
 ///
-/// The files are removed by [`Drop`], so a failed render, a cancelled render
-/// and a panicking one all leave the same nothing behind. They live beside the
+/// The file is removed by [`Drop`], so a failed render, a cancelled render and
+/// a panicking one all leave the same nothing behind. It is beside the
 /// temporary segment rather than in the system temp directory, for the same
-/// reason it does (D-042): one directory, one filesystem, one thing to clean.
+/// reason that is (D-042): one directory, one filesystem, one thing to clean.
 struct Captions {
-    bands: Vec<Band>,
-    /// A word-timed theme's whole scene, as one stream (D-220). When there
-    /// is one there are no bands.
-    track: Option<Track>,
-}
-
-/// Every moment of a scene's word-timed captions — each change of lit word,
-/// each frame of a cue popping in, each gap — as the frames of one `rawvideo`
-/// stream, and the frame of the scene each is shown from (D-220).
-///
-/// **One input and one `overlay` however many words**, where a band per
-/// moment would be a hundred inputs for a long scene. Every picture is the
-/// same size — the smallest box holding all of them — because a raw stream's
-/// frames are; `setpts` moves each to the frame it belongs on, and `overlay`
-/// holds it until the next arrives.
-struct Track {
     path: PathBuf,
-    width: u32,
-    height: u32,
-    x: u32,
-    y: u32,
-    /// The scene frame each picture is shown from, strictly increasing, the
-    /// first always 0.
-    from: Vec<u64>,
+    place: Place,
+    pictures: usize,
 }
 
-/// What one moment of a word-timed scene draws: the cue, its lit word, and
-/// its size while popping in (as bits, so a moment can be compared and
-/// hashed). `None` is nothing at all.
-type Moment = Option<(usize, Option<usize>, u64)>;
+/// What one moment of a scene's captions draws: the cue, its lit word, and its
+/// size while popping in (as bits, so two moments can be compared). `None` is
+/// nothing at all.
+pub(crate) type Moment = Option<(usize, Option<usize>, u64)>;
 
-impl Track {
-    /// Work out every moment, draw each different one once, and write the
-    /// stream beside `temporary`. `None` when nothing in the scene is shown.
-    fn write(
-        spec: &SubtitleSpec,
-        highlight: &Highlight,
-        output: OutputSpec,
-        temporary: &Path,
-    ) -> Result<Option<Track>, MediaError> {
-        let fps = output.fps();
-        let moments = moments(spec, highlight, fps);
-        if moments.iter().all(|(_, moment)| moment.is_none()) {
-            return Ok(None);
-        }
-
-        let mut drawn: std::collections::HashMap<(usize, Option<usize>, u64), caption::WordsImage> =
-            std::collections::HashMap::new();
-        for (_, moment) in &moments {
-            let Some((cue, lit, scale)) = *moment else {
-                continue;
-            };
-            drawn.entry((cue, lit, scale)).or_insert_with(|| {
-                let cue = &spec.cues[cue];
-                let written: Vec<&str> = if cue.words.is_empty() {
-                    cue.text.split_whitespace().collect()
-                } else {
-                    cue.words.iter().map(|word| word.text.as_str()).collect()
-                };
-                caption::render_words(
-                    &drawn_words(&written, highlight),
-                    lit,
-                    f64::from_bits(scale),
-                    spec.theme,
-                    spec.placement,
-                    output,
-                )
-            });
-        }
-
-        // The smallest box on the frame that holds every picture.
-        let (frame_w, frame_h) = (i64::from(output.width()), i64::from(output.height()));
-        let left = drawn
-            .values()
-            .map(|image| image.x)
-            .min()
-            .unwrap_or(0)
-            .clamp(0, frame_w);
-        let top = drawn
-            .values()
-            .map(|image| image.y)
-            .min()
-            .unwrap_or(0)
-            .clamp(0, frame_h);
-        let right = drawn
-            .values()
-            .map(|image| image.x + i64::from(image.canvas.width()))
-            .max()
-            .unwrap_or(0)
-            .clamp(left, frame_w);
-        let bottom = drawn
-            .values()
-            .map(|image| image.y + i64::from(image.canvas.height()))
-            .max()
-            .unwrap_or(0)
-            .clamp(top, frame_h);
-        if right <= left || bottom <= top {
-            return Ok(None);
-        }
-        let (width, height) = ((right - left) as usize, (bottom - top) as usize);
-
-        let path = temporary.with_extension("words.rgba");
-        let failed = |source| MediaError::Io {
-            doing: "writing the word-timed subtitles",
-            path: path.clone(),
-            source,
-        };
-        let file = std::fs::File::create(&path).map_err(failed)?;
-        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-        let mut picture = vec![0u8; width * height * 4];
-        for (_, moment) in &moments {
-            picture.fill(0);
-            if let Some(key) = moment {
-                let image = &drawn[key];
-                let (w, h) = (image.canvas.width() as i64, image.canvas.height() as i64);
-                let bytes = image.canvas.bytes();
-                for row in 0..h {
-                    let y = image.y + row - top;
-                    if !(0..height as i64).contains(&y) {
-                        continue;
-                    }
-                    let from_x = (left - image.x).clamp(0, w);
-                    let to_x = (right - image.x).clamp(0, w);
-                    if to_x <= from_x {
-                        continue;
-                    }
-                    let source = ((row * w + from_x) * 4) as usize..((row * w + to_x) * 4) as usize;
-                    let at = ((y as usize * width) + (image.x + from_x - left) as usize) * 4;
-                    picture[at..at + source.len()].copy_from_slice(&bytes[source]);
-                }
-            }
-            std::io::Write::write_all(&mut out, &picture).map_err(failed)?;
-        }
-        std::io::Write::flush(&mut out).map_err(failed)?;
-
-        Ok(Some(Track {
-            path,
-            width: width as u32,
-            height: height as u32,
-            x: left as u32,
-            y: top as u32,
-            from: moments.iter().map(|(frame, _)| *frame).collect(),
-        }))
-    }
-
-    /// The `setpts` expression that puts picture `N` on its frame: a sum of
-    /// steps, `F0 + (N>=1)*(F1-F0) + ...`, in the stream's own time base of
-    /// one frame.
-    fn timestamps(&self) -> String {
-        let mut expression = self.from.first().copied().unwrap_or(0).to_string();
-        for (index, pair) in self.from.windows(2).enumerate() {
-            expression.push_str(&format!("+gte(N,{})*{}", index + 1, pair[1] - pair[0]));
-        }
-        expression
-    }
-}
-
-/// Every moment of a word-timed scene, in frames: from which frame on each
+/// Every moment of a scene's captions, in frames: from which frame on each
 /// thing is drawn (D-220).
 ///
-/// A cue is drawn from its first frame to the frame before its end. Inside it
-/// the picture changes on each frame of its pop and on the first frame of each
-/// word, and the lit word is the last one whose first frame has come. Frames
-/// are counted by [`first_frame_at`], the rule every other cue's window uses,
-/// so a word lights on the same frame a cue of its own would appear on.
-fn moments(spec: &SubtitleSpec, highlight: &Highlight, fps: u32) -> Vec<(u64, Moment)> {
+/// A cue is drawn from its first frame to the frame before its end. In a look
+/// timed by the word the picture also changes on each frame of its pop and on
+/// the first frame of each word, and the lit word is the last one whose first
+/// frame has come. Frames are counted by [`first_frame_at`], so a word lights
+/// on the frame a cue of its own would appear on.
+pub(crate) fn moments(spec: &SubtitleSpec, fps: u32) -> Vec<(u64, Moment)> {
+    let highlight = spec.theme.highlight();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let pop_frames = (highlight.pop_seconds * f64::from(fps)).ceil().max(0.0) as u64;
+    let pop_frames = highlight.as_ref().map_or(0, |look| {
+        (look.pop_seconds * f64::from(fps)).ceil().max(0.0) as u64
+    });
+    let lights = highlight
+        .as_ref()
+        .is_some_and(|look| look.lights(spec.theme.style().fill));
+    // A phrase is up before it is said (D-248), and until its first word is, no
+    // word of it is the one being said.
+    let waits = highlight.as_ref().is_some_and(|look| look.is_phrase());
+    let reveals = highlight.as_ref().is_some_and(|look| look.reveal);
     let mut moments: Vec<(u64, Moment)> = vec![(0, None)];
-    let lights = highlight.lights(spec.theme.style().fill);
     for (index, cue) in spec.cues.iter().enumerate() {
         let first = first_frame_at(cue.start, fps);
         let end = first_frame_at(cue.end, fps);
@@ -401,7 +271,7 @@ fn moments(spec: &SubtitleSpec, highlight: &Highlight, fps: u32) -> Vec<(u64, Mo
         changes.push(first);
         changes.extend(lit_from.iter().copied());
         // A revealing line pops each word as it arrives, not the cue.
-        if highlight.reveal {
+        if reveals {
             for from in &lit_from {
                 changes.extend(*from..*from + pop_frames);
             }
@@ -410,19 +280,20 @@ fn moments(spec: &SubtitleSpec, highlight: &Highlight, fps: u32) -> Vec<(u64, Mo
         changes.sort_unstable();
         changes.dedup();
         for frame in changes {
-            let lit = (!lit_from.is_empty()).then(|| {
-                lit_from
-                    .iter()
-                    .rposition(|from| *from <= frame)
-                    .unwrap_or(0)
-            });
-            let since = match (highlight.reveal, lit) {
+            let said = lit_from.iter().rposition(|from| *from <= frame);
+            let lit = if waits || lit_from.is_empty() {
+                said
+            } else {
+                Some(said.unwrap_or(0))
+            };
+            let since = match (reveals, lit) {
                 (true, Some(newest)) => lit_from[newest],
                 _ => first,
             };
             #[allow(clippy::cast_precision_loss)]
             let age = (frame - since) as f64 / f64::from(fps);
-            moments.push((frame, Some((index, lit, highlight.pop(age).to_bits()))));
+            let scale = highlight.as_ref().map_or(1.0, |look| look.pop(age));
+            moments.push((frame, Some((index, lit, scale.to_bits()))));
         }
         moments.push((end, None));
     }
@@ -443,159 +314,209 @@ fn moments(spec: &SubtitleSpec, highlight: &Highlight, fps: u32) -> Vec<(u64, Mo
     kept
 }
 
-/// One cue: where its pixels are, how big they are, and when it is on screen.
-struct Band {
-    path: PathBuf,
-    width: u32,
-    height: u32,
-    y: u32,
-    start: f64,
-    end: f64,
+/// A rectangle of the frame, its right and bottom edges not included: where a
+/// scene's captions go, no larger than their ink needs, because FFmpeg
+/// converts and blends all of it on every frame (D-247).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+}
+
+impl Place {
+    /// How far past the ink a caption's box reaches.
+    ///
+    /// FFmpeg halves a caption's colour to 4:2:0 with a filter a few pixels
+    /// wide, so ink at the very edge of its picture would be coloured by the
+    /// edge. Eight pixels of nothing round it is what every caption had when
+    /// its picture was the whole canvas.
+    const ROOM: i64 = 8;
+
+    /// Where on the frame `image` is.
+    fn of(image: &WordsImage) -> Place {
+        Place {
+            left: image.x,
+            top: image.y,
+            right: image.x + i64::from(image.canvas.width()),
+            bottom: image.y + i64::from(image.canvas.height()),
+        }
+    }
+
+    /// The smallest box holding both.
+    fn with(self, other: Place) -> Place {
+        Place {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    /// The box with [`Self::ROOM`] round it, on the frame, its corners on even
+    /// columns and rows. `None` when none of it is on the frame.
+    ///
+    /// Even because of 4:2:0, where two pixels by two share one colour.
+    /// `overlay` moves a picture that starts on an odd column or row back by
+    /// one, so a caption laid out on an odd row was burned in a pixel above
+    /// where the preview shows it, and a bar meant for the frame's bottom edge
+    /// could leave a line of photograph under it. And a picture of odd size has
+    /// its colour halved to one sample more than half, which spreads every
+    /// sample off its pixels: against the same caption laid over the whole
+    /// frame, an odd box is wrong by up to 45 levels of 255 along its edges and
+    /// an even one is the same to the bit.
+    fn with_room(self, output: OutputSpec) -> Option<Place> {
+        // The frame's own sides are even (`OutputSpec`).
+        let along = |from: i64, to: i64, end: u32| {
+            let on_frame = |at: i64| at.clamp(0, i64::from(end));
+            let start = on_frame(from - Self::ROOM);
+            let stop = on_frame(to + Self::ROOM);
+            (start - start % 2, stop + stop % 2)
+        };
+        let (left, right) = along(self.left, self.right, output.width());
+        let (top, bottom) = along(self.top, self.bottom, output.height());
+        (right > left && bottom > top).then_some(Place {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    fn width(self) -> usize {
+        (self.right - self.left) as usize
+    }
+
+    fn height(self) -> usize {
+        (self.bottom - self.top) as usize
+    }
+
+    /// Put into `picture` — the pixels of this box, as RGBA — what of `image`
+    /// falls in it.
+    fn cut_into(self, image: &WordsImage, picture: &mut [u8]) {
+        let (w, h) = (
+            i64::from(image.canvas.width()),
+            i64::from(image.canvas.height()),
+        );
+        let from = (self.left - image.x).clamp(0, w);
+        let to = (self.right - image.x).clamp(0, w);
+        if to <= from {
+            return;
+        }
+        let bytes = image.canvas.bytes();
+        for row in 0..h {
+            let y = image.y + row;
+            if !(self.top..self.bottom).contains(&y) {
+                continue;
+            }
+            let source = &bytes[((row * w + from) * 4) as usize..((row * w + to) * 4) as usize];
+            let column = (image.x + from - self.left) as usize;
+            let at = ((y - self.top) as usize * self.width() + column) * 4;
+            picture[at..at + source.len()].copy_from_slice(source);
+        }
+    }
 }
 
 impl Drop for Captions {
     fn drop(&mut self) {
-        for band in &self.bands {
-            let _ = std::fs::remove_file(&band.path);
-        }
-        if let Some(track) = &self.track {
-            let _ = std::fs::remove_file(&track.path);
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
 impl Captions {
-    /// Draw every cue and write it beside `temporary`.
-    ///
-    /// An empty spec produces an empty `Captions`, which produces no inputs and
-    /// no filters — see [`SceneRequest::subtitles`].
+    /// The most memory a scene's pictures wait in. The box that holds them all
+    /// is not known until the last is drawn, and a look timed by the word draws
+    /// a dozen a second: this is about ten seconds of the heaviest at 4K. In a
+    /// scene with more, the ones past it are drawn a second time.
+    const WAITING: usize = 128 << 20;
+
+    /// Draw everything `spec` shows and write it beside `temporary`. `None`
+    /// when it shows nothing, which adds no input and no filter — see
+    /// [`SceneRequest::subtitles`].
     fn write(
-        spec: Option<&SubtitleSpec>,
+        spec: &SubtitleSpec,
         output: OutputSpec,
         temporary: &Path,
-    ) -> Result<Captions, MediaError> {
-        let mut captions = Captions {
-            bands: Vec::new(),
-            track: None,
-        };
-        let Some(spec) = spec else {
-            return Ok(captions);
-        };
-        if let Some(highlight) = spec.theme.highlight() {
-            // The file is created before anything can fail inside `write`, so
-            // a failure leaves a partial track for `Drop` to find: hold the
-            // path first.
-            captions.track =
-                Track::write(spec, &highlight, output, temporary).inspect_err(|_| {
-                    let _ = std::fs::remove_file(temporary.with_extension("words.rgba"));
-                })?;
-            return Ok(captions);
-        }
+        cancel: &Cancel,
+    ) -> Result<Option<Captions>, MediaError> {
+        Captions::write_within(Captions::WAITING, spec, output, temporary, cancel)
+    }
 
-        // **A file per cue, and the write is not where the time goes.** Read by
-        // an outside audit as "a high volume of small file writes" wanting a
-        // named pipe; it is the opposite — a low volume of large ones. D-116's
-        // `MIN_CUE_SECONDS` bounds cues by duration, so an ordinary scene has
-        // one to three, each a full-width band: 1.28 MB at 1080p, 5.13 MB at 4K.
-        //
-        // Measured here: writing a 4K-sized band takes **0.38 ms at best and
-        // 1.66 ms on average**, against **58.8 ms to draw** that same band
-        // (`caption_bench`, 4K punch). Under 3% of the rasterization, which is
-        // itself a fraction of the encode. There is no pressure here to relieve.
-        //
-        // And the fix that was proposed contradicts D-106 outright: **no path
-        // ever enters the filter graph**, which is the single reason this is
-        // the same design on Windows and macOS. A POSIX FIFO and a Windows
-        // named pipe are different APIs with different lifetimes, and FFmpeg
-        // has one stdin, so several `rawvideo` inputs would need inherited
-        // descriptors `std::process` does not portably pass. A real
-        // cross-platform divergence, bought for under a millisecond a cue.
-        for (index, cue) in spec.cues.iter().enumerate() {
-            let image = caption::render_cue(&cue.text, spec.theme, spec.placement, output);
-            let path = temporary.with_extension(format!("cap{index:02}.rgba"));
-            // Partially written bands are already covered: this returns Err and
-            // the whole struct drops, taking every file with it.
-            std::fs::write(&path, image.canvas.bytes()).map_err(|source| MediaError::Io {
-                doing: "writing a subtitle band",
-                path: path.clone(),
-                source,
-            })?;
-            captions.bands.push(Band {
-                path,
-                width: image.canvas.width(),
-                height: image.canvas.height(),
-                y: image.y,
-                start: cue.start,
-                end: cue.end,
+    fn write_within(
+        mut memory: usize,
+        spec: &SubtitleSpec,
+        output: OutputSpec,
+        temporary: &Path,
+        cancel: &Cancel,
+    ) -> Result<Option<Captions>, MediaError> {
+        let moments = moments(spec, output.fps());
+        let draw = |moment: &Moment| {
+            moment.and_then(|moment| caption::draw_moment(spec, moment, output).trimmed())
+        };
+        let mut inked: Option<Place> = None;
+        let mut waiting: Vec<Option<WordsImage>> = Vec::with_capacity(moments.len());
+        for (_, moment) in &moments {
+            stopped_before(cancel, "drawing the subtitles")?;
+            let image = draw(moment).inspect(|image| {
+                let own = Place::of(image);
+                inked = Some(inked.map_or(own, |so_far| so_far.with(own)));
             });
+            let image = image.filter(|image| image.canvas.bytes().len() <= memory);
+            memory -= image.as_ref().map_or(0, |own| own.canvas.bytes().len());
+            waiting.push(image);
         }
-        Ok(captions)
+        let Some(place) = inked.and_then(|inked| inked.with_room(output)) else {
+            return Ok(None);
+        };
+
+        // Made before the file is, so that a failure part of the way through
+        // it takes it away.
+        let captions = Captions {
+            path: temporary.with_extension("captions.mov"),
+            place,
+            pictures: moments.len(),
+        };
+        let failed = |source| MediaError::Io {
+            doing: "writing the subtitles",
+            path: captions.path.clone(),
+            source,
+        };
+        let size = (place.width(), place.height());
+        let mut strip = Strip::create(&captions.path, size, output.fps()).map_err(failed)?;
+        let mut picture = vec![0; size.0 * size.1 * 4];
+        for ((from, moment), image) in moments.iter().zip(waiting) {
+            stopped_before(cancel, "writing the subtitles")?;
+            picture.fill(0);
+            if let Some(image) = image.or_else(|| draw(moment)) {
+                place.cut_into(&image, &mut picture);
+            }
+            strip.show(*from, &picture).map_err(failed)?;
+        }
+        strip.finish().map_err(failed)?;
+        Ok(Some(captions))
     }
 
-    fn is_empty(&self) -> bool {
-        self.bands.is_empty() && self.track.is_none()
+    /// The half of the filter graph that lays them, `input`, over `[vbase]`.
+    ///
+    /// Each picture is up from its own frame until the next one's, and the last
+    /// for as long as the scene goes on. `overlay` inherits the frame's SAR and
+    /// colour and changes neither (D-033, D-037).
+    fn graph(&self, input: usize) -> String {
+        let Place { left, top, .. } = self.place;
+        format!("[vbase][{input}:v]overlay=x={left}:y={top}:eof_action=repeat[v];")
     }
+}
 
-    /// The overlay half of the filter graph, chained onto `input`.
-    ///
-    /// Every band goes on at `x=0` because every band is the full frame width,
-    /// which is what keeps this a position and not a layout calculation.
-    ///
-    /// The window is `gte(t,start)*lt(t,end)` rather than `between(t,start,end)`
-    /// because `between` is closed at both ends: two consecutive cues would
-    /// both be enabled on the frame they share, and since their bands differ in
-    /// height the earlier one would show under the later one for exactly one
-    /// frame. Half-open windows tile.
-    ///
-    /// **And the window is stated in frames, half a frame early (D-214).** A
-    /// cue is on from the first frame at or after its start to the last frame
-    /// before its end — [`first_frame_at`], whole numbers — and each edge is
-    /// written as the instant half a frame *before* the frame it means. It
-    /// used to be written as the cue's own time, which asks FFmpeg whether
-    /// frame 111's `111 x (1/30)` is at least `3.700`: in floating point it is
-    /// `3.6999999999999997`, and it is not. So a cue starting exactly on a
-    /// frame appeared on that frame or the next, by rounding — at 30 fps on
-    /// the next for frames 111, 207, 222 and 237 of the first ten seconds, and
-    /// on time for the rest. Measured on a 965-cue film: the one cue that
-    /// started at exactly 3.700 s was a frame late. Rare while a cue's time
-    /// was a share of the characters and met a frame by accident; a cue timed
-    /// on a pause starts on a hundredth of a second, and at 30 fps one in ten
-    /// of those is a frame's own time.
-    fn graph(&self, first_input: usize, fps: u32) -> String {
-        if let Some(track) = &self.track {
-            // The quotes are FFmpeg's, for the commas inside `gte(N,...)`.
-            return format!(
-                "[{first_input}:v]setpts='{steps}'[words];[vbase][words]overlay=x={x}:y={y}:eof_action=repeat[v];",
-                steps = track.timestamps(),
-                x = track.x,
-                y = track.y,
-            );
-        }
-        let mut graph = String::new();
-        for (index, band) in self.bands.iter().enumerate() {
-            let from = if index == 0 {
-                "[vbase]".to_string()
-            } else {
-                format!("[vcap{}]", index - 1)
-            };
-            let to = if index == self.bands.len() - 1 {
-                "[v]".to_string()
-            } else {
-                format!("[vcap{index}]")
-            };
-            // The single quotes are FFmpeg's, not a shell's — there is no shell
-            // (D-011). They are what stops FFmpeg's own parser from reading the
-            // commas inside `gte(t,...)` as filter separators.
-            graph.push_str(&format!(
-                "{from}[{input}:v]overlay=x=0:y={y}:enable='gte(t,{start:.6})*lt(t,{end:.6})'{to};",
-                input = first_input + index,
-                y = band.y,
-                start = half_a_frame_before(first_frame_at(band.start, fps), fps),
-                end = half_a_frame_before(first_frame_at(band.end, fps), fps),
-            ));
-        }
-        graph
+/// Go no further with a run that has been stopped: `next` is what it was about
+/// to do.
+fn stopped_before(cancel: &Cancel, next: &str) -> Result<(), MediaError> {
+    if cancel.is_requested() {
+        return Err(MediaError::Cancelled {
+            command: format!("before {next}"),
+        });
     }
+    Ok(())
 }
 
 /// The first frame at or after `seconds`, counted from the scene's first.
@@ -603,21 +524,13 @@ impl Captions {
 /// From the time **as the cache key holds it** — to the millisecond (D-043) —
 /// and in whole numbers, so the frame a cue starts on is a fact about the cue
 /// and not about how a binary fraction rounds.
-fn first_frame_at(seconds: f64, fps: u32) -> u64 {
+pub(crate) fn first_frame_at(seconds: f64, fps: u32) -> u64 {
     if !seconds.is_finite() || seconds <= 0.0 {
         return 0;
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let milliseconds = (seconds * 1000.0).round() as u64;
     (milliseconds * u64::from(fps)).div_ceil(1000)
-}
-
-/// The instant half a frame before `frame`, in seconds — which every frame
-/// from `frame` on is safely after, and every earlier one safely before.
-fn half_a_frame_before(frame: u64, fps: u32) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let frame = frame as f64;
-    (frame - 0.5) / f64::from(fps)
 }
 
 /// Render one scene, validate it, and move it into place.
@@ -663,6 +576,10 @@ fn render_scene_inner(
     log: &dyn Diagnostics,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<RenderedScene, MediaError> {
+    // The scenes a pool has handed out when Stop is pressed each come through
+    // here once more.
+    stopped_before(cancel, "the scene was started")?;
+
     // 1. Measure. Audio duration is authoritative and it is measured on the
     //    normalized artifact, never estimated and never read from a header
     //    (D-021). When the project pipeline has already probed the still and
@@ -708,34 +625,28 @@ fn render_scene_inner(
 
     // D-225: a living picture's frames are drawn here; anything that stops
     // them being drawn costs the living move, never the scene.
-    let drawer = match (&request.living, motion.camera, motion.shot) {
-        (Some(living), spoonstill_core::motion::Camera::Recap, Some(shot)) => {
-            match Drawer::new(
+    let mut undrawn = false;
+    let drawer = drawn(
+        || match (&request.living, motion.camera, motion.shot) {
+            (Some(living), spoonstill_core::motion::Camera::Recap, Some(shot)) => Drawer::new(
                 tools,
                 &request.image,
                 source,
                 request.output,
                 request.fit,
-                motion,
                 shot,
                 living,
                 frames,
-            ) {
-                Ok(drawer) => Some(drawer),
-                Err(error) => {
-                    log.record(
-                        &Event::warn("render", "living picture not drawn")
-                            .with("scene_index", request.scene_index.to_string())
-                            .with("detail", error.to_string()),
-                    );
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
+            )
+            .map(Some),
+            _ => Ok(None),
+        },
+        request,
+        log,
+        &mut undrawn,
+    );
     let filter = if drawer.is_some() {
-        spoonstill_core::motion::drawn_frames_filter(request.output, "c")
+        spoonstill_core::motion::drawn_frames_filter(request.output)
     } else {
         build_filter(source, request.output, request.fit, motion, frames)
     };
@@ -791,32 +702,29 @@ fn render_scene_inner(
     let temporary = partial_path(&request.out);
     ensure_parent(&temporary)?;
 
-    // The caption bands are drawn before FFmpeg starts and deleted when this
+    // The captions are drawn before FFmpeg starts and their file goes when this
     // binding drops, on every path out of this function.
-    let captions = Captions::write(request.subtitles.as_ref(), request.output, &temporary)?;
-    if !captions.is_empty() {
-        // Every cue the scene shows. A word-timed theme draws none of them as
-        // a band, so counting bands logged `cues=0` for a scene that had its
-        // captions (D-220); its pictures are counted on their own.
-        let mut event = Event::info("render", "subtitles drawn")
-            .with("scene_index", request.scene_index.to_string())
-            .with(
-                "cues",
-                request
-                    .subtitles
-                    .as_ref()
-                    .map_or(0, |spec| spec.cues.len())
-                    .to_string(),
-            );
-        if let Some(track) = &captions.track {
-            event = event.with("word_pictures", track.from.len().to_string());
-        }
-        log.record(&event);
+    let captions = match &request.subtitles {
+        Some(spec) => Captions::write(spec, request.output, &temporary, cancel)?,
+        None => None,
+    };
+    if let (Some(captions), Some(spec)) = (&captions, &request.subtitles) {
+        log.record(
+            &Event::info("render", "subtitles drawn")
+                .with("scene_index", request.scene_index.to_string())
+                .with("cues", spec.cues.len().to_string())
+                .with("pictures", captions.pictures.to_string()),
+        );
     }
 
     // The outgoing shot's last frame, when it was a living one: drawn as its
     // own render drew it, to a raw file beside the segment (D-225).
-    let held = held_living_frame(tools, request, &temporary, log);
+    let held = drawn(
+        || held_living_frame(tools, request, &temporary),
+        request,
+        log,
+        &mut undrawn,
+    );
     let result = run_ffmpeg(
         tools,
         request,
@@ -826,7 +734,7 @@ fn render_scene_inner(
         frames,
         &expected,
         &temporary,
-        &captions,
+        captions.as_ref(),
         cancel,
         log,
         on_progress,
@@ -844,16 +752,40 @@ fn render_scene_inner(
     };
 
     // 5. Only now does the destination path come into existence.
-    move_into_place(&temporary, &request.out)?;
+    let out = request.stand_in.as_ref().filter(|_| undrawn);
+    let out = out.unwrap_or(&request.out);
+    move_into_place(&temporary, out)?;
 
     Ok(RenderedScene {
-        path: request.out.clone(),
+        path: out.clone(),
         frames,
         duration,
         narration,
         pad,
         motion,
         probe,
+    })
+}
+
+/// A living picture or a frame of one, or `None` when there is none to draw or
+/// it could not be drawn, which is logged and marked `undrawn`.
+///
+/// Tried twice: what stops it is nearly always passing, such as an FFmpeg that
+/// was ended because memory ran short.
+fn drawn<T>(
+    draw: impl Fn() -> Result<Option<T>, MediaError>,
+    request: &SceneRequest,
+    log: &dyn Diagnostics,
+    undrawn: &mut bool,
+) -> Option<T> {
+    draw().or_else(|_| draw()).unwrap_or_else(|error| {
+        log.record(
+            &Event::warn("render", "living picture not drawn")
+                .with("scene_index", request.scene_index.to_string())
+                .with("detail", error.to_string()),
+        );
+        *undrawn = true;
+        None
     })
 }
 
@@ -882,58 +814,47 @@ impl Drop for HeldFrame {
 
 /// The outgoing living shot's last frame, drawn to a raw file (D-225), or
 /// `None` when the cut needs no previous frame or that shot was not living.
-/// A frame that cannot be drawn falls back to the still's own last frame.
+/// For one that cannot be drawn the still's own last frame does.
 fn held_living_frame(
     tools: &Tools,
     request: &SceneRequest,
     temporary: &Path,
-    log: &dyn Diagnostics,
-) -> Option<HeldFrame> {
-    let transition = request.transition.as_ref()?;
-    if !transition.kind.needs_previous() {
-        return None;
-    }
-    let previous = transition.previous.as_ref()?;
-    let living = previous.living.as_ref()?;
-    let shot = previous.motion.shot?;
-    let fps = request.output.fps();
+) -> Result<Option<HeldFrame>, MediaError> {
+    let previous = request
+        .transition
+        .as_ref()
+        .filter(|transition| transition.kind.needs_previous())
+        .and_then(|transition| transition.previous.as_ref());
+    let Some((previous, living, shot)) = previous
+        .and_then(|previous| Some((previous, previous.living.as_ref()?, previous.motion.shot?)))
+    else {
+        return Ok(None);
+    };
     // The previous shot's own length does not matter: its last frame is the
     // end of its move, which is the same at any length but for the sway,
     // which a planned length of two seconds fixes.
-    let frames = 2 * fps;
-    let drawn = Drawer::new(
+    let frames = 2 * request.output.fps();
+    let drawer = Drawer::new(
         tools,
         &previous.image,
         previous.geometry,
         request.output,
         request.fit,
-        previous.motion,
         shot,
         living,
         frames,
-    )
-    .and_then(|drawer| {
-        let mut frame = vec![0u8; drawer.frame_len()];
-        drawer.draw(frames - 1, &mut frame);
-        let path = temporary.with_extension("held.yuv");
-        std::fs::write(&path, &frame).map_err(|source| MediaError::Io {
-            doing: "writing the previous shot's last frame",
-            path: path.clone(),
-            source,
-        })?;
-        Ok(HeldFrame(path))
-    });
-    match drawn {
-        Ok(held) => Some(held),
-        Err(error) => {
-            log.record(
-                &Event::warn("render", "living picture not drawn")
-                    .with("scene_index", request.scene_index.to_string())
-                    .with("detail", format!("the previous shot's last frame: {error}")),
-            );
-            None
-        }
-    }
+    )?;
+    let mut frame = vec![0u8; drawer.frame_len()];
+    drawer.draw(frames - 1, &mut frame);
+    // Held before it is written, so a disk that fills up part way leaves
+    // nothing behind.
+    let held = HeldFrame(temporary.with_extension("held.yuv"));
+    std::fs::write(held.path(), &frame).map_err(|source| MediaError::Io {
+        doing: "writing the previous shot's last frame",
+        path: held.path().to_path_buf(),
+        source,
+    })?;
+    Ok(Some(held))
 }
 
 /// The filter text for the cut into this scene, from the camera's `[cam]` into
@@ -952,7 +873,7 @@ fn transition_graph<'a>(
     let drawn = held.is_some();
     let held_graph = previous.map(|shot| {
         let last = if drawn {
-            spoonstill_core::motion::drawn_frames_filter(output, "h")
+            spoonstill_core::motion::drawn_frames_filter(output)
         } else {
             final_frame_filter(shot.geometry, output, request.fit, shot.motion)
         };
@@ -961,7 +882,6 @@ fn transition_graph<'a>(
     let drawn_cut = transition.kind.graph(
         transition.frames,
         output.fps(),
-        output.height(),
         "cam",
         previous.map(|_| "old"),
         out,
@@ -984,7 +904,7 @@ fn run_ffmpeg(
     frames: u32,
     expected: &SegmentProfile,
     temporary: &Path,
-    captions: &Captions,
+    captions: Option<&Captions>,
     cancel: &Cancel,
     log: &dyn Diagnostics,
     on_progress: &mut dyn FnMut(Progress),
@@ -1011,7 +931,7 @@ fn run_ffmpeg(
     //
     // D-221: a transition goes between the two — after the camera, under the
     // words — and the outgoing still, when it needs one, is input 2.
-    let video_out = if captions.is_empty() { "v" } else { "vbase" };
+    let video_out = if captions.is_none() { "v" } else { "vbase" };
     let cut = transition_graph(request, video_out, held);
     let first_caption = if cut.as_ref().is_some_and(|c| c.previous.is_some()) {
         3
@@ -1022,16 +942,10 @@ fn run_ffmpeg(
         Some(cut) => format!("[0:v]{filter}[cam];{}", cut.graph),
         None => format!("[0:v]{filter}[{video_out}];"),
     };
-    let graph = if captions.is_empty() {
-        format!("{camera}{audio_chain}")
-    } else {
-        // 0 is the still and 1 is the narration, so the bands start at 2 —
-        // or at 3, after a transition's outgoing still.
-        format!(
-            "{camera}{overlays}{audio_chain}",
-            overlays = captions.graph(first_caption, fps)
-        )
-    };
+    // 0 is the still and 1 is the narration, so the captions are input 2 — or
+    // 3, after a transition's outgoing still.
+    let captioned = captions.map_or_else(String::new, |own| own.graph(first_caption));
+    let graph = format!("{camera}{captioned}{audio_chain}");
 
     let raw_frames = |command: &mut FfmpegCommand| {
         command
@@ -1070,29 +984,8 @@ fn run_ffmpeg(
         command.input(previous);
     }
 
-    // One `rawvideo` input per cue. Raw rather than an encoded image because
-    // it needs no decoder to be present and no alpha-capable codec to be
-    // chosen; the bands are transient files beside the segment, and the
-    // largest of them is a few hundred kilobytes.
-    for band in &captions.bands {
-        command
-            .args(["-f", "rawvideo", "-pixel_format", "rgba"])
-            .arg("-video_size")
-            .arg(format!("{}x{}", band.width, band.height))
-            .arg("-framerate")
-            .arg(fps.to_string())
-            .input(&band.path);
-    }
-    // The word-timed track: at the scene's own rate, so its time base is one
-    // frame and `setpts` speaks in frames (D-220).
-    if let Some(track) = &captions.track {
-        command
-            .args(["-f", "rawvideo", "-pixel_format", "rgba"])
-            .arg("-video_size")
-            .arg(format!("{}x{}", track.width, track.height))
-            .arg("-framerate")
-            .arg(fps.to_string())
-            .input(&track.path);
+    if let Some(captions) = captions {
+        command.args(["-f", "mov"]).input(&captions.path);
     }
 
     command
@@ -1134,6 +1027,13 @@ fn run_ffmpeg(
         .with_progress()
         .arg(temporary);
 
+    // A run stopped while its captions were drawn starts nothing it would have
+    // to stop again.
+    if cancel.is_requested() {
+        return Err(MediaError::Cancelled {
+            command: command.display(),
+        });
+    }
     let mut child = command.spawn()?;
     let display = child.display().to_string();
     let feed = drawer.and_then(|_| child.take_stdin());
@@ -1168,6 +1068,13 @@ fn run_ffmpeg(
                 on_progress(progress);
             }
             if cancel.is_requested() {
+                // An FFmpeg fed its frames cannot be asked to stop, because
+                // what it would be asked on is where the frames go. Ended
+                // before the feeder is waited for: one that has stopped
+                // reading, on a disk that has stalled, would hold it (D-250).
+                if drawer.is_some() {
+                    let _ = child.kill();
+                }
                 break Waited::Cancelled;
             }
             match child.try_status() {
@@ -1318,14 +1225,22 @@ pub fn hash_file(path: &Path) -> Result<String, MediaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strip::read_back;
+
+    /// A scene's captions, drawn in `dir`.
+    fn drawn(spec: &SubtitleSpec, output: OutputSpec, dir: &Path) -> Captions {
+        let temporary = dir.join("scene.mp4");
+        let written = Captions::write(spec, output, &temporary, &Cancel::new());
+        written.expect("written").expect("it shows something")
+    }
 
     /// **The Windows rule for D-106, pinned.**
     ///
-    /// A caption band reaches FFmpeg as an *input*, never as a path inside the
-    /// filter graph. That is the whole reason this design works on both
+    /// A scene's captions reach FFmpeg as an *input*, never as a path inside
+    /// the filter graph. That is the whole reason this design works on both
     /// platforms (D-071): a filter graph is one string that FFmpeg parses
     /// itself, where `:` separates options, `,` separates filters and `\`
-    /// escapes — so `C:\Users\vijay\project\.seg.cap00.rgba` is not a path
+    /// escapes — so `C:\Users\me\project\.seg.captions.mov` is not a path
     /// FFmpeg can be made to read, it is a syntax error with a drive letter in
     /// it. The `subtitles=filename=` filter has exactly this problem, and
     /// working around it is the tax every tool that burns ASS subtitles pays.
@@ -1336,99 +1251,60 @@ mod tests {
         // Fictional paths, deliberately hostile in both platforms' idioms.
         // `Captions::drop` removes them, which for a path that does not exist
         // is the no-op it is written to be.
-        let captions = Captions {
-            bands: vec![
-                Band {
-                    path: PathBuf::from(r"C:\Users\a b\.seg.partial-1-0.cap00.rgba"),
-                    width: 1920,
-                    height: 140,
-                    y: 880,
-                    start: 0.0,
-                    end: 1.5,
+        for path in [
+            r"C:\Users\a b\.seg.partial-1-0.captions.mov",
+            "/home/a b/it's a 'project'/.seg.partial-1-0.captions.mov",
+        ] {
+            let captions = Captions {
+                path: PathBuf::from(path),
+                place: Place {
+                    left: 96,
+                    top: 880,
+                    right: 1824,
+                    bottom: 1020,
                 },
-                Band {
-                    path: PathBuf::from("/home/a b/it's a 'project'/.seg.cap01.rgba"),
-                    width: 1920,
-                    height: 96,
-                    y: 900,
-                    start: 1.5,
-                    end: 3.0,
-                },
-            ],
-            track: None,
-        };
-        let graph = captions.graph(2, 30);
-
-        for forbidden in ["rgba", "C:", "/home", "a b", "it's", "\\"] {
-            assert!(
-                !graph.contains(forbidden),
-                "a path reached the filter graph ({forbidden:?}): {graph}"
+                pictures: 2,
+            };
+            // Two numbers and a place, and nothing else.
+            assert_eq!(
+                captions.graph(2),
+                "[vbase][2:v]overlay=x=96:y=880:eof_action=repeat[v];"
             );
         }
-        // What it does carry: input indices and numbers.
-        assert!(
-            graph.contains("[2:v]") && graph.contains("[3:v]"),
-            "{graph}"
-        );
-        assert!(
-            graph.contains("y=880") && graph.contains("y=900"),
-            "{graph}"
-        );
     }
 
-    /// Half-open windows, so two consecutive cues never both draw on the frame
-    /// they share. `between()` is closed at both ends and would.
+    /// D-250. Every look goes to FFmpeg the same way: a cue is up from its
+    /// first frame to the frame before its end, two that follow each other
+    /// never share one, and a gap between two is empty.
     #[test]
-    fn the_overlay_chain_tiles_and_ends_at_the_video_label() {
-        let captions = Captions {
-            bands: vec![
-                Band {
-                    path: PathBuf::from("a"),
-                    width: 8,
-                    height: 4,
-                    y: 10,
-                    start: 0.0,
-                    end: 1.5,
-                },
-                Band {
-                    path: PathBuf::from("b"),
-                    width: 8,
-                    height: 4,
-                    y: 12,
-                    start: 1.5,
-                    end: 3.0,
-                },
-                Band {
-                    path: PathBuf::from("c"),
-                    width: 8,
-                    height: 4,
-                    y: 14,
-                    start: 3.0,
-                    end: 4.25,
-                },
-            ],
-            track: None,
-        };
-        let graph = captions.graph(2, 30);
+    fn a_cue_is_up_until_the_next_one_or_until_its_end() {
+        use spoonstill_core::captions::{Cue, Placement, SubtitleTheme};
 
-        assert!(graph.starts_with("[vbase][2:v]overlay="), "{graph}");
-        // Frames 45 to 89 at 30 fps, each edge half a frame early.
-        assert!(
-            graph.contains("enable='gte(t,1.483333)*lt(t,2.983333)'"),
-            "the middle cue's window is not half-open: {graph}"
-        );
-        // The first cue starts with the scene: on from before the first frame.
-        assert!(
-            graph.contains("enable='gte(t,-0.016667)*lt(t,1.483333)'"),
-            "{graph}"
-        );
-        assert!(
-            graph.contains("[v];") && graph.ends_with("[v];"),
-            "the chain must end at the label the render maps: {graph}"
-        );
-        assert_eq!(graph.matches("overlay=").count(), 3, "{graph}");
-        // Each overlay feeds the next, and only the last is [v].
-        assert_eq!(graph.matches("[vcap").count(), 4, "{graph}");
+        let cue = |start, end| Cue {
+            start,
+            end,
+            text: "The ferry left early.".to_owned(),
+            words: Vec::new(),
+            breaks: Vec::new(),
+        };
+        let spec = SubtitleSpec {
+            theme: SubtitleTheme::Classic,
+            placement: Placement::Bottom,
+            lift: 0.0,
+            cues: vec![cue(0.0, 1.5), cue(1.5, 3.0), cue(3.4, 4.25)],
+        };
+        let shown: Vec<(u64, Option<usize>)> = moments(&spec, 30)
+            .into_iter()
+            .map(|(from, moment)| (from, moment.map(|(cue, ..)| cue)))
+            .collect();
+        let wanted = [
+            (0, Some(0)),
+            (45, Some(1)),
+            (90, None),
+            (102, Some(2)),
+            (128, None),
+        ];
+        assert_eq!(shown, wanted);
     }
 
     /// D-214. The frame a cue starts on is counted, not compared: a cue at
@@ -1454,33 +1330,330 @@ mod tests {
         assert_eq!(first_frame_at(2.001, 24), 49);
         assert_eq!(first_frame_at(-1.0, 30), 0);
         assert_eq!(first_frame_at(f64::NAN, 30), 0);
+    }
 
-        // The edge written for frame `f` separates `f - 1` from `f` whatever
-        // the last bit of either product is: half a frame is sixteen
-        // milliseconds, and rounding moves a timestamp by a femtosecond.
-        for fps in [24u32, 25, 30, 60] {
-            for frame in 1..=20_000u64 {
-                let edge = half_a_frame_before(frame, fps);
-                #[allow(clippy::cast_precision_loss)]
-                let (before, at) = (
-                    (frame - 1) as f64 * (1.0 / f64::from(fps)),
-                    frame as f64 * (1.0 / f64::from(fps)),
-                );
-                assert!(before < edge && edge < at, "{frame} at {fps} fps");
+    /// D-250. A scene whose pictures do not all fit in memory draws the rest
+    /// twice, and writes the same file.
+    #[test]
+    fn captions_past_the_memory_they_wait_in_are_drawn_the_same() {
+        use spoonstill_core::Aspect;
+        use spoonstill_core::captions::{Cue, Placement, SpokenWord, SubtitleTheme};
+
+        let dir = std::env::temp_dir().join(format!("spoonstill-memory-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder of its own");
+        let words = "The baker carried twenty loaves up the hill.";
+        #[allow(clippy::cast_precision_loss)]
+        let word = |(index, text): (usize, &str)| SpokenWord {
+            text: text.to_owned(),
+            start: index as f64 * 0.3,
+            end: (index + 1) as f64 * 0.3,
+        };
+        let cue = Cue {
+            start: 0.0,
+            end: 2.4,
+            text: words.to_owned(),
+            words: words.split(' ').enumerate().map(word).collect(),
+            breaks: vec![4],
+        };
+        let spec = SubtitleSpec {
+            theme: SubtitleTheme::Reveal,
+            placement: Placement::Bottom,
+            lift: 0.0,
+            cues: vec![cue],
+        };
+        let output = OutputSpec::new(Aspect::Landscape16x9, 360, 30).expect("a size it renders");
+        let write = |memory: usize| {
+            let temporary = dir.join(format!("{memory}.mp4"));
+            let written = Captions::write_within(memory, &spec, output, &temporary, &Cancel::new())
+                .expect("written")
+                .expect("captions");
+            (
+                written.place,
+                std::fs::read(&written.path).expect("the file"),
+            )
+        };
+        let all = write(Captions::WAITING);
+        // Room for none of them, and for about a third.
+        for memory in [0, 1 << 19] {
+            assert!(write(memory) == all, "with {memory} bytes to wait in");
+        }
+        assert_eq!(std::fs::read_dir(&dir).expect("the folder").count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-253. What stops a picture being drawn is nearly always passing, so it
+    /// is tried twice. Only the second failure costs the scene its living move,
+    /// and is written down.
+    #[test]
+    fn a_living_picture_that_fails_once_is_tried_again() {
+        use spoonstill_core::Aspect;
+        use spoonstill_core::diagnostics::Event;
+
+        struct Lines(std::sync::atomic::AtomicUsize);
+        impl Diagnostics for Lines {
+            fn record(&self, _: &Event) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
+        }
+        let request = SceneRequest::new(
+            PathBuf::from("still.jpg"),
+            PathBuf::from("narration.wav"),
+            PathBuf::from("out.mp4"),
+            OutputSpec::new(Aspect::Landscape16x9, 360, 30).expect("a size it renders"),
+        );
+        for (failures, wanted) in [(0, Some(7)), (1, Some(7)), (2, None)] {
+            let (tries, log) = (std::cell::Cell::new(0), Lines(0.into()));
+            let mut undrawn = false;
+            let draw = || {
+                tries.set(tries.get() + 1);
+                if tries.get() <= failures {
+                    return Err(MediaError::Io {
+                        doing: "drawing",
+                        path: PathBuf::from("still.jpg"),
+                        source: std::io::ErrorKind::OutOfMemory.into(),
+                    });
+                }
+                Ok(Some(7))
+            };
+            let got = super::drawn(draw, &request, &log, &mut undrawn);
+            assert_eq!(got, wanted);
+            assert_eq!(undrawn, wanted.is_none(), "after {failures} failures");
+            assert_eq!(log.0.into_inner(), usize::from(undrawn));
         }
     }
 
-    /// No cues is no graph at all, which is what makes a subtitle-less scene
-    /// byte-identical to one rendered before this feature existed.
+    /// D-250. After Stop the pool still hands out the scenes it had waiting,
+    /// and each of those started an FFmpeg only to end it.
     #[test]
-    fn no_cues_is_no_overlay_chain() {
-        let captions = Captions {
-            bands: Vec::new(),
-            track: None,
+    fn a_scene_that_begins_after_stop_starts_no_program() {
+        use spoonstill_core::Aspect;
+
+        let output = OutputSpec::new(Aspect::Landscape16x9, 360, 30).expect("a size it renders");
+        let request = SceneRequest::new(
+            PathBuf::from("/nowhere/still.jpg"),
+            PathBuf::from("/nowhere/narration.wav"),
+            std::env::temp_dir().join("never.mp4"),
+            output,
+        );
+        let cancel = Cancel::new();
+        cancel.request();
+        let error = render_scene(
+            &Tools::at("/nowhere/ffmpeg", "/nowhere/ffprobe"),
+            &request,
+            &cancel,
+            &spoonstill_core::diagnostics::Noop,
+            &mut |_| {},
+        )
+        .expect_err("a stopped run renders nothing");
+        assert!(error.was_stopped(), "it went on to start one: {error}");
+    }
+
+    /// D-247. A caption reaches FFmpeg as a picture no larger than its letters
+    /// need, and what lands on the frame is, to the byte, what the same caption
+    /// drawn over the whole frame gives. A box an odd number of pixels across,
+    /// which is what cropping to the letters alone comes to half the time, is
+    /// not: its colour is spread off its pixels.
+    #[test]
+    fn a_captions_own_box_draws_what_the_whole_frame_would() {
+        use spoonstill_core::Aspect;
+        use spoonstill_core::captions::{Cue, Placement, SpokenWord, SubtitleTheme};
+
+        let dir = std::env::temp_dir().join(format!("spoonstill-box-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder of its own");
+        // One frame of `base` with a picture laid over it, by the graph that
+        // lays it over a scene.
+        let laid_over = |output: OutputSpec, picture: &[u8], place: Place| -> Vec<u8> {
+            let base = dir.join("base.yuv");
+            let out = dir.join("out.yuv");
+            let (w, h) = (output.width() as usize, output.height() as usize);
+            // Every brightness, and every pair of colours, next to each other.
+            #[allow(clippy::cast_possible_truncation)]
+            let grain = |k: usize| (16 + (k.wrapping_mul(2_654_435_761) >> 7) % 220) as u8;
+            std::fs::write(&base, (0..w * h * 3 / 2).map(grain).collect::<Vec<u8>>())
+                .expect("a base frame");
+            let captions = Captions {
+                path: dir.join("picture.mov"),
+                place,
+                pictures: 1,
+            };
+            let mut strip =
+                Strip::create(&captions.path, (place.width(), place.height()), 30).expect("a file");
+            strip.show(0, picture).expect("written");
+            strip.finish().expect("finished");
+            let mut c = FfmpegCommand::new(Tools::from_env().ffmpeg());
+            c.args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s"])
+                .arg(format!("{w}x{h}"))
+                .input(&base)
+                .args(["-f", "mov"])
+                .input(&captions.path)
+                .arg("-filter_complex")
+                .arg(format!("[0:v]null[vbase];{}", captions.graph(1)))
+                .args(["-map", "[v]", "-frames:v", "1", "-f", "rawvideo"])
+                .args(["-pix_fmt", "yuv420p"])
+                .arg(&out);
+            let done = c.spawn().and_then(crate::FfmpegChild::wait);
+            done.and_then(crate::Finished::ok)
+                .expect("one frame is laid over");
+            std::fs::read(&out).expect("the frame")
         };
-        assert!(captions.is_empty());
-        assert_eq!(captions.graph(2, 30), "");
+
+        let words = "The baker carried twenty loaves up the hill.";
+        #[allow(clippy::cast_precision_loss)]
+        let word = |(index, text): (usize, &str)| SpokenWord {
+            text: text.to_owned(),
+            start: index as f64 * 0.3,
+            end: (index + 1) as f64 * 0.3,
+        };
+        let cue = Cue {
+            start: 0.0,
+            end: 3.0,
+            text: words.to_owned(),
+            words: words.split(' ').enumerate().map(word).collect(),
+            breaks: vec![4],
+        };
+        let (mut compared, mut odd_ones_wrong) = (0, 0);
+        for aspect in [Aspect::Landscape16x9, Aspect::Portrait9x16] {
+            let output = OutputSpec::new(aspect, 720, 30).expect("a size it renders");
+            let whole = Place {
+                left: 0,
+                top: 0,
+                right: i64::from(output.width()),
+                bottom: i64::from(output.height()),
+            };
+            for theme in [
+                SubtitleTheme::Classic,
+                SubtitleTheme::Pill,
+                SubtitleTheme::Glow,
+                SubtitleTheme::Episode,
+                SubtitleTheme::Reveal,
+                SubtitleTheme::Karaoke,
+                SubtitleTheme::Follow,
+            ] {
+                let spec = SubtitleSpec {
+                    theme,
+                    placement: Placement::Bottom,
+                    lift: 0.0,
+                    cues: vec![cue.clone()],
+                };
+                let captions = drawn(&spec, output, &dir);
+                let place = captions.place;
+                // The picture that is up at frame 45, and the canvas it was
+                // cut from.
+                let pictures = read_back(&captions.path, (place.width(), place.height()));
+                let own = pictures.iter().rfind(|(from, _)| *from <= 45);
+                let own = &own.expect("a moment").1;
+                let image = caption::shown_at(&spec, 1.5, output).expect("it is up");
+                assert!(
+                    place.width() * place.height() * 3 < whole.width() * whole.height(),
+                    "{theme:?}: {place:?} is hardly smaller than the frame"
+                );
+                let cut = |place: Place| {
+                    let mut picture = vec![0; place.width() * place.height() * 4];
+                    place.cut_into(&image, &mut picture);
+                    laid_over(output, &picture, place)
+                };
+                let wanted = cut(whole);
+                assert!(
+                    laid_over(output, own, place) == wanted,
+                    "{theme:?} in {place:?} is not what the whole frame draws"
+                );
+                compared += 1;
+                let odd = Place {
+                    right: place.right - 1,
+                    ..place
+                };
+                odd_ones_wrong += usize::from(cut(odd) != wanted);
+            }
+        }
+        assert!(
+            odd_ones_wrong > 0,
+            "an odd box reads the same, so this comparison sees nothing"
+        );
+        assert_eq!(compared, 14);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-248. The window's preview and the film are the same pictures at the
+    /// same moments, for every look: on each frame where the caption changes
+    /// and the frame before it, what [`caption::shown_at`] draws is what the
+    /// renderer wrote for that frame — the lit word and the pop included.
+    #[test]
+    fn the_preview_shows_what_the_film_shows_on_every_frame_that_changes() {
+        use spoonstill_core::Aspect;
+        use spoonstill_core::captions::{Placement, SpokenWord, SubtitleTheme};
+
+        let dir = std::env::temp_dir().join(format!("spoonstill-shown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder of its own");
+        let output = OutputSpec::new(Aspect::Landscape16x9, 360, 30).expect("a size it renders");
+        // Two sentences with a second and a half between them.
+        let text = "The ferry left early. Nobody saw it go.";
+        let starts = [0.31, 0.44, 0.72, 0.97, 2.83, 3.09, 3.27, 3.41];
+        let heard: Vec<SpokenWord> = text
+            .split(' ')
+            .zip(starts)
+            .map(|(word, start)| SpokenWord {
+                text: word.to_owned(),
+                start,
+                end: start + 0.1,
+            })
+            .collect();
+        let mut lit_frames = 0;
+        for theme in SubtitleTheme::ALL {
+            let spec = SubtitleSpec {
+                theme,
+                placement: Placement::Bottom,
+                lift: 0.0,
+                cues: caption::cut(text, 4.2, theme, output, Some(&heard), None).cues,
+            };
+            let captions = drawn(&spec, output, &dir);
+            let place = captions.place;
+            // Every frame something changes on, and what FFmpeg is given for
+            // it.
+            let written = read_back(&captions.path, (place.width(), place.height()));
+            assert!(written.len() >= 3, "{theme:?}: {}", written.len());
+            let changes = written.iter().map(|(from, _)| *from);
+            for frame in changes.flat_map(|from| [from.saturating_sub(1), from]) {
+                let up = written.iter().rfind(|(from, _)| *from <= frame);
+                let (_, picture) = up.expect("every scene starts with something written");
+                // The middle of the frame's own time, so that no rounding of
+                // the clock is what is being tested.
+                #[allow(clippy::cast_precision_loss)]
+                let seconds = (frame as f64 + 0.5) / 30.0;
+                let mut previewed = vec![0; picture.len()];
+                if let Some(image) = caption::shown_at(&spec, seconds, output) {
+                    place.cut_into(&image, &mut previewed);
+                }
+                assert!(
+                    previewed == *picture,
+                    "{theme:?} at frame {frame}: the preview and the film differ"
+                );
+                lit_frames += usize::from(theme.highlight().is_some());
+            }
+        }
+        assert!(lit_frames > 200, "{lit_frames}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No cues is no input and no filter, which is what makes a subtitle-less
+    /// scene byte-identical to one rendered before captions existed.
+    #[test]
+    fn no_cues_is_nothing_to_lay_over_the_scene() {
+        use spoonstill_core::Aspect;
+        use spoonstill_core::captions::{Placement, SubtitleTheme};
+
+        let output = OutputSpec::new(Aspect::Landscape16x9, 360, 30).expect("a size it renders");
+        for theme in SubtitleTheme::ALL {
+            let spec = SubtitleSpec {
+                theme,
+                placement: Placement::Bottom,
+                lift: 0.0,
+                cues: Vec::new(),
+            };
+            let nowhere = Path::new("nowhere/scene.mp4");
+            let written = Captions::write(&spec, output, nowhere, &Cancel::new());
+            assert!(written.expect("nothing to go wrong").is_none(), "{theme:?}");
+        }
     }
 
     /// D-036 defaults, pinned. Changing these invalidates every cached segment

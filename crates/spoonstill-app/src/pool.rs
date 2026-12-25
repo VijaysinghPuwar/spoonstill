@@ -461,6 +461,12 @@ where
     std::thread::scope(|scope| {
         for _ in 0..producers {
             scope.spawn(|| {
+                let _leaving = Leaving {
+                    handoff: &handoff,
+                    arrived: &arrived,
+                    first_done: second_jobs.first_done,
+                };
+                let _panicked = Panicked(&first_failed);
                 loop {
                     // D-045's first rung, same as `run`: stop admitting.
                     // Also stop admitting if stage one has already failed.
@@ -527,18 +533,6 @@ where
                         }
                     }
                 }
-
-                // Last one out tells every waiting consumer that nothing more
-                // is coming. Under the lock, so a consumer cannot check `live`
-                // and then miss the notification.
-                let last = handoff.lock().is_ok_and(|mut handoff| {
-                    handoff.live -= 1;
-                    handoff.live == 0
-                });
-                arrived.notify_all();
-                if last {
-                    (second_jobs.first_done)();
-                }
             });
         }
 
@@ -547,8 +541,9 @@ where
             let (firsts, seconds) = (&firsts, &seconds);
             let (first_failed, second) = (&first_failed, &second);
             scope.spawn(move || {
+                let _panicked = Panicked(first_failed);
                 loop {
-                    if !on_the_crew(place, second_jobs, crew, handoff) {
+                    if !on_the_crew(place, second_jobs, crew, handoff, first_failed) {
                         return;
                     }
                     let Some((index, value)) = take(handoff, arrived) else {
@@ -650,8 +645,54 @@ struct Handoff<A> {
     live: usize,
 }
 
+/// Counts a stage-one worker out however it ends, a panic included.
+///
+/// Only the count tells a stage-two worker that no more is coming, and one that
+/// a panic had left too high kept them waiting for good: a render that never
+/// ended, and that Stop could not end (D-253).
+struct Leaving<'a, A> {
+    handoff: &'a Mutex<Handoff<A>>,
+    arrived: &'a Condvar,
+    first_done: &'a (dyn Fn() + Sync),
+}
+
+impl<A> Drop for Leaving<'_, A> {
+    fn drop(&mut self) {
+        // Last one out tells every waiting consumer that nothing more is
+        // coming. Under the lock, so a consumer cannot check `live` and then
+        // miss the notification.
+        let last = {
+            let mut handoff = self
+                .handoff
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            handoff.live -= 1;
+            handoff.live == 0
+        };
+        self.arrived.notify_all();
+        if last {
+            (self.first_done)();
+        }
+    }
+}
+
+/// Ends admission when the worker holding it panics. The panic is raised again
+/// once every worker has left, so none should start another hour of scenes
+/// first.
+struct Panicked<'a>(&'a AtomicBool);
+
+impl Drop for Panicked<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Wait until the worker at `place` is one of those that should be running;
-/// `false` when there is nothing left for it to do (D-243).
+/// `false` when there is nothing left for it to do (D-243), or nothing more is
+/// to be started: the one worker that was running may be the one that panicked,
+/// and then nobody empties the queue.
 ///
 /// Places are filled from the bottom, so the count says which run: every
 /// place below it. Only the first one not running asks whether there is room
@@ -662,6 +703,7 @@ fn on_the_crew<A>(
     jobs: &Elastic<'_>,
     crew: &Mutex<Crew>,
     handoff: &Mutex<Handoff<A>>,
+    over: &AtomicBool,
 ) -> bool {
     /// How often a waiting worker looks again. It sleeps rather than waiting
     /// on `arrived`, which wakes one waiter for each finished item: one that
@@ -671,6 +713,9 @@ fn on_the_crew<A>(
         return true;
     }
     loop {
+        if over.load(Ordering::SeqCst) {
+            return false;
+        }
         // Nothing to join for: no item is waiting, and perhaps none will be.
         let waiting = {
             let Ok(guard) = handoff.lock() else {
@@ -1633,5 +1678,58 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(drawn_by_then.load(Ordering::SeqCst) < 12);
+    }
+
+    /// Whether `work` panicked, asked with a deadline: a run that never ends
+    /// has to fail its test, not hold it.
+    fn panics_in_time(work: impl FnOnce() + Send + 'static) -> bool {
+        let (done, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let work = std::panic::AssertUnwindSafe(work);
+            let _ = done.send(std::panic::catch_unwind(work).is_err());
+        });
+        told.recv_timeout(Duration::from_secs(20))
+            .expect("the run never ended")
+    }
+
+    /// D-253. A panic in either stage comes out of the pool, soon, with nothing
+    /// new begun. One in stage one used to leave every stage-two worker waiting
+    /// for an item that could not come, and the render with them for good.
+    #[test]
+    fn a_panic_ends_the_run_and_does_not_hang_it() {
+        for in_stage_one in [true, false] {
+            let begun = std::sync::Arc::new(AtomicU32::new(0));
+            let count = std::sync::Arc::clone(&begun);
+            assert!(panics_in_time(move || {
+                let items: Vec<u32> = (0..200).collect();
+                // Room for more is never found, so of six workers one runs: if
+                // it is the one that panics, nobody is left to empty the queue.
+                let crew = Elastic {
+                    most: 6,
+                    ..Elastic::fixed(1)
+                };
+                let order: Vec<usize> = (0..items.len()).collect();
+                let _ = pipeline_requeuing(
+                    &items,
+                    &order,
+                    2,
+                    &crew,
+                    &Cancel::new(),
+                    &Requeue::never(),
+                    |index, item| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        assert!(!(in_stage_one && index == 3), "a bug in stage one");
+                        std::thread::sleep(Duration::from_millis(2));
+                        Ok::<_, ()>(*item)
+                    },
+                    |index, _, value| {
+                        assert!(in_stage_one || index != 3, "a bug in stage two");
+                        Ok::<_, ()>(*value)
+                    },
+                );
+            }));
+            let begun = begun.load(Ordering::SeqCst);
+            assert!(begun < 200, "every item was begun after the panic");
+        }
     }
 }

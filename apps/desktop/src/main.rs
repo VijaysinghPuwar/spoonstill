@@ -455,16 +455,17 @@ fn voice_choice(
 ///
 /// Silent on failure, by design (D-093): a window command must never fail
 /// because a log could not be written.
-fn journalled<T>(
+fn journalled<T, E: std::fmt::Display>(
     scope: &'static str,
     root: Option<&std::path::Path>,
-    outcome: Result<T, String>,
-) -> Result<T, String> {
+    outcome: Result<T, E>,
+) -> Result<T, E> {
     let journal = spoonstill_app::Journal::for_surface(root);
     match &outcome {
         Ok(_) => journal.record(&Event::info(scope, "window command finished")),
-        Err(detail) => journal
-            .record(&Event::error(scope, "window command failed").with("detail", detail.clone())),
+        Err(detail) => journal.record(
+            &Event::error(scope, "window command failed").with("detail", detail.to_string()),
+        ),
     }
     outcome
 }
@@ -2401,6 +2402,45 @@ struct ThemeView {
     word_timed: bool,
 }
 
+/// Why a render made no film: what the screen says, and what it folds away
+/// under that (D-105, D-250).
+#[derive(Debug, Serialize)]
+struct StoppedView {
+    /// A line for each scene that failed, or the one sentence there is.
+    said: String,
+    /// All of it: the commands, and what the tools printed. Empty when `said`
+    /// already is.
+    detail: String,
+}
+
+impl From<String> for StoppedView {
+    fn from(said: String) -> Self {
+        Self {
+            said,
+            detail: String::new(),
+        }
+    }
+}
+
+impl From<spoonstill_app::FilmError> for StoppedView {
+    fn from(error: spoonstill_app::FilmError) -> Self {
+        let (said, whole) = (error.said(), error.to_string());
+        let detail = if said == whole { String::new() } else { whole };
+        Self { said, detail }
+    }
+}
+
+/// The whole of it, which is what the activity log keeps.
+impl std::fmt::Display for StoppedView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.detail.is_empty() {
+            &self.said
+        } else {
+            &self.detail
+        })
+    }
+}
+
 /// Render the whole project, reporting each scene as it lands.
 #[tauri::command]
 async fn render_project(
@@ -2408,7 +2448,7 @@ async fn render_project(
     on_progress: Channel<ProgressView>,
     active: State<'_, Active>,
     session: State<'_, Session>,
-) -> Result<FilmView, String> {
+) -> Result<FilmView, StoppedView> {
     // The render's own events already reach both sinks (D-093); what was
     // missing is the **top-level outcome** — the sentence the operator is
     // looking at when they say "it did not work".
@@ -2422,7 +2462,7 @@ async fn render_project_inner(
     on_progress: Channel<ProgressView>,
     active: State<'_, Active>,
     session: State<'_, Session>,
-) -> Result<FilmView, String> {
+) -> Result<FilmView, StoppedView> {
     let RenderRequest {
         path,
         jobs,
@@ -2564,7 +2604,7 @@ async fn render_project_inner(
                     .subtitle_file
                     .map(|file| file.path.display().to_string()),
             })
-            .map_err(|e| e.to_string())
+            .map_err(StoppedView::from)
         }
     });
 
@@ -2868,7 +2908,13 @@ fn view_of(event: FilmEvent) -> ProgressView {
         },
         FilmEvent::Workers { jobs } => ProgressView::Workers { jobs },
         FilmEvent::Retrying { index, id, detail } => ProgressView::Retrying { index, id, detail },
-        FilmEvent::Failed { index, id, detail } => ProgressView::Failed { index, id, detail },
+        // The row says it in a line; the whole of it comes with the render's
+        // own answer, which is one `StoppedView` for all of them.
+        FilmEvent::Failed { index, id, detail } => ProgressView::Failed {
+            index,
+            id,
+            detail: detail.lines().next().unwrap_or_default().to_owned(),
+        },
         FilmEvent::VoiceWaiting { seconds } => ProgressView::VoiceWaiting { seconds },
         FilmEvent::Joining { segments } => ProgressView::Joining { segments },
     }
@@ -3094,6 +3140,34 @@ mod tests {
         let error =
             resolve_output(String::new(), "out.mp4".to_owned()).expect_err("no folder was chosen");
         assert!(error.contains("choose a folder"), "{error}");
+    }
+
+    /// D-250. The screen is handed the sentence and the evidence apart, and the
+    /// log keeps all of it.
+    #[test]
+    fn a_failed_render_is_a_sentence_with_its_evidence_apart() {
+        use spoonstill_app::FilmError;
+
+        let command = "/opt/homebrew/bin/ffmpeg -i 012.png";
+        let view = StoppedView::from(FilmError::Render {
+            failures: vec![spoonstill_app::SceneFailure {
+                index: 11,
+                id: "012".to_owned(),
+                detail: format!("ffmpeg exited 244: out of memory\n  {command}\n  | a line"),
+            }],
+            not_started: 0,
+        });
+        assert_eq!(
+            view.said,
+            "1 scene failed to render:\n  scene 012: ffmpeg exited 244: out of memory"
+        );
+        assert!(view.detail.contains(command) && view.detail.contains("| a line"));
+        assert_eq!(view.to_string(), view.detail);
+
+        // Nothing to fold away is nothing to unfold.
+        let view = StoppedView::from(FilmError::Cancelled);
+        assert!(view.detail.is_empty());
+        assert_eq!(view.to_string(), view.said);
     }
 
     /// D-115. The window's render slot is released on every exit path.

@@ -900,3 +900,31 @@ segment; a bad one reads `356940,119`. Thirty concatenated copies of one such
 file drift 19.3 ms; with `duration 3.966667` lines, 22 µs. Whether a segment
 rounds down depends on its filter chain — a bare `testsrc` encode of 3.966 s
 rounds up — so a fixture for this has to state the hazard, not hope for it.
+
+## 15. Joined AAC keeps time by its timestamps and loses it by its samples — measured 2026-12-25 (D-251)
+
+A scene of `n` frames at 30 fps is `1600 n` samples, and 1,600 is not a multiple
+of 1,024. FFmpeg 8.1.1's encoder writes `ceil(samples / 1024) + 1` packets for it:
+one of silence to begin with, and a last one that is partly full and is given a
+short duration. `-f concat -c copy` keeps every packet. Sixty made-up scenes with
+a beep at the start of each, 126 seconds:
+
+| read by | the sixtieth beep is late by |
+|---|---|
+| timestamps: FFmpeg re-encoding the film, AVFoundation playing it | 0 ms |
+| **Chrome playing it** | **1,700 ms, over the wrong picture** |
+| samples only: `ffmpeg -i film.mp4 -f s16le` | 1,727 ms |
+| samples only: `afconvert` | 1,687 ms |
+
+On a real film of 572 scenes the narration falls 30.69 ms further behind with
+every scene, 17.6 s by the end. With one track encoded once: 0.1 ms or less by
+every reader, and 19 ms in Chrome, which is the step its clock was read in.
+
+Reproduce: join any sixty segments, then compare
+`ffmpeg -i film.mp4 -vn -f s16le -ar 48000 out.pcm` with the narrations laid end
+to end. `ffprobe -show_entries packet=duration` lists the short packets.
+`tests/join_drift.rs` keeps a sixty-beep film honest.
+
+**The expression limit** (D-250), same build: `setpts='0+gte(N,1)*3+gte(N,2)*3+…'`
+is accepted with 98 steps and fails with `Cannot allocate memory` at 99, however
+much memory there is.

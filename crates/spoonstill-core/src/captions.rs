@@ -3,13 +3,14 @@
 //! This module owns three separable things, and keeping them separate is the
 //! point:
 //!
-//! - **[`SubtitleTheme`]** — the twenty looks an operator can choose between,
+//! - **[`SubtitleTheme`]** — the looks an operator can choose between,
 //!   each resolving to a [`ThemeStyle`] of plain numbers and colours. Every
 //!   length is a *fraction* of the output frame, never a pixel, so one theme
 //!   means the same thing at 720p and at 4K and in all three of D-070's
 //!   aspects.
-//! - **[`timed`]** and **[`cues`]** — one scene's caption text, cut into timed
-//!   pieces — and **[`srt`]**, the same pieces as a subtitle file.
+//! - **[`timed`]**, **[`cues`]** and **[`word_timed`]** — one scene's caption
+//!   text, cut into timed pieces where it reads best ([`crate::phrase`]) — and
+//!   **[`srt`]**, the same pieces as a subtitle file.
 //! - **[`SubtitleSpec`]** — what the cache key hashes, so that changing a theme
 //!   re-renders and changing nothing does not (D-043).
 //!
@@ -19,6 +20,8 @@
 //! this crate free of concrete things. The division shows up in [`ThemeStyle`]:
 //! `max_chars` is a *character budget* used to cut cues without measuring
 //! anything, and the renderer re-wraps the result properly once it has metrics.
+//! A look timed by the word is cut by what fits, and asks the renderer how wide
+//! its words are ([`Measure`]).
 //!
 //! # Where the timings come from
 //!
@@ -35,10 +38,13 @@
 //! stable, and still what [`cues`] returns.
 
 use core::fmt;
+use std::ops::Range;
 
-use crate::chapter::{ends_clause, ends_sentence, parts_after};
+use crate::chapter::{ends_clause, ends_sentence};
 use crate::geometry::OutputSpec;
 use crate::hindi;
+use crate::lettering::Area;
+use crate::phrase::{Room, Said, Script, Widths};
 use crate::speech::{Pause, Speech};
 
 /// Shortest a cue may stay on screen, in seconds.
@@ -211,6 +217,15 @@ impl Placement {
 
     /// Every placement, in the order a chooser should offer them.
     pub const ALL: [Placement; 2] = [Placement::Bottom, Placement::Top];
+
+    /// The other end of the frame.
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Placement::Bottom => Placement::Top,
+            Placement::Top => Placement::Bottom,
+        }
+    }
 }
 
 impl fmt::Display for Placement {
@@ -219,7 +234,7 @@ impl fmt::Display for Placement {
     }
 }
 
-/// The twenty caption looks.
+/// The twenty-two caption looks.
 ///
 /// They span the actual editorial decisions rather than arbitrary colours:
 /// outlined or boxed, dark or light, quiet or loud, line-timed or word-timed.
@@ -294,14 +309,27 @@ pub enum SubtitleTheme {
     /// and the plate holds the line apart from lettering in the picture
     /// (D-245).
     Lyric,
+    /// A whole phrase in quiet white, on one line or two, there before it is
+    /// said and gone once it has been read. A fine dark edge and a wide soft
+    /// shadow in place of a plate, and nothing in it lights or moves: the one
+    /// for an episode an hour long, where the picture is what is watched
+    /// (D-248).
+    Episode,
+    /// [`SubtitleTheme::Episode`]'s phrase with the word being said in a pale
+    /// gold, for reading along. No word changes size or place, so the eye may
+    /// follow the gold or read straight past it (D-248).
+    Follow,
 }
 
 impl SubtitleTheme {
     /// Every theme, in the order a chooser should offer them.
     ///
-    /// [`SubtitleTheme::Classic`] is first because it is the default.
-    pub const ALL: [SubtitleTheme; 20] = [
+    /// [`SubtitleTheme::Classic`] is first because it is the default, and the
+    /// two made for a long narrated film come next.
+    pub const ALL: [SubtitleTheme; 22] = [
         SubtitleTheme::Classic,
+        SubtitleTheme::Episode,
+        SubtitleTheme::Follow,
         SubtitleTheme::Boxed,
         SubtitleTheme::Band,
         SubtitleTheme::Card,
@@ -347,6 +375,8 @@ impl SubtitleTheme {
             SubtitleTheme::Cinematic => "cinematic",
             SubtitleTheme::System => "system",
             SubtitleTheme::Lyric => "lyric",
+            SubtitleTheme::Episode => "episode",
+            SubtitleTheme::Follow => "follow",
         }
     }
 
@@ -411,6 +441,12 @@ impl SubtitleTheme {
             SubtitleTheme::Lyric => {
                 "The whole line on a dark plate, each word turning white as it is said. Nothing moves."
             }
+            SubtitleTheme::Episode => {
+                "Whole phrases in quiet white, a fine edge and a soft shadow; keeps off writing in the picture. For long episodes."
+            }
+            SubtitleTheme::Follow => {
+                "Whole phrases that stay still while the word being said turns pale gold. Read along."
+            }
         }
     }
 
@@ -458,6 +494,7 @@ impl SubtitleTheme {
                 outline_width: 0.115,
                 shadow: Rgba::new(0, 0, 0, 150),
                 shadow_offset: 0.055,
+                shadow_spread: 0.0,
                 shadow_blur: 0.075,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -483,6 +520,7 @@ impl SubtitleTheme {
                 outline_width: 0.0,
                 shadow: Rgba::NONE,
                 shadow_offset: 0.0,
+                shadow_spread: 0.0,
                 shadow_blur: 0.0,
                 backdrop: Backdrop::Fitted,
                 backdrop_fill: Rgba::new(0, 0, 0, 172),
@@ -508,6 +546,7 @@ impl SubtitleTheme {
                 outline_width: 0.0,
                 shadow: Rgba::NONE,
                 shadow_offset: 0.0,
+                shadow_spread: 0.0,
                 shadow_blur: 0.0,
                 backdrop: Backdrop::Band,
                 backdrop_fill: Rgba::new(0, 0, 0, 205),
@@ -537,6 +576,7 @@ impl SubtitleTheme {
                 // lifts an off-white plate off a pale sky.
                 shadow: Rgba::new(0, 0, 0, 90),
                 shadow_offset: 0.10,
+                shadow_spread: 0.0,
                 shadow_blur: 0.22,
                 backdrop: Backdrop::Fitted,
                 backdrop_fill: Rgba::new(249, 247, 243, 242),
@@ -562,6 +602,7 @@ impl SubtitleTheme {
                 outline_width: 0.165,
                 shadow: Rgba::new(0, 0, 0, 130),
                 shadow_offset: 0.06,
+                shadow_spread: 0.0,
                 shadow_blur: 0.06,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -587,6 +628,7 @@ impl SubtitleTheme {
                 outline_width: 0.0,
                 shadow: Rgba::new(0, 0, 0, 170),
                 shadow_offset: 0.055,
+                shadow_spread: 0.0,
                 shadow_blur: 0.16,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -616,6 +658,7 @@ impl SubtitleTheme {
                 outline_width: 0.055,
                 shadow: Rgba::new(144, 0, 16, 200),
                 shadow_offset: 0.045,
+                shadow_spread: 0.0,
                 shadow_blur: 0.035,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -645,6 +688,7 @@ impl SubtitleTheme {
                 // Hard, not soft: a sticker's drop, not a glow.
                 shadow: Rgba::new(0, 0, 0, 210),
                 shadow_offset: 0.09,
+                shadow_spread: 0.0,
                 shadow_blur: 0.0,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -672,6 +716,7 @@ impl SubtitleTheme {
                 outline_width: 0.07,
                 shadow: Rgba::new(0, 200, 255, 255),
                 shadow_offset: 0.0,
+                shadow_spread: 0.0,
                 shadow_blur: 0.16,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -697,6 +742,7 @@ impl SubtitleTheme {
                 outline_width: 0.0,
                 shadow: Rgba::new(0, 0, 0, 110),
                 shadow_offset: 0.08,
+                shadow_spread: 0.0,
                 shadow_blur: 0.16,
                 backdrop: Backdrop::Fitted,
                 backdrop_fill: Rgba::new(255, 255, 255, 245),
@@ -726,6 +772,7 @@ impl SubtitleTheme {
                 outline_width: 0.14,
                 shadow: Rgba::new(0, 0, 0, 190),
                 shadow_offset: 0.06,
+                shadow_spread: 0.0,
                 shadow_blur: 0.06,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -756,6 +803,7 @@ impl SubtitleTheme {
                 outline_width: 0.04,
                 shadow: Rgba::new(0, 0, 0, 150),
                 shadow_offset: 0.06,
+                shadow_spread: 0.0,
                 shadow_blur: 0.09,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -783,6 +831,7 @@ impl SubtitleTheme {
                 outline_width: 0.04,
                 shadow: Rgba::new(0, 0, 0, 150),
                 shadow_offset: 0.06,
+                shadow_spread: 0.0,
                 shadow_blur: 0.09,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -810,6 +859,7 @@ impl SubtitleTheme {
                 outline_width: 0.0,
                 shadow: Rgba::new(0, 0, 0, 200),
                 shadow_offset: 0.06,
+                shadow_spread: 0.0,
                 shadow_blur: 0.06,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -835,6 +885,7 @@ impl SubtitleTheme {
                 outline_width: 0.06,
                 shadow: Rgba::new(40, 120, 255, 200),
                 shadow_offset: 0.0,
+                shadow_spread: 0.0,
                 shadow_blur: 0.18,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -860,6 +911,7 @@ impl SubtitleTheme {
                 outline_width: 0.075,
                 shadow: Rgba::new(0, 0, 0, 200),
                 shadow_offset: 0.055,
+                shadow_spread: 0.0,
                 shadow_blur: 0.06,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -885,6 +937,7 @@ impl SubtitleTheme {
                 outline_width: 0.085,
                 shadow: Rgba::new(0, 0, 0, 185),
                 shadow_offset: 0.055,
+                shadow_spread: 0.0,
                 shadow_blur: 0.07,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -910,6 +963,7 @@ impl SubtitleTheme {
                 outline_width: 0.065,
                 shadow: Rgba::new(0, 0, 0, 200),
                 shadow_offset: 0.06,
+                shadow_spread: 0.0,
                 shadow_blur: 0.08,
                 backdrop: Backdrop::None,
                 backdrop_fill: Rgba::NONE,
@@ -939,6 +993,7 @@ impl SubtitleTheme {
                 outline_width: 0.0,
                 shadow: Rgba::NONE,
                 shadow_offset: 0.0,
+                shadow_spread: 0.0,
                 shadow_blur: 0.0,
                 backdrop: Backdrop::Fitted,
                 backdrop_fill: Rgba::new(12, 13, 16, 194),
@@ -952,6 +1007,38 @@ impl SubtitleTheme {
                 max_lines: 1,
                 max_chars: 42,
             },
+            // For an hour of it (D-248). Two lines of about forty characters are
+            // the subtitler's page, and hold the whole of most sentences. The
+            // edge is less than half of classic's, enough for a letter over a
+            // line of ink; the shadow has the body to hold white letters on
+            // skin and pale cloth, and is soft enough that what it darkens is
+            // the picture behind the phrase and not a band around each letter.
+            SubtitleTheme::Episode | SubtitleTheme::Follow => ThemeStyle {
+                weight: Weight::SemiBold,
+                size: 0.050,
+                line_spacing: 1.24,
+                tracking: 0.0,
+                uppercase: false,
+                word_gap: 0.0,
+                fill: Rgba::new(255, 252, 246, 255),
+                outline: Rgba::new(0, 0, 0, 225),
+                outline_width: 0.05,
+                shadow: Rgba::new(0, 0, 0, 230),
+                shadow_offset: 0.02,
+                shadow_spread: 0.08,
+                shadow_blur: 0.14,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.070,
+                max_width: 0.86,
+                max_lines: 2,
+                max_chars: 76,
+            },
             SubtitleTheme::System => ThemeStyle {
                 weight: Weight::Tech,
                 size: 0.043,
@@ -964,6 +1051,7 @@ impl SubtitleTheme {
                 outline_width: 0.0,
                 shadow: Rgba::new(0, 190, 255, 165),
                 shadow_offset: 0.0,
+                shadow_spread: 0.0,
                 shadow_blur: 0.16,
                 backdrop: Backdrop::Fitted,
                 backdrop_fill: Rgba::new(6, 22, 48, 218),
@@ -977,6 +1065,166 @@ impl SubtitleTheme {
                 max_lines: 2,
                 max_chars: 46,
             },
+        }
+    }
+
+    /// How large the look's type is on a frame, and how long its lines may be.
+    ///
+    /// The style's own numbers, but for a look timed by the word on a frame too
+    /// narrow for them (D-248). Type is a share of the frame's *height*, which
+    /// is what makes a Short's captions large — and `karaoke` at its full size
+    /// had room for seven letters across one, so every cue was drawn smaller,
+    /// each by its own amount. There the type is as large as leaves a line room
+    /// for a few words, the same for every cue.
+    ///
+    /// And a phrase to be read keeps to a column, however wide the frame: past
+    /// about forty-five letters the eye has to travel to read a line, and the
+    /// picture is what it leaves.
+    #[must_use]
+    pub fn on_frame(self, output: OutputSpec) -> TypeOnFrame {
+        /// A line of a few words at a time holds this many ems at least: about
+        /// thirteen capitals, or seventeen small letters.
+        const GLANCED_EMS: f64 = 9.0;
+        /// And of a phrase, about twenty-six letters…
+        const READ_EMS: f64 = 14.0;
+        /// …and about forty-four at most.
+        const COLUMN_EMS: f64 = 23.0;
+
+        let style = self.style();
+        let own = (style.size * f64::from(output.height())).max(8.0);
+        let line = style.max_width * f64::from(output.width());
+        match self.highlight() {
+            None => TypeOnFrame { size: own, line },
+            Some(look) if look.is_phrase() => {
+                let size = own.min(line / READ_EMS);
+                TypeOnFrame {
+                    size,
+                    line: line.min(size * COLUMN_EMS),
+                }
+            }
+            Some(_) => TypeOnFrame {
+                size: own.min(line / GLANCED_EMS),
+                line,
+            },
+        }
+    }
+
+    /// Where on a frame the letters of a caption of this look are at its
+    /// largest: every line it may have, each as long as it may be, from the top
+    /// of a *d* to the foot of a *g*.
+    ///
+    /// Only marks over and under a letter, an accent or a Hindi vowel, reach
+    /// further: up to a fifth of the type size, which is not worth moving every
+    /// caption for.
+    #[must_use]
+    pub fn area(self, placement: Placement, output: OutputSpec) -> Area {
+        /// How far a line of Inter reaches above its baseline and below it, and
+        /// how high its tallest letter is, in type sizes.
+        const ASCENT: f64 = 0.97;
+        const DESCENT: f64 = 0.24;
+        const TALLEST: f64 = 0.76;
+
+        let style = self.style();
+        let TypeOnFrame { size, line } = self.on_frame(output);
+        let (width, height) = (f64::from(output.width()), f64::from(output.height()));
+        let em = size / height;
+        let last = f64::from(style.max_lines - 1) * style.line_spacing;
+        let (top, bottom) = match placement {
+            Placement::Bottom => {
+                let bottom = 1.0 - style.margin;
+                (bottom - (last + TALLEST + DESCENT) * em, bottom)
+            }
+            Placement::Top => (
+                style.margin + (ASCENT - TALLEST) * em,
+                style.margin + (last + ASCENT + DESCENT) * em,
+            ),
+        };
+        Area {
+            left: 0.5 - line / width / 2.0,
+            top,
+            right: 0.5 + line / width / 2.0,
+            bottom,
+        }
+    }
+
+    /// Whether the look keeps clear of writing in the picture (D-248). The two
+    /// made for a whole episode do; every other stays where it was put, as it
+    /// always has.
+    #[must_use]
+    pub const fn steps_aside(self) -> bool {
+        matches!(self, SubtitleTheme::Episode | SubtitleTheme::Follow)
+    }
+
+    /// Where a scene's captions go, given the writing in its picture (D-248):
+    /// an end of the frame, and how far in from there, as a share of the
+    /// frame's height.
+    ///
+    /// The end that was chosen, and no further in, unless this look [steps
+    /// aside] and the captions would lie over a sign or a status window. Then
+    /// they go just clear of it, as a subtitler has them above a name in the
+    /// lower third: that is where the eye already was, and the other half of a
+    /// panel is where its faces are. Only when that would take them to the
+    /// middle of the picture do they go to the other end, and only when there is
+    /// nothing to read there either. A whole scene's captions move, never one of
+    /// them, and the cut hides it.
+    ///
+    /// Writing much smaller than the captions is not stepped aside for: it was
+    /// drawn to be seen, not read.
+    ///
+    /// [steps aside]: SubtitleTheme::steps_aside
+    #[must_use]
+    pub fn clear_of(
+        self,
+        writing: &[Area],
+        chosen: Placement,
+        output: OutputSpec,
+    ) -> (Placement, f64) {
+        /// The least letters that are stepped aside for, and what is left
+        /// between them and the captions, in the captions' own type size.
+        const LEGIBLE: f64 = 0.4;
+        const CLEAR: f64 = 0.7;
+        /// As far in as captions go from their own edge.
+        const FARTHEST: f64 = 0.45;
+
+        if !self.steps_aside() {
+            return (chosen, 0.0);
+        }
+        let em = self.on_frame(output).size / f64::from(output.height());
+        let writing: Vec<Area> = writing
+            .iter()
+            .filter(|row| row.bottom - row.top >= LEGIBLE * em)
+            .copied()
+            .collect();
+        // How far in from the chosen edge a thing begins, and ends.
+        let from_the_edge = |area: &Area| match chosen {
+            Placement::Bottom => (1.0 - area.bottom, 1.0 - area.top),
+            Placement::Top => (area.top, area.bottom),
+        };
+        let own = self.area(chosen, output);
+        let (begins, ends) = from_the_edge(&own);
+        let mut signs: Vec<(f64, f64)> = writing
+            .iter()
+            .filter(|row| row.left < own.right && own.left < row.right)
+            .map(from_the_edge)
+            .collect();
+        signs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Outwards from the edge, past each it would touch. Captions that move
+        // are not put between two lines of one sign either.
+        let (tall, clear) = (ends - begins, CLEAR * em);
+        let mut at = begins;
+        for (from, to) in signs {
+            let above = if at > begins { clear } else { 0.0 };
+            if from < at + tall + above && at < to {
+                at = to + clear;
+            }
+        }
+        let other = self.area(chosen.other(), output);
+        if at + tall <= FARTHEST {
+            (chosen, at - begins)
+        } else if writing.iter().any(|row| other.touches(row)) {
+            (chosen, 0.0)
+        } else {
+            (chosen.other(), 0.0)
         }
     }
 
@@ -994,92 +1242,57 @@ impl SubtitleTheme {
                 pop_seconds: 0.12,
                 pop_from: 0.78,
                 bounce: true,
-                reveal: false,
-                boxed: None,
-                ahead: None,
+                ..Highlight::PLAIN
             }),
             // Recap Forge's `clean_pop_scale`: 115% down to 100% in 0.12 s,
             // eased out, no bounce — a word that lands rather than springs.
             SubtitleTheme::Pop => Some(Highlight {
                 fill: Rgba::new(255, 214, 10, 255),
-                grow: 1.0,
                 words: 3,
                 chars: 14,
-                capitals: false,
                 pop_seconds: 0.12,
                 pop_from: 1.15,
-                bounce: false,
-                reveal: false,
-                boxed: None,
-                ahead: None,
+                ..Highlight::PLAIN
             }),
             SubtitleTheme::Reveal => Some(Highlight {
                 fill: Rgba::new(255, 214, 10, 255),
-                grow: 1.0,
                 words: 12,
                 chars: 40,
-                capitals: false,
                 pop_seconds: 0.12,
                 pop_from: 1.15,
-                bounce: false,
                 reveal: true,
-                boxed: None,
-                ahead: None,
+                ..Highlight::PLAIN
             }),
             SubtitleTheme::WordBox => Some(Highlight {
-                fill: Rgba::new(255, 255, 255, 255),
-                grow: 1.0,
                 words: 4,
                 chars: 24,
                 capitals: true,
                 pop_seconds: 0.12,
                 pop_from: 0.78,
                 bounce: true,
-                reveal: false,
                 boxed: Some(Rgba::new(124, 58, 237, 255)),
-                ahead: None,
+                ..Highlight::PLAIN
             }),
             SubtitleTheme::Lyric => Some(Highlight {
-                fill: Rgba::new(255, 255, 255, 255),
-                grow: 1.0,
                 words: 9,
                 chars: 42,
-                capitals: false,
-                pop_seconds: 0.0,
-                pop_from: 1.0,
-                bounce: false,
-                reveal: false,
-                boxed: None,
                 ahead: Some(Rgba::new(158, 162, 170, 255)),
+                ..Highlight::PLAIN
             }),
             // Timed by the word for where its lines break and when they show,
             // and lighting none: the line is one colour, as Recap Forge's
             // "normal" clean mode draws it, and it does not pop.
             SubtitleTheme::StoryGlow => Some(Highlight {
-                fill: Rgba::new(255, 255, 255, 255),
-                grow: 1.0,
-                words: 6,
-                chars: 32,
                 capitals: true,
-                pop_seconds: 0.0,
-                pop_from: 1.0,
-                bounce: false,
-                reveal: false,
-                boxed: None,
-                ahead: None,
+                ..Highlight::PLAIN
             }),
             SubtitleTheme::Storybook => Some(Highlight {
                 fill: Rgba::new(255, 214, 10, 255),
                 grow: 1.06,
-                words: 6,
                 chars: 34,
-                capitals: false,
                 pop_seconds: 0.10,
                 pop_from: 1.08,
-                bounce: false,
-                reveal: false,
-                boxed: None,
-                ahead: None,
+                ..Highlight::PLAIN
             }),
             SubtitleTheme::Cinematic => Some(Highlight {
                 fill: Rgba::new(255, 62, 62, 255),
@@ -1089,14 +1302,36 @@ impl SubtitleTheme {
                 capitals: true,
                 pop_seconds: 0.10,
                 pop_from: 1.10,
-                bounce: false,
-                reveal: false,
-                boxed: None,
-                ahead: None,
+                ..Highlight::PLAIN
+            }),
+            // The two for a whole episode (D-248). Timed by the word so that a
+            // line is up when its first word is said, and lighting none.
+            SubtitleTheme::Episode => Some(Highlight {
+                fill: SubtitleTheme::Episode.style().fill,
+                words: 18,
+                chars: 76,
+                lines: 2,
+                ..Highlight::PLAIN
+            }),
+            SubtitleTheme::Follow => Some(Highlight {
+                fill: Rgba::new(255, 211, 122, 255),
+                words: 18,
+                chars: 76,
+                lines: 2,
+                ..Highlight::PLAIN
             }),
             _ => None,
         }
     }
+}
+
+/// A look's type on a frame, in pixels ([`SubtitleTheme::on_frame`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TypeOnFrame {
+    /// The type size.
+    pub size: f64,
+    /// The longest a line may be.
+    pub line: f64,
 }
 
 /// How a word-timed theme draws the word being said (D-220).
@@ -1109,7 +1344,8 @@ impl SubtitleTheme {
 pub struct Highlight {
     /// The colour of the word being said.
     pub fill: Rgba,
-    /// How much bigger the word being said is drawn than its neighbours.
+    /// How much bigger the word being said is drawn than its neighbours, where
+    /// there is room for it ([`Highlight::room_to_grow`]).
     pub grow: f64,
     /// Most words in one cue.
     pub words: usize,
@@ -1134,6 +1370,52 @@ pub struct Highlight {
     /// its first word and lights as it is read (D-245). `None` draws them like
     /// the rest.
     pub ahead: Option<Rgba>,
+    /// Most lines a cue is drawn on. A look of one line draws a cue too wide
+    /// for the frame smaller; a look of two never needs to (D-248).
+    pub lines: usize,
+}
+
+impl Highlight {
+    /// Words of one colour, one line of them, at one size: what each look below
+    /// says it does differently.
+    const PLAIN: Highlight = Highlight {
+        fill: Rgba::new(255, 255, 255, 255),
+        grow: 1.0,
+        words: 6,
+        chars: 32,
+        capitals: false,
+        pop_seconds: 0.0,
+        pop_from: 1.0,
+        bounce: false,
+        reveal: false,
+        boxed: None,
+        ahead: None,
+        lines: 1,
+    };
+
+    /// Whether a cue is a whole phrase to be read, on one line or two, rather
+    /// than a few words to be glanced at (D-248).
+    ///
+    /// Such a cue is drawn as it was written, quotation marks and full stop
+    /// too, and is up before its first word is said and for a moment after its
+    /// last, the way a subtitle in a film is.
+    #[must_use]
+    pub const fn is_phrase(&self) -> bool {
+        self.lines > 1
+    }
+
+    /// What is added to every gap between two words so that the one being said
+    /// may grow into it, as a share of the type size (D-248).
+    ///
+    /// The word used to push its neighbours aside: the line was laid out again
+    /// for every word that lit, and each time all of it moved. Now every word
+    /// has a place, and the one being said grows about the middle of its own by
+    /// no more than this on either side — so a short word grows by all of
+    /// [`Highlight::grow`] and a long one by less, and none of them moves.
+    #[must_use]
+    pub fn room_to_grow(&self) -> f64 {
+        ((self.grow - 1.0) * 1.5).clamp(0.0, 0.15)
+    }
 }
 
 impl Highlight {
@@ -1147,33 +1429,6 @@ impl Highlight {
             || self.reveal
             || self.boxed.is_some()
             || self.ahead.is_some()
-    }
-
-    /// The same look with its lines cut to what the frame is wide enough for
-    /// (D-245).
-    ///
-    /// The two looks that show a line whole hold about forty characters, which
-    /// is one line of a 16:9 frame. A Short is a third as wide for its height,
-    /// and the line was shrunk to fit it: about four tenths of the size, on
-    /// the screen that is watched on a phone. It is cut into more lines
-    /// instead, and shrunk by a fifth at most. The looks that show two or
-    /// three words at a time already fit and are left alone.
-    #[must_use]
-    pub fn on_frame(self, style: &ThemeStyle, output: OutputSpec) -> Self {
-        /// A character's average width against the type size, for the bundled
-        /// faces at these weights.
-        const WIDE: f64 = 0.56;
-        if !self.reveal && self.ahead.is_none() {
-            return self;
-        }
-        let line = f64::from(output.width()) * style.max_width;
-        let letter = f64::from(output.height()) * style.size * WIDE;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let fits = (line / letter * 1.25) as usize;
-        Highlight {
-            chars: self.chars.min(fits.max(12)),
-            ..self
-        }
     }
 
     /// The size of a cue `age` seconds after it appeared: from
@@ -1255,6 +1510,10 @@ pub struct ThemeStyle {
     pub shadow: Rgba,
     /// How far the shadow falls, down and right, as a fraction of type size.
     pub shadow_offset: f64,
+    /// How much wider than its letters the shadow is before it is softened, as
+    /// a fraction of type size. A shadow only as wide as a thin stroke is mostly
+    /// gone once it is blurred (D-248).
+    pub shadow_spread: f64,
     /// How soft it is, as a fraction of type size. `0.0` is a hard shadow.
     pub shadow_blur: f64,
     /// What sits behind the words.
@@ -1300,6 +1559,11 @@ pub struct Cue {
     /// ([`SubtitleTheme::highlight`]); empty for every other theme, whose cues
     /// are shown whole (D-220).
     pub words: Vec<SpokenWord>,
+    /// The words that begin a line after the first, counted as [`Script`]
+    /// counts them, where the lines were chosen for how they read (D-248).
+    /// Empty for a cue of one line, and for one the renderer's own even wrap
+    /// already breaks in the best place.
+    pub breaks: Vec<usize>,
 }
 
 impl Cue {
@@ -1307,6 +1571,21 @@ impl Cue {
     #[must_use]
     pub fn duration(&self) -> f64 {
         (self.end - self.start).max(0.0)
+    }
+
+    /// The lines [`Cue::breaks`] says it is drawn on, first to last.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let script = Script::new(&self.text);
+        let ends = self.breaks.iter().copied().chain([script.len()]);
+        let mut from = 0;
+        ends.map(|end| {
+            let end = end.clamp(from, script.len());
+            let line = script.said(from..end).to_owned();
+            from = end;
+            line
+        })
+        .collect()
     }
 }
 
@@ -1353,16 +1632,15 @@ pub fn cues(text: &str, seconds: f64, budget: usize) -> Vec<Cue> {
 /// positive — a caption with nowhere to go is not an error, it is nothing.
 #[must_use]
 pub fn timed(text: &str, seconds: f64, budget: usize, speech: Option<&Speech>) -> Timed {
-    let words = normalize(text);
-    if words.is_empty() || !seconds.is_finite() || seconds <= 0.0 {
+    let script = Script::new(text);
+    if script.is_empty() || !seconds.is_finite() || seconds <= 0.0 {
         return Timed {
             cues: Vec::new(),
             on_pauses: 0,
         };
     }
 
-    let pieces = cut(&words, seconds, budget);
-    let lengths: Vec<usize> = pieces.iter().map(|p| p.chars().count().max(1)).collect();
+    let pieces = cut(&script, seconds, budget);
 
     // One cue has no change to place, so there is nothing to listen for — and
     // its window is computed exactly as it always was, so a scene whose
@@ -1371,42 +1649,30 @@ pub fn timed(text: &str, seconds: f64, budget: usize, speech: Option<&Speech>) -
         Some(speech) if pieces.len() > 1 => {
             // Where each word ends, as a share of what there is to say, so a
             // mark and the end of a piece are measured on one ruler.
-            let total = words.chars().map(spoken_weight).sum::<usize>().max(1);
-            let mut so_far = 0usize;
-            let said_by: Vec<f64> = words
-                .split(' ')
-                .enumerate()
-                .map(|(index, word)| {
-                    so_far +=
-                        word.chars().map(spoken_weight).sum::<usize>() + usize::from(index > 0);
-                    #[allow(clippy::cast_precision_loss)]
-                    let share = so_far as f64 / total as f64;
-                    share
-                })
-                .collect();
-            let marks = marks_of(&words, &said_by);
-            let mut count = 0usize;
-            let ends: Vec<usize> = pieces
-                .iter()
-                .map(|piece| {
-                    count += piece.split(' ').count();
-                    count
-                })
-                .collect();
+            let said_by = said_by(&script);
+            let marks = marks_of(&script, &said_by);
+            let ends: Vec<usize> = pieces.iter().map(|piece| piece.end).collect();
             let shares: Vec<f64> = ends.iter().map(|end| said_by[end - 1]).collect();
             edges_on_pauses(&ends, &shares, &marks, seconds, speech)
         }
-        _ => (edges_by_share(&lengths, seconds), 0),
+        _ => {
+            let lengths: Vec<usize> = pieces
+                .iter()
+                .map(|piece| script.said(piece.clone()).chars().count().max(1))
+                .collect();
+            (edges_by_share(&lengths, seconds), 0)
+        }
     };
 
     let cues = pieces
         .into_iter()
         .zip(edges.windows(2))
-        .map(|(text, window)| Cue {
-            text,
+        .map(|(piece, window)| Cue {
+            text: script.said(piece).to_owned(),
             start: window[0],
             end: window[1],
             words: Vec::new(),
+            breaks: Vec::new(),
         })
         .collect();
     Timed { cues, on_pauses }
@@ -1416,8 +1682,35 @@ pub fn timed(text: &str, seconds: f64, budget: usize, speech: Option<&Speech>) -
 /// in seconds — Recap Forge's, so a line is not snatched away mid-syllable.
 pub const LAST_WORD_HOLD: f64 = 0.15;
 
+/// How long a whole phrase stays after its last word where the narration goes
+/// on without words: long enough to finish reading it.
+const PHRASE_HOLD_SECONDS: f64 = 0.5;
+
+/// A phrase stays up through a silence at the end of its narration this long,
+/// rather than go a moment before the picture does.
+const PHRASE_TAIL_SECONDS: f64 = 1.0;
+
+/// And is up from a narration's first frame when its first word comes this
+/// soon, rather than arrive a moment after the picture did.
+const PHRASE_HEAD_SECONDS: f64 = 0.4;
+
+/// How wide a look's words come out on the frame they will be drawn on, where
+/// the widest line the look allows is 1 (D-248).
+///
+/// The renderer's to answer, because it has the letters: this crate holds no
+/// fonts. A line is cut by what fits, and thirty-two characters is a poor
+/// guess at that — *"William"* and *"Illicit"* are one length and half as wide
+/// again — which a look used to make up for by drawing a cue that came out too
+/// wide smaller than the one before it.
+pub trait Measure {
+    /// One word, as it is drawn.
+    fn word(&self, word: &str) -> f64;
+    /// The gap between two words.
+    fn space(&self) -> f64;
+}
+
 /// Cut one scene's caption into cues timed by the word, for a theme that
-/// lights the word being said (D-220).
+/// lights the word being said (D-220) or shows a phrase as it is said (D-248).
 ///
 /// `heard` is when each word is said, from listening to the narration: one
 /// [`SpokenWord`] per whitespace-separated word, in order. Without it — the
@@ -1425,32 +1718,37 @@ pub const LAST_WORD_HOLD: f64 = 0.15;
 /// word is placed by [`estimate_words`], which is good to about a tenth of a
 /// second where hearing is good to about four hundredths (D-220).
 ///
-/// A cue is at most [`Highlight::words`] words, cut at punctuation the way
-/// Recap Forge cuts them ([`word_groups`]). It is on from its first word until
-/// the next cue's first word, so cues tile the speaking; the last one goes
-/// [`LAST_WORD_HOLD`] after its last word, or when the narration ends.
+/// A cue is as much as the look shows at once, on as many lines as it has, as
+/// `measure` finds them to be on the frame, parted where the narration parts:
+/// at its punctuation, between its phrases, and where the voice stops
+/// ([`Script::cut`]). It is on from its first word until the next cue's first
+/// word, so cues tile the speaking; the last one goes [`LAST_WORD_HOLD`] after
+/// its last word, or when the narration ends.
+///
+/// **A whole phrase** ([`Highlight::is_phrase`]) is up [`LEAD_SECONDS`] before
+/// its first word, as every other caption is, and stays a moment longer after
+/// the last: it is read, and reading does not stop when the voice does.
 #[must_use]
 pub fn word_timed(
     text: &str,
     seconds: f64,
     highlight: &Highlight,
+    measure: &dyn Measure,
     heard: Option<&[SpokenWord]>,
     speech: Option<&Speech>,
 ) -> Timed {
-    let words = normalize(text);
-    if words.is_empty() || !seconds.is_finite() || seconds <= 0.0 {
+    let script = Script::new(text);
+    if script.is_empty() || !seconds.is_finite() || seconds <= 0.0 {
         return Timed {
             cues: Vec::new(),
             on_pauses: 0,
         };
     }
-    let tokens: Vec<&str> = words.split(' ').collect();
     let (mut times, counted) = match heard {
-        Some(heard) if heard.len() == tokens.len() => (
-            heard.iter().map(|word| (word.start, word.end)).collect(),
-            heard.len(),
-        ),
-        _ => estimate_words(&words, seconds, speech),
+        Some(heard) if heard.len() == script.tokens() => {
+            (each_part(&script, heard, speech), heard.len())
+        }
+        _ => estimate_words(&script, seconds, speech),
     };
     // Inside the narration, and never backwards: a recognizer can put two
     // words on one instant, and a cue must not start before the one it follows.
@@ -1470,32 +1768,156 @@ pub fn word_timed(
         floor = start;
     }
 
-    let groups = word_groups(&tokens, highlight.words, highlight.chars);
-    let mut cues = Vec::with_capacity(groups.len());
-    for (index, group) in groups.iter().enumerate() {
-        let start = times[group.start].0;
-        let end = match groups.get(index + 1) {
-            Some(next) => times[next.start].0,
-            None => (times[group.end - 1].1 + LAST_WORD_HOLD).min(seconds),
-        };
-        cues.push(Cue {
-            text: tokens[group.clone()].join(" "),
-            start,
-            end: end.max(start),
-            words: group
+    let phrase = highlight.is_phrase();
+    let lead = if phrase { LEAD_SECONDS } else { 0.0 };
+    let begins: Vec<f64> = times
+        .iter()
+        .enumerate()
+        .map(|(at, time)| {
+            if phrase && at == 0 && time.0 <= PHRASE_HEAD_SECONDS {
+                0.0
+            } else {
+                (time.0 - lead).max(0.0)
+            }
+        })
+        .collect();
+    let last = times[times.len() - 1].1;
+    let over = if phrase && seconds - last <= PHRASE_TAIL_SECONDS {
+        seconds
+    } else if phrase {
+        last + PHRASE_HOLD_SECONDS
+    } else {
+        (last + LAST_WORD_HOLD).min(seconds)
+    };
+    let gone: Vec<f64> = begins[1..].iter().copied().chain([over]).collect();
+
+    let widths = Widths::new(&script, measure.space(), |word| measure.word(word));
+    let pieces = script.cut(
+        &Room {
+            words: highlight.words,
+            chars: highlight.chars,
+            over: LAST_WORD_OVER,
+            lines: Some((highlight.lines, &widths)),
+            least: MIN_CUE_SECONDS,
+            strict: false,
+        },
+        &Said {
+            begins: &begins,
+            gone: &gone,
+            pauses: &stops_after(&times, speech),
+        },
+    );
+    let cues = pieces
+        .into_iter()
+        .map(|piece| Cue {
+            text: script.said(piece.clone()).to_owned(),
+            start: begins[piece.start],
+            end: gone[piece.end - 1].max(begins[piece.start]),
+            words: piece
                 .clone()
                 .map(|at| SpokenWord {
-                    text: tokens[at].to_owned(),
+                    text: script.word(at).to_owned(),
                     start: times[at].0,
                     end: times[at].1,
                 })
                 .collect(),
-        });
-    }
+            breaks: script
+                .set(piece, highlight.lines, &widths)
+                .map_or_else(Vec::new, |set| set.breaks),
+        })
+        .collect();
     Timed {
         cues,
         on_pauses: counted,
     }
+}
+
+/// How many characters over a look's own a cue may run to end where its
+/// sentence does, rather than leave the last word alone on the next.
+const LAST_WORD_OVER: usize = 4;
+
+/// The time of every word of a script, given the time of each word that was
+/// heard: the two that a dash joins were heard as one, and share its time — at
+/// the voice's own pause, where it made one between them.
+fn each_part(script: &Script, heard: &[SpokenWord], speech: Option<&Speech>) -> Vec<(f64, f64)> {
+    let mut times = Vec::with_capacity(script.len());
+    while times.len() < script.len() {
+        let first = times.len();
+        let token = script.token(first);
+        let parts: Vec<usize> = (first..script.len())
+            .take_while(|&at| script.token(at) == token)
+            .map(|at| script.word(at).chars().map(spoken_weight).sum())
+            .collect();
+        let whole = &heard[token];
+        let total = parts.iter().sum::<usize>().max(1);
+        let (mut from, mut said) = (whole.start, 0);
+        for part in &parts[..parts.len() - 1] {
+            said += part;
+            #[allow(clippy::cast_precision_loss)]
+            let at = whole.start + (whole.end - whole.start) * said as f64 / total as f64;
+            let off = |pause: &Pause| (pause.middle() - at).abs();
+            let pause = speech.and_then(|speech| {
+                speech
+                    .pauses
+                    .iter()
+                    .filter(|pause| pause.start > from && pause.end < whole.end)
+                    .filter(|pause| off(pause) <= REACH_SECONDS)
+                    .min_by(|a, b| off(a).total_cmp(&off(b)))
+            });
+            let (stops, resumes) = pause.map_or((at, at), |pause| (pause.start, pause.end));
+            times.push((from, stops));
+            from = resumes;
+        }
+        times.push((from, whole.end));
+    }
+    times
+}
+
+/// How long the voice stops after each word.
+///
+/// A recognizer says when a word begins and is vague about when it is over —
+/// its end is usually the next one's beginning, breath and all — so where
+/// somebody listened, a stop is a pause in the sound, given to the word whose
+/// neighbour begins as it ends.
+fn stops_after(times: &[(f64, f64)], speech: Option<&Speech>) -> Vec<f64> {
+    let mut stops: Vec<f64> = times
+        .windows(2)
+        .map(|pair| (pair[1].0 - pair[0].1).max(0.0))
+        .collect();
+    stops.push(0.0);
+    for pause in speech.map_or(&[][..], |speech| &speech.pauses) {
+        let off = |at: &usize| (times[*at].0 - pause.end).abs();
+        let next = times.partition_point(|time| time.0 < pause.end);
+        let resumes = [next.wrapping_sub(1), next]
+            .into_iter()
+            .filter(|at| (1..times.len()).contains(at))
+            .min_by(|a, b| off(a).total_cmp(&off(b)))
+            .filter(|at| off(at) <= REACH_SECONDS);
+        if let Some(at) = resumes {
+            stops[at - 1] = stops[at - 1].max(pause.seconds());
+        }
+    }
+    stops
+}
+
+/// How much of a line has been said once each word has, as a share of its
+/// characters ([`spoken_weight`]).
+#[allow(clippy::cast_precision_loss)]
+fn said_by(script: &Script) -> Vec<f64> {
+    let total = script
+        .text()
+        .chars()
+        .map(spoken_weight)
+        .sum::<usize>()
+        .max(1);
+    let mut so_far = 0usize;
+    (0..script.len())
+        .map(|at| {
+            so_far += script.word(at).chars().map(spoken_weight).sum::<usize>()
+                + usize::from(at > 0 && !script.is_joined(at));
+            so_far as f64 / total as f64
+        })
+        .collect()
 }
 
 /// When each word is said, from nothing but the words and the pauses: each
@@ -1509,21 +1931,11 @@ pub fn word_timed(
 /// to, which is why [`word_timed`] prefers to be told.
 #[must_use]
 pub fn estimate_words(
-    words: &str,
+    script: &Script,
     seconds: f64,
     speech: Option<&Speech>,
 ) -> (Vec<(f64, f64)>, usize) {
-    let total = words.chars().map(spoken_weight).sum::<usize>().max(1);
-    let mut so_far = 0usize;
-    #[allow(clippy::cast_precision_loss)]
-    let said_by: Vec<f64> = words
-        .split(' ')
-        .enumerate()
-        .map(|(index, word)| {
-            so_far += word.chars().map(spoken_weight).sum::<usize>() + usize::from(index > 0);
-            so_far as f64 / total as f64
-        })
-        .collect();
+    let said_by = said_by(script);
     let begun = |index: usize| if index == 0 { 0.0 } else { said_by[index - 1] };
 
     let Some(speech) = speech else {
@@ -1532,7 +1944,7 @@ pub fn estimate_words(
             .collect();
         return (times, 0);
     };
-    let marks = marks_of(words, &said_by);
+    let marks = marks_of(script, &said_by);
     let pauses = usable_pauses(speech, seconds);
     #[allow(clippy::cast_precision_loss)]
     let reach = REACH_SECONDS
@@ -1550,220 +1962,123 @@ pub fn estimate_words(
     (times, at_marks.iter().flatten().count())
 }
 
-/// Words a cue should not end on: the next word belongs with them.
-const WEAK_ENDS: [&str; 28] = [
-    "a", "an", "the", "of", "to", "in", "at", "on", "and", "or", "but", "with", "for", "his",
-    "her", "their", "my", "your", "its", "from", "into", "as", "by", "that", "than", "was", "is",
-    "be",
-];
-
-/// Cut words into word-timed cues: Recap Forge's `group_tokens`, rule for
-/// rule (D-220).
-///
-/// At most `most` words or `chars` characters a cue — except that a word
-/// ending a sentence may join a full cue as one more word, four characters
-/// over, rather than stand alone. A comma or a full stop ends a cue of two
-/// words or more; a full stop ends even a cue of one. A cue that would end on
-/// "the" or "of" leaves that word to the next. A last cue of one word joins
-/// the one before it when it fits and that one does not end a sentence.
-#[must_use]
-pub fn word_groups(tokens: &[&str], most: usize, chars: usize) -> Vec<std::ops::Range<usize>> {
-    let most = most.max(1);
-    let width = |range: std::ops::Range<usize>| -> usize {
-        tokens[range.clone()]
-            .iter()
-            .map(|word| word.chars().count())
-            .sum::<usize>()
-            + range.len().saturating_sub(1)
-    };
-    let bare = |word: &str| -> String {
-        word.chars()
-            .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '\'' || *c == '-')
-            .collect::<String>()
-            .to_lowercase()
-    };
-    // Recap Forge's own tests, not [`ends_sentence`]'s: theirs ends a
-    // sentence on "A." where ours, built for "J. R. Tolkien", does not — and
-    // on the author's 280 captions that one rule was the only difference.
-    let last_mark = |word: &str| -> Option<char> {
-        let bare = word.strip_suffix(['"', '\'']).unwrap_or(word);
-        bare.chars().last()
-    };
-    let stops = |word: &str| matches!(last_mark(word), Some('.' | '!' | '?' | '…' | '।' | '॥'));
-    let pauses = |word: &str| stops(word) || matches!(last_mark(word), Some(',' | ';' | ':'));
-    let mut groups = Vec::new();
-    let mut from = 0usize;
-    for (index, word) in tokens.iter().enumerate() {
-        let held = index - from;
-        if held > 0 {
-            let with = width(from..index + 1);
-            let one_more = stops(word) && held < most + 1 && with <= chars + 4;
-            if (held >= most || with > chars) && !one_more {
-                let carry = held > 2 && WEAK_ENDS.contains(&bare(tokens[index - 1]).as_str());
-                // Hindi's small words lean both ways — *"मकान की खिड़की"* — so
-                // the cue ends at the last place that parts neither pair, two
-                // words in at the soonest (D-236).
-                let whole = (from + 2..=index)
-                    .rev()
-                    .find(|&at| !hindi::leads(tokens[at - 1]) && !hindi::leans(tokens[at]));
-                let cut = if carry {
-                    index - 1
-                } else {
-                    whole.unwrap_or(index)
-                };
-                groups.push(from..cut);
-                from = cut;
-            }
-        }
-        if pauses(word) && (index + 1 - from >= 2 || stops(word)) {
-            groups.push(from..index + 1);
-            from = index + 1;
-        }
-    }
-    if from < tokens.len() {
-        groups.push(from..tokens.len());
-    }
-    if let [.., before, last] = groups.as_slice()
-        && last.len() == 1
-        && width(before.start..last.end) <= chars + 4
-        && !stops(tokens[before.end - 1])
-    {
-        let joined = before.start..last.end;
-        groups.truncate(groups.len() - 2);
-        groups.push(joined);
-    }
-    groups
+/// A word of a cue as it is drawn, and where it goes after the one before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawnWord {
+    /// The letters and marks on screen.
+    pub text: String,
+    /// What is between it and the word before.
+    pub after: After,
 }
 
-/// The words of a word-timed cue as they are drawn: in capitals when the
-/// theme says so, without quotation marks around them, and without the
-/// comma or full stop after the last — marks a viewer does not need to read
-/// along. A word that is nothing but such marks is drawn as written, so the
-/// words drawn are always the words timed, one for one.
+/// What is between a drawn word and the one before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    /// A space, or nothing at all before it on the line.
+    Space,
+    /// A dash, which holds them together: no space.
+    Dash,
+    /// The end of the line above.
+    Line,
+}
+
+/// The words of a cue as they are drawn, one for one the words that are timed.
+///
+/// A whole phrase is drawn as it was written. A few words at a time are drawn
+/// in capitals when the theme says so, without quotation marks around them,
+/// and without the comma or full stop after the last — marks a viewer does not
+/// need to read along. A word that is nothing but such marks is drawn as
+/// written, so there is always a word where one is timed.
 #[must_use]
-pub fn drawn_words(words: &[&str], highlight: &Highlight) -> Vec<String> {
-    let last = words.len().saturating_sub(1);
-    words
-        .iter()
-        .enumerate()
-        .map(|(index, word)| {
-            let mut shown = word.trim_matches(['"', '\u{201c}', '\u{201d}']);
-            if index == last {
-                shown = shown.trim_end_matches(['.', ',', ';', ':']);
+pub fn drawn_words(cue: &Cue, highlight: &Highlight) -> Vec<DrawnWord> {
+    let script = Script::new(&cue.text);
+    let last = script.len().saturating_sub(1);
+    (0..script.len())
+        .map(|at| {
+            let word = script.word(at);
+            let mut shown = word;
+            if !highlight.is_phrase() {
+                shown = shown.trim_matches(['"', '\u{201c}', '\u{201d}']);
+                if at == last {
+                    shown = shown.trim_end_matches(['.', ',', ';', ':']);
+                }
+                if shown.is_empty() {
+                    shown = word;
+                }
             }
-            let shown = if shown.is_empty() { *word } else { shown };
-            if highlight.capitals {
-                shown.to_uppercase()
-            } else {
-                shown.to_owned()
+            DrawnWord {
+                text: if highlight.capitals {
+                    shown.to_uppercase()
+                } else {
+                    shown.to_owned()
+                },
+                after: if cue.breaks.contains(&at) {
+                    After::Line
+                } else if script.is_joined(at) {
+                    After::Dash
+                } else {
+                    After::Space
+                },
             }
         })
         .collect()
 }
 
-/// Collapse every run of whitespace to one space and trim the ends.
-///
-/// A script is a text file an operator typed, so it arrives with hard wraps,
-/// tabs, and the occasional non-breaking space. None of that is layout — the
-/// renderer wraps to the frame, and a line break the operator happened to type
-/// at column 72 would otherwise become a line break on screen.
-fn normalize(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Cut the words into the pieces that will each be one cue (D-214).
+/// Cut the words into the pieces that will each be one cue (D-214, D-248).
 ///
 /// **A sentence at a time.** A voice stops at a full stop and breathes at a
 /// comma, so those are where a cue can change without anybody noticing — and
-/// they are the only places [`edges_on_pauses`] can hear. The cut this
-/// replaced packed words up to the budget and broke wherever the next word did
-/// not fit, which is a rule about the screen and says nothing about the voice.
-/// **Measured on the author's 280 narrations**, as the share of changes that
-/// fall inside a pause, at the budgets of `classic`, `punch` and `recap`: that
-/// cut, timed by share as it was, 59%, 40% and 25%; this one, timed on the
-/// pauses, 98%, 86% and 47% — the rest being changes in the middle of a
-/// phrase, where there is no pause to fall inside.
+/// they are the only places [`edges_on_pauses`] can hear. **Measured on the
+/// author's 280 narrations**, as the share of changes that fall inside a
+/// pause, at the budgets of `classic`, `punch` and `recap`: packed up to the
+/// budget and timed by share, as it was before D-214, 59%, 40% and 25%; a
+/// sentence at a time and timed on the pauses, 98%, 86% and 47% — the rest
+/// being changes in the middle of a phrase, where there is no pause to fall
+/// inside.
 ///
-/// Three rules, in this order:
+/// Every sentence is its own cue. One longer than the budget is parted where
+/// it reads best ([`Script::cut`]), and one too short to be up long enough to
+/// read shares a cue with its neighbour.
 ///
-/// 1. Every sentence is its own cue.
-/// 2. A sentence longer than the budget becomes the fewest pieces that fit,
-///    cut at its commas where it has them and evenly where it does not
-///    ([`fit`]).
-/// 3. A piece too short to read is joined to its neighbour — the bounds
-///    documented on [`timed`].
-fn cut(words: &str, seconds: f64, budget: usize) -> Vec<String> {
-    let budget = budget.max(8);
-    let all: Vec<&str> = words.split(' ').collect();
-
-    // `closes[i]`: whether piece `i` is the end of its sentence. Kept beside
-    // the pieces so the joining below knows which neighbour a fragment
-    // belongs to.
-    let mut pieces = Vec::new();
-    let mut closes: Vec<bool> = Vec::new();
-    let mut from = 0;
-    for index in 0..all.len() {
-        let last = index + 1 == all.len();
-        if last || closes_a_sentence(all[index], all[index + 1]) {
-            fit(&all[from..=index], budget, &mut pieces);
-            closes.resize(pieces.len(), false);
-            if let Some(end) = closes.last_mut() {
-                *end = true;
-            }
-            from = index + 1;
-        }
+/// **Nothing on screen for less than [`MIN_CUE_SECONDS`]** (D-116) unless the
+/// whole scene is, and never more cues than the renderer will spend inputs on
+/// ([`MAX_CUES`]) — which is the same rule again: sixty cues that each take a
+/// sixtieth of the scene are all there can be. A piece's time is judged by its
+/// share of the characters whether or not anybody listened to the narration:
+/// the cut is a property of the words, and must not move because a recording
+/// was re-levelled.
+#[allow(clippy::cast_precision_loss)]
+fn cut(script: &Script, seconds: f64, budget: usize) -> Vec<Range<usize>> {
+    if seconds < MIN_CUE_SECONDS {
+        return std::iter::once(0..script.len()).collect();
     }
-
-    // How many cues this scene can hold: enough time for each to be read, and
-    // never more than the renderer will spend inputs on.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let by_time = (seconds / MIN_CUE_SECONDS).floor().max(1.0) as usize;
-    let allowed = by_time.clamp(1, MAX_CUES);
-
-    // Nothing on screen for less than [`MIN_CUE_SECONDS`] (D-116), and never
-    // more cues than `allowed`.
-    //
-    // Capping the *count* alone is not enough, and that is the part the
-    // original design missed: a legal number of cues can still contain a
-    // sliver. Measured before the floor existed: three cues in a 3.0s scene —
-    // a legal count — ending in one of **0.042s**, a single frame at 30fps.
-    //
-    // Each pass joins the shortest piece to a neighbour, which strictly
-    // reduces the count, so this terminates. A piece's time is judged by its
-    // share of the characters whether or not anybody listened to the
-    // narration: the cut is a property of the words, and must not move
-    // because a recording was re-levelled.
-    while pieces.len() > 1 {
-        let lengths: Vec<usize> = pieces.iter().map(|p| p.chars().count().max(1)).collect();
-        let total: usize = lengths.iter().sum();
-        let shortest = (0..pieces.len())
-            .min_by_key(|&i| lengths[i])
-            .expect("more than one piece");
-        #[allow(clippy::cast_precision_loss)]
-        let share = seconds * (lengths[shortest] as f64) / (total as f64);
-        if pieces.len() <= allowed && share >= MIN_CUE_SECONDS - 1e-9 {
-            break;
-        }
-
-        // **Its own sentence first.** A fragment joins the rest of the
-        // sentence it was cut from; only a whole sentence joins another one,
-        // and then the one that follows it, except at the end. Joining
-        // forwards regardless is what produced *"mortars. None of it even"* on
-        // the author's scene 016 — the last word of one sentence on screen
-        // with the first four of the next.
-        let opens = shortest == 0 || closes[shortest - 1];
-        let into = if !closes[shortest] {
-            shortest
-        } else if !opens || shortest + 1 == pieces.len() {
-            shortest - 1
-        } else {
-            shortest
-        };
-        let next = pieces.remove(into + 1);
-        pieces[into] = format!("{} {next}", pieces[into]);
-        closes.remove(into);
-    }
-    pieces
+    let total = script.text().chars().count().max(1) as f64;
+    let mut through = 0usize;
+    let (begins, gone): (Vec<f64>, Vec<f64>) = (0..script.len())
+        .map(|at| {
+            let before = through + usize::from(at > 0 && !script.is_joined(at));
+            through = before + script.word(at).chars().count();
+            (
+                seconds * before as f64 / total,
+                seconds * through as f64 / total,
+            )
+        })
+        .unzip();
+    script.cut(
+        &Room {
+            words: usize::MAX,
+            chars: budget.max(8),
+            over: LAST_WORD_OVER,
+            lines: None,
+            least: MIN_CUE_SECONDS.max(seconds / MAX_CUES as f64),
+            strict: true,
+        },
+        &Said {
+            begins: &begins,
+            gone: &gone,
+            pauses: &[],
+        },
+    )
 }
 
 /// Whether `word` is the last of a sentence, given the word after it.
@@ -1773,7 +2088,7 @@ fn cut(words: &str, seconds: f64, budget: usize) -> Vec<String> {
 /// added that only shows with the next word in hand: a trailing-off —
 /// *"He left... and came back."* — is a pause inside a sentence, and the lower
 /// case that follows is what says so.
-fn closes_a_sentence(word: &str, next: &str) -> bool {
+pub(crate) fn closes_a_sentence(word: &str, next: &str) -> bool {
     // Each item of a status panel is a line of its own on screen (D-236).
     if word.ends_with(']') && next.starts_with('[') {
         return true;
@@ -1792,139 +2107,6 @@ fn closes_a_sentence(word: &str, next: &str) -> bool {
         .find(|c| c.is_alphanumeric())
         .is_some_and(|c| c.is_lowercase() || (!quoted && c.is_alphabetic() && !c.is_uppercase()));
     !(trails_off && carries_on)
-}
-
-/// What one more cue costs. Far above anything else, so the fewest pieces
-/// that fit always wins and the other costs only choose between such cuts.
-const PIECE_COST: f64 = 1000.0;
-
-/// What a break costs where the sentence has no comma to break at.
-///
-/// Against [`fit`]'s evenness cost this is what decides how far off centre a
-/// comma may sit and still be taken: at 1.0, a two-piece cut follows a comma
-/// anywhere from about 15% to 85% of the way along, which is the range the
-/// author's other renderer allows.
-const PLAIN_BREAK_COST: f64 = 1.0;
-
-/// What a break costs, on top of that, when it leaves a function word hanging.
-const WEAK_BREAK_COST: f64 = 2.0;
-
-/// Cut one sentence into the fewest pieces of at most `budget` characters.
-///
-/// Among the cuts with that many pieces, the cheapest: a break at a comma,
-/// semicolon, colon or dash is free, because the voice pauses there; any other
-/// break costs [`PLAIN_BREAK_COST`], and more if it would end a cue on *"and"*
-/// or *"the"* ([`WEAK_ENDINGS`]); and every piece pays for how far it is from
-/// an even share, so a sentence with no punctuation is cut into equal parts
-/// rather than into a full line and a stub.
-///
-/// One pass over the words, looking back only as far as a piece can reach —
-/// so D-095's hour of narration in a single row costs what its length does,
-/// not its square.
-fn fit(words: &[&str], budget: usize, out: &mut Vec<String>) {
-    let lengths: Vec<usize> = words.iter().map(|w| w.chars().count()).collect();
-    let total = lengths.iter().sum::<usize>() + words.len().saturating_sub(1);
-    if total <= budget || words.len() < 2 {
-        out.push(words.join(" "));
-        return;
-    }
-
-    // The fewest pieces a greedy packing needs, which is the fewest there are.
-    let mut fewest = 1usize;
-    let mut line = 0usize;
-    for length in &lengths {
-        let wider = if line == 0 {
-            *length
-        } else {
-            line + 1 + length
-        };
-        if line > 0 && wider > budget {
-            fewest += 1;
-            line = *length;
-        } else {
-            line = wider;
-        }
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let even = total as f64 / fewest as f64;
-
-    // `best[i]` is the cheapest way to cut `words[..i]`, and `from[i]` where
-    // the last piece of that cut begins.
-    let count = words.len();
-    let mut best = vec![f64::INFINITY; count + 1];
-    let mut from = vec![0usize; count + 1];
-    best[0] = 0.0;
-    for end in 1..=count {
-        // The last word ends the sentence, and a clause ends at its own mark:
-        // neither is a break anybody has to pay for.
-        let break_cost = if end == count || parts_after(words[end - 1]) {
-            0.0
-        } else if is_weak_ending(words[end - 1]) || hindi::leans(words[end]) {
-            PLAIN_BREAK_COST + WEAK_BREAK_COST
-        } else {
-            PLAIN_BREAK_COST
-        };
-
-        let mut length = 0usize;
-        for start in (0..end).rev() {
-            length += lengths[start] + usize::from(start + 1 < end);
-            // A single word wider than the budget has nowhere to break, and
-            // must still survive; anything longer than that does not fit.
-            if length > budget && end - start > 1 {
-                break;
-            }
-            #[allow(clippy::cast_precision_loss)]
-            let unevenness = ((length as f64 - even) / even).powi(2);
-            let cost = best[start] + PIECE_COST + unevenness + break_cost;
-            if cost < best[end] {
-                best[end] = cost;
-                from[end] = start;
-            }
-        }
-    }
-
-    let mut ends = Vec::new();
-    let mut end = count;
-    while end > 0 {
-        ends.push(end);
-        end = from[end];
-    }
-    let mut start = 0;
-    for end in ends.into_iter().rev() {
-        out.push(words[start..end].join(" "));
-        start = end;
-    }
-}
-
-/// Words that must not be the last thing on screen before a cut.
-///
-/// The subtitler's rule: a cue ending on a conjunction, preposition or article
-/// leaves the viewer holding an unfinished phrase across a cut. Seen on real
-/// narration — *"Those born with poor aptitude could pour twenty-four hours a
-/// day into training and"* / *"still fall short…"* — where the break lands
-/// wherever the character budget ran out rather than where the sentence
-/// breathes.
-///
-/// Deliberately short and closed-class. It is a list of function words, not a
-/// grammar: anything longer starts making judgements about content, and
-/// anything cleverer needs a parser we are not going to carry.
-const WEAK_ENDINGS: [&str; 34] = [
-    "a", "an", "the", "and", "or", "but", "nor", "so", "yet", "of", "to", "in", "on", "at", "for",
-    "with", "from", "by", "as", "into", "onto", "over", "under", "than", "that", "which", "who",
-    "if", "when", "while", "because", "though", "although", "before",
-];
-
-/// Whether a cue ending on this word would leave a phrase hanging.
-fn is_weak_ending(word: &str) -> bool {
-    if hindi::leads(word) {
-        return true;
-    }
-    // A word carrying punctuation is ending something, not dangling.
-    if word.ends_with([',', ';', ':', '.', '!', '?']) {
-        return false;
-    }
-    let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
-    WEAK_ENDINGS.contains(&bare.to_ascii_lowercase().as_str())
 }
 
 /// Where each cue starts and the last one ends, with time shared out by
@@ -2170,15 +2352,15 @@ struct Mark {
 
 /// Every place in the words where the punctuation says a voice may pause.
 /// `said_by[i]` is the share of the characters said once word `i` has been.
-fn marks_of(words: &str, said_by: &[f64]) -> Vec<Mark> {
-    let all: Vec<&str> = words.split(' ').collect();
+fn marks_of(script: &Script, said_by: &[f64]) -> Vec<Mark> {
     let mut marks = Vec::new();
-    for index in 0..all.len().saturating_sub(1) {
-        let sentence = closes_a_sentence(all[index], all[index + 1]);
-        if sentence || ends_clause(all[index]) {
+    let inside = script.len().saturating_sub(1);
+    for (index, share) in said_by.iter().enumerate().take(inside) {
+        let sentence = closes_a_sentence(script.word(index), script.word(index + 1));
+        if sentence || ends_clause(script.word(index)) {
             marks.push(Mark {
                 words: index + 1,
-                share: said_by[index],
+                share: *share,
                 sentence,
             });
         }
@@ -2452,6 +2634,9 @@ pub struct SubtitleSpec {
     pub theme: SubtitleTheme,
     /// Which edge it sits against.
     pub placement: Placement,
+    /// How far in from there, as a share of the frame's height: nothing, unless
+    /// it is clear of writing in the picture ([`SubtitleTheme::clear_of`]).
+    pub lift: f64,
     /// The cues, already timed.
     pub cues: Vec<Cue>,
 }
@@ -2466,26 +2651,38 @@ impl SubtitleSpec {
     }
 
     /// The lines a cache key is built from — the theme, the placement, and
-    /// every cue's text and timing to the millisecond.
+    /// every cue's text and timing to the millisecond — for a film of `output`.
     ///
     /// Millisecond precision, not full float precision: two runs that differ
     /// only in the last bits of a measured duration would otherwise miss the
     /// cache for a difference no viewer could see. A millisecond is far below
     /// one frame at any frame rate we render.
     #[must_use]
-    pub fn key_fields(&self) -> Vec<String> {
+    pub fn key_fields(&self, output: OutputSpec) -> Vec<String> {
         let mut fields = Vec::with_capacity(self.cues.len() + 2);
         fields.push(format!("theme={}", self.theme.as_str()));
         fields.push(format!("place={}", self.placement.as_str()));
+        if self.lift > 0.0 {
+            fields.push(format!("lift={:.4}", self.lift));
+        }
         // D-228. A look's name stood for its numbers until one of them was
         // wrong: `stranger` and `storybook` were drawn with their words run
         // together, and a segment kept from then would be handed back under
         // the same name. The gap is in the key for the looks that set one, so
-        // the sixteen that do not key exactly as they always have.
+        // the looks that do not key exactly as they always have.
         // D-244, the same way: a revealing line's newest word used to grow over
         // the gap before it, and grows away from it now.
         if self.theme.highlight().is_some_and(|h| h.reveal) {
             fields.push("pop=from-the-gap".to_owned());
+        }
+        // D-248, twice more: the word being said grows in its own place, and
+        // the type of a look timed by the word is sized to a narrow frame.
+        if self.theme.highlight().is_some_and(|h| h.grow > 1.0) {
+            fields.push("grow=in-place".to_owned());
+        }
+        let size = self.theme.on_frame(output).size;
+        if size < self.theme.style().size * f64::from(output.height()) {
+            fields.push(format!("size={size:.2}"));
         }
         let gap = self.theme.style().word_gap;
         if gap > 0.0 {
@@ -2501,6 +2698,14 @@ impl SubtitleSpec {
                     field.push_str(&format!(",{:.3}", word.start));
                 }
             }
+            // And where its lines break, for one whose lines were chosen
+            // (D-248): a cue left to the renderer's own wrap keys as it did.
+            if !cue.breaks.is_empty() {
+                field.push_str("|b");
+                for at in &cue.breaks {
+                    field.push_str(&format!(",{at}"));
+                }
+            }
             fields.push(field);
         }
         fields
@@ -2510,6 +2715,137 @@ impl SubtitleSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Aspect;
+
+    /// 1080p, landscape: the frame most of these are about.
+    fn frame() -> OutputSpec {
+        OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap()
+    }
+
+    /// A line as a caption holds it: single spaces, none at the ends.
+    fn tidy(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Type every letter of which is as wide as every other, so many to a line.
+    struct Typewriter(f64);
+
+    impl Measure for Typewriter {
+        #[allow(clippy::cast_precision_loss)]
+        fn word(&self, word: &str) -> f64 {
+            word.chars().count() as f64 / self.0
+        }
+
+        fn space(&self) -> f64 {
+            1.0 / self.0
+        }
+    }
+
+    /// A line cut for a look, on a frame a line of it fits however long.
+    fn by_the_word(
+        text: &str,
+        seconds: f64,
+        look: &Highlight,
+        heard: Option<&[SpokenWord]>,
+        speech: Option<&Speech>,
+    ) -> Timed {
+        word_timed(text, seconds, look, &Typewriter(1000.0), heard, speech)
+    }
+
+    /// The pieces on their own.
+    fn texts(cues: &[Cue]) -> Vec<&str> {
+        cues.iter().map(|cue| cue.text.as_str()).collect()
+    }
+
+    /// D-248. Captions keep off a sign in the picture: just clear of it, at
+    /// the end of the frame they were put at. They cross to the other end only
+    /// from a sign that would have them in the middle of the picture, and only
+    /// when nothing is written there. No other look moves at all.
+    #[test]
+    fn a_caption_keeps_off_the_writing_in_a_picture() {
+        let row = |left: f64, right: f64, top: f64, tall: f64| Area {
+            left,
+            top,
+            right,
+            bottom: top + tall,
+        };
+        // The same row as far from the other edge.
+        let turned = |row: &Area| Area {
+            top: 1.0 - row.bottom,
+            bottom: 1.0 - row.top,
+            ..*row
+        };
+        let (top, bottom) = (Placement::Top, Placement::Bottom);
+        let sign = row(0.35, 0.62, 0.86, 0.04);
+        let above = row(0.40, 0.60, 0.77, 0.04);
+        let heading = row(0.40, 0.60, 0.12, 0.04);
+        let window: Vec<Area> = [0.58, 0.66, 0.74, 0.82, 0.90]
+            .map(|top| row(0.3, 0.7, top, 0.04))
+            .to_vec();
+        for look in [SubtitleTheme::Episode, SubtitleTheme::Follow] {
+            for chosen in Placement::ALL {
+                let there = |rows: &[Area]| -> Vec<Area> {
+                    match chosen {
+                        Placement::Bottom => rows.to_vec(),
+                        Placement::Top => rows.iter().map(turned).collect(),
+                    }
+                };
+                let goes = |rows: &[Area]| look.clear_of(&there(rows), chosen, frame());
+                let stays = (chosen, 0.0);
+                assert_eq!(goes(&[]), stays);
+                assert_eq!(goes(&[row(0.02, 0.12, 0.86, 0.04)]), stays, "beside them");
+                assert_eq!(goes(&[row(0.3, 0.7, 0.70, 0.04)]), stays, "above them");
+                assert_eq!(goes(&[heading]), stays, "at the other end");
+                assert_eq!(goes(&[row(0.35, 0.62, 0.86, 0.015)]), stays, "too small");
+
+                // Past one sign, or past both lines of one.
+                for (rows, highest) in [(vec![sign], 0.86), (vec![above, sign], 0.77)] {
+                    let (end, lift) = goes(&rows);
+                    assert_eq!(end, chosen);
+                    let own = look.area(bottom, frame());
+                    let between = highest - (own.bottom - lift);
+                    assert!(
+                        (0.02..0.05).contains(&between),
+                        "{look} {chosen}: {between:.3} between the sign and the captions"
+                    );
+                }
+                // A window over the whole of their half of the picture, and
+                // one with its title far above its last line.
+                assert_eq!(goes(&window), (chosen.other(), 0.0));
+                let title = row(0.40, 0.60, 0.66, 0.04);
+                assert_eq!(goes(&[title, sign]), (chosen.other(), 0.0), "inside it");
+                let both = [&window[..], &[heading]].concat();
+                assert_eq!(goes(&both), stays, "nowhere is better");
+            }
+        }
+        for look in SubtitleTheme::ALL {
+            if !look.steps_aside() {
+                assert_eq!(
+                    look.clear_of(&[sign], bottom, frame()),
+                    (bottom, 0.0),
+                    "{look}"
+                );
+                assert_eq!(
+                    look.clear_of(&[heading], top, frame()),
+                    (top, 0.0),
+                    "{look}"
+                );
+            }
+        }
+    }
+
+    /// How well the places a line was cut read ([`crate::phrase::cost`]).
+    fn costs_of_the_cuts(text: &str, cues: &[Cue]) -> Vec<f64> {
+        let script = Script::new(text);
+        let mut words = 0;
+        cues[..cues.len() - 1]
+            .iter()
+            .map(|cue| {
+                words += Script::new(&cue.text).len();
+                script.costs()[words - 1]
+            })
+            .collect()
+    }
 
     /// D-228. An outline grows a letter by its width on both sides, so it
     /// takes twice that out of every gap between words. A look that sets a
@@ -2551,32 +2887,28 @@ mod tests {
             SubtitleSpec {
                 theme,
                 placement: Placement::Bottom,
+                lift: 0.0,
                 cues: Vec::new(),
             }
-            .key_fields()
+            .key_fields(frame())
         };
         for theme in SubtitleTheme::ALL {
-            let fields = keyed(theme);
+            let mut want = vec![format!("theme={theme}"), "place=bottom".to_owned()];
+            // D-244 and D-248: drawn differently, so kept differently.
+            if theme == SubtitleTheme::Reveal {
+                want.push("pop=from-the-gap".to_owned());
+            }
+            if matches!(
+                theme,
+                SubtitleTheme::Karaoke | SubtitleTheme::Storybook | SubtitleTheme::Cinematic
+            ) {
+                want.push("grow=in-place".to_owned());
+            }
             let gap = theme.style().word_gap;
             if gap > 0.0 {
-                assert_eq!(
-                    fields,
-                    [
-                        format!("theme={theme}"),
-                        "place=bottom".to_owned(),
-                        format!("gap={gap}")
-                    ]
-                );
-            } else if theme == SubtitleTheme::Reveal {
-                // D-244: drawn differently, so kept differently.
-                assert_eq!(fields, ["theme=reveal", "place=bottom", "pop=from-the-gap"]);
-            } else {
-                assert_eq!(
-                    fields,
-                    [format!("theme={theme}"), "place=bottom".to_owned()],
-                    "{theme} sets no gap, and its key has changed"
-                );
+                want.push(format!("gap={gap}"));
             }
+            assert_eq!(keyed(theme), want, "{theme}: its key has changed");
         }
         assert_eq!(keyed(SubtitleTheme::Stranger)[2], "gap=0.36");
     }
@@ -2691,7 +3023,7 @@ mod tests {
                     .join(" ");
                 assert_eq!(
                     joined,
-                    normalize(text),
+                    tidy(text),
                     "words lost at {seconds}s, budget {budget}"
                 );
             }
@@ -2853,37 +3185,35 @@ mod tests {
         let text = "Those born with poor aptitude could pour twenty-four hours a day \
                     into training and still fall short of what someone else achieved \
                     in a single hour.";
-        let c = cues(text, 9.0, 84);
-        assert!(c.len() > 1, "this should split: {c:?}");
-        for cue in &c[..c.len() - 1] {
-            let last = cue.text.rsplit(' ').next().expect("a word");
-            let bare = last
-                .trim_matches(|ch: char| !ch.is_alphanumeric())
-                .to_ascii_lowercase();
-            assert!(
-                !WEAK_ENDINGS.contains(&bare.as_str()) || last.ends_with(','),
-                "cue ends on {last:?}: {cue:?}"
-            );
+        for budget in [28, 42, 62, 76, 84, 88] {
+            let c = cues(text, 9.0, budget);
+            assert!(c.len() > 1, "this should split: {c:?}");
+            // On the narrowest, a cue may end on an adjective before it may on
+            // a small word.
+            let most = if budget < 42 { 2.6 } else { 1.0 };
+            for (cue, cost) in c.iter().zip(costs_of_the_cuts(text, &c)) {
+                assert!(cost <= most, "budget {budget}: parted after {:?}", cue.text);
+            }
         }
     }
 
-    /// The carry must never empty a cue or lose a word — checked across every
-    /// budget, because the piece that gives a word away can be short already.
+    /// Where there is nothing but small words to break between, one of them is
+    /// left hanging — and no cue is empty and no word is lost.
     #[test]
-    fn carrying_a_weak_word_never_empties_a_cue() {
+    fn a_line_of_small_words_is_still_cut_and_whole() {
         let text = "It was a long day and a longer night, and the of the to the \
                     in the on the at the for the with the from the by the as the";
         for budget in [12, 16, 24, 40, 80] {
             let c = cues(text, 60.0, budget);
             for cue in &c {
                 assert!(!cue.text.trim().is_empty(), "empty cue at budget {budget}");
+                assert!(
+                    cue.text.chars().count() <= budget + LAST_WORD_OVER,
+                    "{cue:?} at {budget}"
+                );
             }
-            let joined = c
-                .iter()
-                .map(|x| x.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            assert_eq!(joined, normalize(text), "words lost at budget {budget}");
+            let joined = texts(&c).join(" ");
+            assert_eq!(joined, tidy(text), "words lost at budget {budget}");
         }
     }
 
@@ -3011,40 +3341,30 @@ mod tests {
         }
     }
 
-    /// Measured on the author's scene 016, and the reason the clamp is written
-    /// the way it is: four cues in 4.92 s, the third change pushed late by the
-    /// floor — and the "impossible" branch that handled it left a cue of
-    /// 0.57 s on screen.
+    /// A scene with just enough time for its cues: each gets its
+    /// [`MIN_CUE_SECONDS`] and no more, wherever the words would have the
+    /// changes. Early ones wait for the cue before; late ones leave room for
+    /// the cues still to come, which is the bound that goes last — taking an
+    /// even share as the way out once left a cue of 0.57 s.
     #[test]
     fn a_change_pushed_by_the_floor_still_leaves_every_cue_its_time() {
+        let seconds = 4.0 * MIN_CUE_SECONDS;
         let speech = Speech {
-            onset: 0.23,
-            offset: 4.57,
-            pauses: vec![
-                Pause {
-                    start: 0.87,
-                    end: 1.39,
-                },
-                Pause {
-                    start: 1.75,
-                    end: 1.92,
-                },
-                Pause {
-                    start: 2.94,
-                    end: 3.44,
-                },
-            ],
+            onset: 0.0,
+            offset: seconds,
+            pauses: Vec::new(),
         };
-        let text = "People fought back. Tanks, fighter jets, mortars. None of it even \
-                    scratched them.";
-        let heard = timed(text, 4.92, 28, Some(&speech));
-        assert_eq!(heard.cues.len(), 4, "{:?}", heard.cues);
-        for cue in &heard.cues {
-            assert!(
-                cue.duration() >= MIN_CUE_SECONDS - 1e-9,
-                "{:.3}s: {cue:?}",
-                cue.duration()
-            );
+        for shares in [
+            [0.01, 0.02, 0.03, 1.0],
+            [0.97, 0.98, 0.99, 1.0],
+            [0.02, 0.97, 0.98, 1.0],
+        ] {
+            let (edges, _) = edges_on_pauses(&[1, 2, 3, 4], &shares, &[], seconds, &speech);
+            assert_eq!((edges[0], edges[4]), (0.0, seconds));
+            for cue in edges.windows(2) {
+                let up = cue[1] - cue[0];
+                assert!(up >= MIN_CUE_SECONDS - 1e-9, "{shares:?}: {edges:?}");
+            }
         }
     }
 
@@ -3119,7 +3439,7 @@ mod tests {
                         .map(|c| c.text.as_str())
                         .collect::<Vec<_>>()
                         .join(" ");
-                    assert_eq!(joined, normalize(text), "{case}");
+                    assert_eq!(joined, tidy(text), "{case}");
                 }
             }
         }
@@ -3237,20 +3557,9 @@ mod tests {
     /// they are.
     #[test]
     fn marks_and_pauses_are_lined_up_in_order() {
-        let said_by = |words: &str| -> Vec<f64> {
-            let total = words.chars().count();
-            let mut so_far = 0;
-            words
-                .split(' ')
-                .enumerate()
-                .map(|(index, word)| {
-                    so_far += word.chars().count() + usize::from(index > 0);
-                    so_far as f64 / total as f64
-                })
-                .collect()
-        };
-        let words = "One two, three four. Five six seven, eight nine. Ten eleven twelve.";
-        let marks = marks_of(words, &said_by(words));
+        let script =
+            Script::new("One two, three four. Five six seven, eight nine. Ten eleven twelve.");
+        let marks = marks_of(&script, &said_by(&script));
         let kinds: Vec<bool> = marks.iter().map(|mark| mark.sentence).collect();
         assert_eq!(kinds, vec![false, true, false, true]);
 
@@ -3284,8 +3593,8 @@ mod tests {
     /// either side of it that were heard — not by its share of the whole
     /// line. Here the first sentence is said slowly and the second quickly,
     /// so the whole line's pace is wrong for both: by its share of the line
-    /// the second sentence would be cut at 3.23 s, and half-way through its
-    /// own two and a half seconds is 3.67 s.
+    /// the second sentence would be cut at 2.95 s, and three eighths of the
+    /// way through its own two and a half seconds is 3.47 s.
     #[test]
     fn a_change_in_mid_phrase_is_placed_between_the_marks_either_side_of_it() {
         // Two seconds for seventeen characters, a breath, then two and a half
@@ -3309,20 +3618,20 @@ mod tests {
             at.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
             vec![
                 "The boat came in.",
-                "Nobody on the quay had",
-                "seen it since the winter."
+                "Nobody on the quay",
+                "had seen it since the winter."
             ]
         );
         // The second sentence starts on its pause…
         assert!((at[1].0 - 2.45).abs() < 1e-9, "{at:?}");
         // …and is cut where its own pace puts the word, not the line's.
         assert!(
-            (at[2].0 - 3.67).abs() < 0.02,
+            (at[2].0 - 3.47).abs() < 0.02,
             "the mid-phrase change is at {:.2}: {at:?}",
             at[2].0
         );
-        let by_the_line = speech.when_spoken(40.0 / 66.0);
-        assert!((by_the_line - 3.23).abs() < 0.01, "{by_the_line}");
+        let by_the_line = speech.when_spoken(36.0 / 66.0);
+        assert!((by_the_line - 2.95).abs() < 0.01, "{by_the_line}");
     }
 
     /// A sentence at a time, and a long one at its comma. The cut this
@@ -3365,8 +3674,8 @@ mod tests {
 
         // And a comma is not worth a stub: two letters and a comma are not a
         // cue, so this one is cut evenly instead.
-        let stub = "No, the room is quiet and the light is already fading out there.";
-        assert_eq!(stub.chars().count(), 64);
+        let stub = "No, the room is quiet and the light is already fading out over there.";
+        assert_eq!(stub.chars().count(), 69);
         let cut = texts(stub, 62);
         assert_eq!(cut.len(), 2, "{cut:?}");
         assert_ne!(cut[0], "No,", "{cut:?}");
@@ -3390,7 +3699,8 @@ mod tests {
 
     /// Measured on the author's scene 016: joining a short piece *forwards*
     /// put the last word of one sentence on screen with the first four of the
-    /// next — *"mortars. None of it even"*.
+    /// next — *"mortars. None of it even"*. And a sentence two characters over
+    /// the budget is a cue, not a cue and a stub of two words (D-248).
     #[test]
     fn a_fragment_joins_its_own_sentence_not_the_next_one() {
         let c = cues(
@@ -3398,14 +3708,12 @@ mod tests {
             4.92,
             28,
         );
-        let texts: Vec<&str> = c.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(
-            texts,
-            vec![
+            texts(&c),
+            [
                 "People fought back.",
                 "Tanks, fighter jets, mortars.",
-                "None of it even",
-                "scratched them."
+                "None of it even scratched them."
             ]
         );
     }
@@ -3432,8 +3740,6 @@ mod tests {
         assert_eq!(c.len(), 2, "{c:?}");
     }
 
-    /// A subtitle file, to the byte: a counter, a window with SubRip's comma,
-    /// the words, a blank line, and CRLF throughout.
     /// D-236: Hindi has no capitals, and hangs its small words on the word
     /// before. Both used to put a subtitle change where no reader pauses.
     #[test]
@@ -3455,6 +3761,24 @@ mod tests {
             said("\"शायद कल...\" उसने धीरे से जवाब दिया।", 5.0, 42),
             ["\"शायद कल...\"", "उसने धीरे से जवाब दिया।"]
         );
+        // Names, numbers and pronouns stay with what they wait for (D-248).
+        for cues in [
+            [
+                "डॉ. वर्मा ने पुरानी अलमारी खोली",
+                "और उसके भीतर से तीन सौ साल पुराना नक्शा निकाला।",
+            ],
+            [
+                "घोड़े की टापों की आवाज़ सुनकर",
+                "सारे पहरेदार अपनी अपनी जगह पर खड़े हो गए।",
+            ],
+            [
+                "अगर तुम कल सुबह तक वापस नहीं आए",
+                "तो मैं खुद तुम्हें ढूँढने जंगल में आऊँगी।",
+            ],
+            ["लगभग आधे घंटे बाद", "उन्हें पुराने पुल के नीचे एक टूटी नाव मिली।"],
+        ] {
+            assert_eq!(said(&cues.join(" "), 7.0, 44), cues);
+        }
         let long = "उस पुराने मकान की ऊपरी मंज़िल की खिड़की से आती हुई पीली रोशनी में उसके \
                     बचपन के सबसे अच्छे दोस्त का चेहरा बहुत देर तक दिखाई देता रहा";
         for budget in [24, 32, 42, 60] {
@@ -3464,12 +3788,15 @@ mod tests {
             }
         }
         // And the same in the word-by-word styles.
-        let tokens: Vec<&str> = long.split_whitespace().collect();
-        for group in word_groups(&tokens, 4, 26) {
-            assert!(!hindi::leans(tokens[group.start]), "{:?}", &tokens[group]);
+        let look = SubtitleTheme::Cinematic.highlight().unwrap();
+        for cue in by_the_word(long, 14.0, &look, None, None).cues {
+            let first = cue.text.split(' ').next().unwrap();
+            assert!(!hindi::leans(first), "{:?} opens on {first}", cue.text);
         }
     }
 
+    /// A subtitle file, to the byte: a counter, a window with SubRip's comma,
+    /// the words, a blank line, and CRLF throughout.
     #[test]
     fn a_subtitle_file_is_subrip_to_the_byte() {
         let lines = [
@@ -3525,13 +3852,14 @@ mod tests {
         let base = SubtitleSpec {
             theme: SubtitleTheme::Classic,
             placement: Placement::Bottom,
+            lift: 0.0,
             cues: cues("The tide came in before dawn.", 6.0, 80),
         };
         let same = SubtitleSpec {
             cues: cues("The tide came in before dawn.", 6.0, 80),
             ..base.clone()
         };
-        assert_eq!(base.key_fields(), same.key_fields());
+        assert_eq!(base.key_fields(frame()), same.key_fields(frame()));
 
         for changed in [
             SubtitleSpec {
@@ -3540,6 +3868,10 @@ mod tests {
             },
             SubtitleSpec {
                 placement: Placement::Top,
+                ..base.clone()
+            },
+            SubtitleSpec {
+                lift: 0.012,
                 ..base.clone()
             },
             SubtitleSpec {
@@ -3552,8 +3884,8 @@ mod tests {
             },
         ] {
             assert_ne!(
-                base.key_fields(),
-                changed.key_fields(),
+                base.key_fields(frame()),
+                changed.key_fields(frame()),
                 "a change that moves the pixels must move the key"
             );
         }
@@ -3564,6 +3896,7 @@ mod tests {
         let spec = SubtitleSpec {
             theme: SubtitleTheme::Classic,
             placement: Placement::Bottom,
+            lift: 0.0,
             cues: Vec::new(),
         };
         assert!(spec.is_empty());
@@ -3585,27 +3918,36 @@ mod tests {
 
     // --- word-timed captions (D-220) ------------------------------------------
 
-    /// D-245. Forty characters fill a 16:9 line; a Short gets as many as it
-    /// can show at a readable size, and the short looks are not touched.
+    /// D-248. A look's type is its own on a wide frame. On one too narrow for
+    /// it, a line still has room for a few words — `karaoke`'s had room for
+    /// seven letters — and that is one size for every cue, not each its own.
     #[test]
-    fn a_whole_line_is_cut_to_the_frame_it_is_on() {
-        use crate::Aspect;
-        let on = |theme: SubtitleTheme, aspect| {
-            let output = OutputSpec::new(aspect, 1080, 30).unwrap();
-            let look = theme.highlight().unwrap();
-            (look.chars, look.on_frame(&theme.style(), output).chars)
-        };
+    fn a_narrow_frame_leaves_a_line_room_for_words() {
         for theme in SubtitleTheme::ALL {
-            let Some(look) = theme.highlight() else {
-                continue;
-            };
-            let (whole, wide) = on(theme, Aspect::Landscape16x9);
-            assert_eq!(whole, wide, "{theme} changed at 16:9");
-            let (_, tall) = on(theme, Aspect::Portrait9x16);
-            if look.reveal || look.ahead.is_some() {
-                assert!((15..=24).contains(&tall), "{theme}: {tall}");
-            } else {
-                assert_eq!(whole, tall, "{theme} changed at 9:16");
+            let (style, look) = (theme.style(), theme.highlight());
+            for aspect in [
+                Aspect::Landscape16x9,
+                Aspect::Square1x1,
+                Aspect::Portrait9x16,
+            ] {
+                let output = OutputSpec::new(aspect, 1080, 30).unwrap();
+                let own = style.size * f64::from(output.height());
+                let set = theme.on_frame(output);
+                let widest = style.max_width * f64::from(output.width());
+                assert!(set.size <= own && set.line <= widest, "{theme} {aspect}");
+                if aspect != Aspect::Portrait9x16 {
+                    assert!((set.size - own).abs() < 1e-9, "{theme} {aspect}");
+                }
+                match look {
+                    None => assert_eq!((set.size, set.line), (own, widest), "{theme} {aspect}"),
+                    Some(look) => {
+                        let ems = set.line / set.size;
+                        let least = if look.is_phrase() { 14.0 } else { 9.0 };
+                        assert!(ems >= least - 1e-9, "{theme} {aspect}: {ems}");
+                        // Not so small as to be hard to read on a phone.
+                        assert!(set.size >= 0.03 * f64::from(output.height()), "{theme}");
+                    }
+                }
             }
         }
     }
@@ -3624,36 +3966,35 @@ mod tests {
             .expect("karaoke lights its words")
     }
 
-    fn group_sizes(text: &str) -> Vec<usize> {
-        let tokens: Vec<&str> = text.split(' ').collect();
-        word_groups(&tokens, 3, 24)
-            .iter()
-            .map(ExactSizeIterator::len)
-            .collect()
-    }
-
-    /// Recap Forge's `group_tokens` on the author's captions, sizes taken from
-    /// running it (all 280 of the Samir captions agree; these are the cases
-    /// that exercise each rule).
+    /// A few words at a time, and each time words that go together (D-248).
+    /// Beside each, where the cut before this one parted it.
     #[test]
-    fn words_are_grouped_exactly_as_recap_forge_groups_them() {
-        // A full stop ends a cue even of one word; a comma ends one of two.
-        // A sentence's last word joins a full cue rather than stand alone.
-        assert_eq!(
-            group_sizes("He dozed off for a second. And now he's here?"),
-            [3, 3, 4]
-        );
-        assert_eq!(group_sizes("A sharp pain hits his head."), [3, 3]);
-        // A cue does not end on "and": it goes on with the next.
-        assert_eq!(
-            group_sizes(
-                "Awakened people are split into six classes, F, E, D, C, B and A. Each class has ten layers, so sixty layers total."
+    fn a_few_words_at_a_time_are_words_that_go_together() {
+        for (text, shown) in [
+            // … the goats three | times a day, …
+            (
+                "She fed the goats three times a day, and nobody ever thanked her for it.",
+                "She fed the goats | three times a day, | and nobody ever thanked | her for it.",
             ),
-            [3, 3, 2, 2, 4, 3, 2, 4]
-        );
-        // A lone last word joins the cue before it.
-        assert_eq!(group_sizes("Then everything went dark"), [4]);
-        assert!(word_groups(&[], 3, 24).is_empty());
+            // … the last | lantern in | the harbour burning | …
+            (
+                "Captain Orrin Vale kept the last lantern in the harbour burning all night.",
+                "Captain Orrin Vale | kept the last lantern | in the harbour | burning all night.",
+            ),
+            // … seen | it before, | once, in | a house | …
+            (
+                "He had seen it before, once, in a house at the end of the lane.",
+                "He had seen it | before, once, | in a house | at the end | of the lane.",
+            ),
+            // … on the wall | struck eleven—and then | …
+            (
+                "Nobody moved. The clock on the wall struck eleven—and then it stopped.",
+                "Nobody moved. | The clock | on the wall | struck eleven— | and then it stopped.",
+            ),
+        ] {
+            let cut = by_the_word(text, 5.0, &karaoke(), None, None);
+            assert_eq!(texts(&cut.cues).join(" | "), shown);
+        }
     }
 
     /// The cues tile the speaking: each from its first word to the next one's
@@ -3672,7 +4013,7 @@ mod tests {
                 end: *end,
             })
             .collect();
-        let timed = word_timed(text, 3.5, &karaoke(), Some(&heard), None);
+        let timed = by_the_word(text, 3.5, &karaoke(), Some(&heard), None);
         let windows: Vec<(f64, f64, &str)> = timed
             .cues
             .iter()
@@ -3689,7 +4030,7 @@ mod tests {
         assert_eq!(timed.on_pauses, 10, "every word was heard");
         assert_eq!(timed.cues[1].words[2].start, 0.96);
         // Never past the narration.
-        let short = word_timed(text, 2.5, &karaoke(), Some(&heard), None);
+        let short = by_the_word(text, 2.5, &karaoke(), Some(&heard), None);
         assert_eq!(short.cues.last().unwrap().end, 2.5);
     }
 
@@ -3710,7 +4051,7 @@ mod tests {
             word("three", f64::NAN),
             word("four", 9.0),
         ];
-        let timed = word_timed(text, 2.0, &karaoke(), Some(&crossed), None);
+        let timed = by_the_word(text, 2.0, &karaoke(), Some(&crossed), None);
         let starts: Vec<f64> = timed
             .cues
             .iter()
@@ -3718,7 +4059,7 @@ mod tests {
             .collect();
         assert_eq!(starts, [0.5, 0.5, 0.5, 2.0]);
         let short = [word("one", 0.5)];
-        let estimated = word_timed(text, 2.0, &karaoke(), Some(&short), None);
+        let estimated = by_the_word(text, 2.0, &karaoke(), Some(&short), None);
         assert_eq!(estimated.on_pauses, 0, "nothing was heard");
         assert_eq!(
             estimated.cues[0].words[0].start, 0.0,
@@ -3731,7 +4072,7 @@ mod tests {
     /// breath, and the word before it ends when the voice stopped.
     #[test]
     fn estimated_words_meet_the_pause_the_voice_made() {
-        let (times, on_pauses) = estimate_words(LINE_001, 3.96, Some(&scene_001()));
+        let (times, on_pauses) = estimate_words(&Script::new(LINE_001), 3.96, Some(&scene_001()));
         assert_eq!(on_pauses, 1);
         assert_eq!(times[0].0, 0.24, "the first word starts with the voice");
         assert!(
@@ -3766,9 +4107,53 @@ mod tests {
 
     #[test]
     fn drawn_words_are_capitals_without_closing_marks_and_one_for_one() {
-        let drawn = drawn_words(&["\u{201c}Run,", "he", "said.\u{201d}"], &karaoke());
-        assert_eq!(drawn, ["RUN,", "HE", "SAID"]);
-        assert_eq!(drawn_words(&["\"", "..."], &karaoke()), ["\"", "..."]);
+        let drawn = |text: &str| -> Vec<String> {
+            let cue = Cue {
+                text: text.to_owned(),
+                start: 0.0,
+                end: 1.0,
+                words: Vec::new(),
+                breaks: Vec::new(),
+            };
+            drawn_words(&cue, &karaoke())
+                .into_iter()
+                .map(|word| word.text)
+                .collect()
+        };
+        assert_eq!(
+            drawn("\u{201c}Run, he said.\u{201d}"),
+            ["RUN,", "HE", "SAID"]
+        );
+        assert_eq!(drawn("\" ..."), ["\"", "..."]);
+    }
+
+    /// A look that leaves quotation marks out showed *"there?Only"* where two
+    /// sentences were typed with no space between them.
+    #[test]
+    fn two_sentences_typed_together_are_shown_apart() {
+        let text = "\"Is anyone there?\"\"Only me.\"";
+        let apart = "\"Is anyone there?\" \"Only me.\"";
+        let heard =
+            [(0.1, 0.2), (0.3, 0.7), (0.8, 1.6), (1.7, 1.9)].map(|(start, end)| SpokenWord {
+                text: String::new(),
+                start,
+                end,
+            });
+        for theme in SubtitleTheme::ALL {
+            let cues = match theme.highlight() {
+                Some(look) => {
+                    let timed = by_the_word(text, 2.2, &look, Some(&heard), None);
+                    assert_eq!(timed.on_pauses, 4, "{theme}: every word was heard");
+                    let drawn = timed.cues.iter().flat_map(|cue| drawn_words(cue, &look));
+                    let held: Vec<DrawnWord> =
+                        drawn.filter(|word| word.after == After::Dash).collect();
+                    assert!(held.is_empty(), "{theme}: {held:?}");
+                    timed.cues
+                }
+                None => cues(text, 2.2, 80),
+            };
+            assert_eq!(texts(&cues).join(" "), apart, "{theme}");
+        }
     }
 
     /// Word times reach the key only through a cue that has them, so every
@@ -3778,26 +4163,28 @@ mod tests {
         let plain = SubtitleSpec {
             theme: SubtitleTheme::Classic,
             placement: Placement::Bottom,
+            lift: 0.0,
             cues: cues("The tide came in.", 3.0, 80),
         };
-        assert_eq!(plain.key_fields()[2], "0.000>3.000:The tide came in.");
-        let timed = word_timed("The tide came in.", 3.0, &karaoke(), None, None);
+        assert_eq!(
+            plain.key_fields(frame()).last().map(String::as_str),
+            Some("0.000>3.000:The tide came in.")
+        );
+        let timed = by_the_word("The tide came in.", 3.0, &karaoke(), None, None);
         let spec = SubtitleSpec {
             theme: SubtitleTheme::Karaoke,
             placement: Placement::Bottom,
+            lift: 0.0,
             cues: timed.cues.clone(),
         };
-        assert!(
-            spec.key_fields()[2].contains("|w,0.000,"),
-            "{:?}",
-            spec.key_fields()
-        );
+        let words = spec.key_fields(frame()).pop().expect("a cue");
+        assert!(words.contains("|w,0.000,"), "{words}");
         let mut later = timed.cues;
         later[0].words[1].start += 0.01;
         let moved = SubtitleSpec {
             cues: later,
             ..spec.clone()
         };
-        assert_ne!(spec.key_fields(), moved.key_fields());
+        assert_ne!(spec.key_fields(frame()), moved.key_fields(frame()));
     }
 }

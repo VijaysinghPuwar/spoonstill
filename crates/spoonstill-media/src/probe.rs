@@ -362,7 +362,11 @@ fn probe_once(
             command.args(["-show_frames", "-read_intervals", "%+#1"]);
         }
         Read::EveryFrame => {
-            command.args(["-count_frames"]);
+            // Without the deblocking a player finishes a frame with. It reads
+            // the same bitstream and gives out the same frames, damaged or
+            // whole, and nobody looks at these: 518 ms of processor against
+            // 666 for a scene of 156 frames (D-247).
+            command.args(["-skip_loop_filter", "all", "-count_frames"]);
         }
     }
     // `--` would be ideal, but ffprobe has no such separator. `-i` is what

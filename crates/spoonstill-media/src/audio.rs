@@ -692,12 +692,12 @@ fn decibels(energy: f64, count: usize) -> f32 {
 }
 
 /// What a WAV's own header says about the samples it holds.
-struct Samples {
-    channels: u16,
-    rate: u32,
-    bits: u16,
+pub(crate) struct Samples {
+    pub(crate) channels: u16,
+    pub(crate) rate: u32,
+    pub(crate) bits: u16,
     /// Bytes of sample data, already bounded by the file's real length.
-    bytes: u64,
+    pub(crate) bytes: u64,
 }
 
 /// Open a WAV and leave the reader at its first sample.
@@ -705,7 +705,7 @@ struct Samples {
 /// The same walk [`whole_wav`] makes, for the same reason: FFmpeg writes a
 /// `LIST` chunk between `fmt ` and `data`, and nothing promises which chunks
 /// another build writes.
-fn open_samples(path: &Path) -> Result<(std::fs::File, Samples), String> {
+pub(crate) fn open_samples(path: &Path) -> Result<(std::fs::File, Samples), String> {
     use std::io::{Read, Seek, SeekFrom};
 
     let unreadable = |e: std::io::Error| format!("cannot be read: {e}");

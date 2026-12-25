@@ -13,7 +13,7 @@ Turn a folder of pictures and narration into one finished MP4.
 <img src="assets/demo/render.avif" width="720" alt="Six illustrated scenes of a boy building a raft and sailing into a storm, each with a slow camera move and a cut on the narration, the spoken word highlighted in the subtitle">
 
 <sub>A real render of the six scenes in <a href="assets/demo/scenes"><code>assets/demo/scenes</code></a>: recap camera, a Kokoro voice,
-<code>pop</code> subtitles. Shown here without sound. Rebuilt with <code>make demo</code>.</sub>
+<code>follow</code> subtitles. Shown here without sound. Rebuilt with <code>make demo</code>.</sub>
 
 </div>
 
@@ -27,9 +27,9 @@ command-line tool, `still`. Both run the same engine.
 
 - **Narration**: your own recordings, text read by a neural voice (online or
   offline), or silence. Mix them in one film.
-- **Camera**: classic Ken Burns, or a recap camera with eased moves, punch,
-  whip and dissolve cuts, and depth parallax.
-- **Subtitles**: 20 styles, 8 of them timed word by word, and an optional
+- **Camera**: classic Ken Burns, or a recap camera that cuts cleanly, moves
+  slowly toward what matters in each picture, and adds depth parallax.
+- **Subtitles**: 22 styles, 9 of them timed word by word, and an optional
   `.srt`.
 - **Output**: H.264 and AAC in MP4, at 16:9, 9:16 or 1:1, from 720p to 4K.
 - **Caching**: scenes render in parallel and are cached by content, so a
@@ -224,24 +224,30 @@ Off by default, because burned-in text can only be removed by rendering again.
 
 ```bash
 still subtitles                                  # list the styles
-still render holiday --subtitles karaoke
+still render holiday --subtitles episode
 still render holiday --subtitles boxed --subtitle-position top
 still render holiday --no-subtitles --srt        # clean picture, .srt beside the film
 ```
 
 | | Styles |
 |---|---|
-| Static | `classic` (default), `boxed`, `band`, `card`, `punch`, `minimal`, `recap`, `bold`, `glow`, `pill`, `stranger`, `system` |
-| Word by word | `karaoke`, `pop`, `reveal`, `wordbox`, `storyglow`, `storybook`, `cinematic`, `lyric` |
+| Static | `classic` (default), `episode`, `boxed`, `band`, `card`, `punch`, `minimal`, `recap`, `bold`, `glow`, `pill`, `stranger`, `system` |
+| Word by word | `follow`, `karaoke`, `pop`, `reveal`, `wordbox`, `storyglow`, `storybook`, `cinematic`, `lyric` |
 
-`still subtitles` describes each one.
+`still subtitles` describes each one. `episode` and `follow` are made for long
+narrated films: a whole phrase at a time on one or two lines, in quiet white
+that does not move. In `follow` the word being said turns pale gold. When a
+picture has a sign or a status window where they would be, both sit just above
+it, so that neither covers the other.
 
 - The words come from the scene's text: the `.txt` it speaks, a `.txt` beside
   a recording, or the `caption` column. Recordings are not transcribed.
-- Lines change on the pauses in the audio, so your recordings are timed the
-  same way as synthesized speech. With the Kokoro install, word-by-word styles
-  are timed to the frame each word is heard; without it, words are placed from
-  the pauses, usually within a tenth of a second.
+- Lines break at punctuation and between phrases, and keep names, amounts and
+  "the ferry" together when they fit. They change on the pauses in the audio,
+  so your recordings are timed the same way as synthesized speech. With the
+  Kokoro install, word-by-word styles are timed to the frame each word is
+  heard; without it, words are placed from the pauses, usually within a tenth
+  of a second.
 - Sizes are fractions of the frame, so a style looks the same at 720p, at 4K
   and in a vertical film.
 - spoonstill draws the text itself, so FFmpeg needs no `libass` or
@@ -257,15 +263,24 @@ corners). The move is derived from the scene itself, so it varies across the
 film and stays the same on every re-render. To choose one yourself, set
 `zoom_direction` and `zoom_anchor` in `scenes.csv`.
 
-**`recap`** (`--camera recap`) is the look of story-recap videos: eased pushes,
-pulls, pans and drifts, with a grade and a vignette. Most cuts land with a
-short zoom punch and some whip or dissolve. A line that says time has passed
-("later", "meanwhile", "the next day") gets a dip to black or a dissolve. With
-the Kokoro install it also reads the pictures: moves aim at points of
-interest, pushes go into thought bubbles, action panels get sharper cuts, and
-a depth model lets near and far parts slide against each other (`--living off`
-turns that off). In a wide film a tall panel with the time for it may be read
-down, top to bottom, the way a webtoon is.
+**`recap`** (`--camera recap`) is for story recaps: slow pushes, pulls and
+drifts, with a grade and a vignette, and cuts that are only cuts. Some pictures
+are held until the line turns and then approached, and after a blow the camera
+eases out to show what it did. However close it goes, it takes next to nothing
+off the top of a picture, because that is where the faces are. A picture with
+writing in it, such as a sign or a status window, is held almost still so that
+it can be read.
+
+Now and then a cut is more than a cut: a short dissolve where the story jumps
+in time or place, or a small push that settles where something really strikes. No
+ten scenes in a row ever hold two of them, a quiet stretch may have none, and the
+log says which scenes were chosen and why.
+
+With the Kokoro install it also reads the pictures: moves aim at points of
+interest and at thought bubbles, and a depth model lets near and far parts
+slide against each other (`--living off` turns that off). In a wide film a tall
+picture is shown whole. One that is a strip of panels may be read down, top to
+bottom, the way a webtoon is.
 
 ## Size and shape
 
@@ -304,8 +319,8 @@ so and suggest a `--short-edge` that avoids upscaling.
   changing one line in a 500-scene film re-encodes one scene. The cache also
   keeps the scenes of your last two different renders, so switching a style or
   voice and back is free (`--keep-cache` keeps everything).
-- A damaged cached scene is caught when the film is joined and discarded; the
-  next render rebuilds it.
+- A damaged cached scene is found when the film is joined, and drawn again in the
+  same render.
 - When a hardware encoder (VideoToolbox on macOS; NVENC, AMF or Quick Sync on
   Windows) passes a one-frame test, renders use it. Frames are still drawn on the CPU; the card only encodes.
   Windows Media Foundation is never picked on its own, because it measured
@@ -314,10 +329,11 @@ so and suggest a `--short-edge` that avoids upscaling.
   every run.
 
 Measured: 500 classic scenes at 1080p in about 2.5 minutes on Apple Silicon,
-encoding on the processor. 30 recap scenes at 1440p in 54 s with an RTX 3060,
-against 98 s on the Ryzen 7 7700X's CPU alone. The numbers, and the commands that
-reproduce them, are in [`ffmpeg-findings.md`](ffmpeg-findings.md) and
-[`decisions.md`](decisions.md).
+encoding on the processor. A 50-minute recap film of 572 scenes at 1080p in 14
+minutes on an M2 Pro, its narration already recorded, and 27 s when nothing has
+changed. 30 recap scenes at 1440p in 54 s with an RTX 3060, against 98 s on the
+Ryzen 7 7700X's CPU alone. The numbers, and the commands that reproduce them, are
+in [`ffmpeg-findings.md`](ffmpeg-findings.md) and [`decisions.md`](decisions.md).
 
 ## Commands
 
@@ -442,7 +458,7 @@ still diagnostics export --project holiday --out report.txt
 | *N files are part-way through a rename* | A move or remove was interrupted. Any `still move` or `still remove` on the project puts the files back. |
 | *characters no bundled font can draw* | The subtitle uses a script that is not drawn yet. |
 | *edge does not offer a voice called …* | `still voices --use` was given a voice Microsoft's list no longer has. Pick one from `still voices`. |
-| *the film is missing scene N* | A cached scene was damaged and has been discarded. Render again. |
+| *the film is missing scene N* | The scene drawn just now cannot be read back, or its damaged file could not be deleted. The message names the file and what to do. If it comes back, the disk is failing. |
 
 A failed or stopped render never leaves a broken film: the output is written to
 a temporary file and moved into place only after it passes its checks.
@@ -470,14 +486,15 @@ flowchart TD
     A["import and validate"] --> B["lock the project"]
     B --> C["audio pool: speak, normalize, measure"]
     C -->|"each scene as its audio lands"| D["render pool: draw, encode, check profile"]
-    D --> E["join by stream copy"]
+    D --> E["join the pictures by stream copy, encode the sound as one track"]
     E --> F["check the film's length and profile"]
 ```
 
-Each scene renders to its own segment, and each recap cut is drawn at the start
-of the scene it opens, from the last frame of the one before. That is what
+Each scene renders to its own segment, and a recap dissolve is drawn at the
+start of the scene it opens, from the last frame of the one before. That is what
 lets scenes render in parallel, be cached one by one, and be joined without
-re-encoding.
+encoding a picture twice. The narrations become one continuous track, so the
+sound does not drift from the picture over a long film.
 
 | Crate | Role |
 |---|---|
@@ -522,23 +539,23 @@ make demo       # rebuild the animation at the top of this page
 ```
 
 `make gates` renders real media and checks properties of the result.
-It runs 40 checks and prints pass or fail for each. Before pushing a change,
+It runs 41 checks and prints pass or fail for each. Before pushing a change,
 run `make lint && make test && make gates`.
 
 CI runs on every push to `master` and on pull requests: a dependency audit;
 format, clippy and the full test suite on macOS and on Windows; both install
 scripts; the app updating itself on both systems; and, on macOS, the
-40 `make gates` checks.
+41 `make gates` checks.
 
 | | |
 |---|---|
-| Rust | **~78,000 lines** across 6 crates and the Tauri app |
-| UI | ~6,100 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1128 `#[test]` functions** and 26 integration suites |
+| Rust | **~86,700 lines** across 6 crates and the Tauri app |
+| UI | ~6,300 lines of hand-written HTML, CSS and JS; no framework, no build step |
+| Tests | **1220 `#[test]` functions** and 27 integration suites |
 
 | Document | |
 |---|---|
-| [`decisions.md`](decisions.md) | 213 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 220 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones and their exit gates. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks, with commands to reproduce them. |
 | [`PROCESS.md`](PROCESS.md) | How changes are made and proven. |

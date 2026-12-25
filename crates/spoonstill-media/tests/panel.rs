@@ -1,19 +1,22 @@
 //! A picture that is not the frame's shape, read back off rendered frames
 //! (D-240): all of it there, on a darkened blur of itself, with edges that
-//! stay straight while its depth moves.
+//! stay straight while its depth moves, and its head still on screen when the
+//! camera has been over it (D-249).
 
 mod common;
 
 use std::path::{Path, PathBuf};
 
-use spoonstill_core::living::{Living, PANEL_AMPLITUDE};
+use spoonstill_core::bubble::SceneEnergy;
+use spoonstill_core::living::{Living, PANEL_AMPLITUDE, camera};
 use spoonstill_core::motion::{build_filter, final_frame_filter};
-use spoonstill_core::shot::{Ease, Key, Shot, ShotKind};
+use spoonstill_core::shot::{self, Ease, Key, Shot, ShotInput, ShotKind};
 use spoonstill_core::transition::Transition;
 use spoonstill_core::{
     Anchor, Aspect, Camera, Fit, MotionKind, MotionSpec, OutputSpec, SourceGeometry,
 };
 use spoonstill_media::command::FfmpegCommand;
+use spoonstill_media::lettering;
 use spoonstill_media::living::{Drawer, LivingShot};
 use spoonstill_media::scene::{Cancel, PreviousShot, SceneRequest, TransitionIn, render_scene};
 
@@ -162,7 +165,7 @@ fn slide() -> Shot {
         kind: ShotKind::Pan,
         keys: [key(0.0, 0.4), key(1.0, 0.6), key(1.0, 0.6)],
         count: 2,
-        ease: Ease::InOutSine,
+        eases: [Ease::Even; 2],
         bubble: false,
     }
 }
@@ -220,10 +223,6 @@ fn a_panels_depth_is_read_where_the_picture_is() {
         keys: [key(0.0), key(1.0), key(1.0)],
         ..slide()
     };
-    let mut motion =
-        MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap);
-    motion.shot = Some(shot);
-    motion.punch_in = false;
     let living = Living {
         amp: PANEL_AMPLITUDE,
         dx: 1.0,
@@ -242,7 +241,6 @@ fn a_panels_depth_is_read_where_the_picture_is() {
         panel(),
         output,
         Fit::Blur,
-        motion,
         shot,
         &LivingShot { depth, living },
         30,
@@ -284,9 +282,6 @@ fn a_living_panels_edges_stay_straight() {
     common::run(c);
     let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).expect("1080p");
     let depth = split_depth(&dir);
-    let mut motion =
-        MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap);
-    motion.shot = Some(slide());
     let drawer = |amp: f64, breath: f64| {
         let living = Living {
             amp,
@@ -303,7 +298,6 @@ fn a_living_panels_edges_stay_straight() {
             panel(),
             output,
             Fit::Blur,
-            motion,
             slide(),
             &LivingShot {
                 depth: depth.clone(),
@@ -420,5 +414,128 @@ fn a_panel_dissolves_into_a_panel() {
         assert!(rows[0][10] > 110 && rows[0][10] < 160, "on its grey blur");
         assert_eq!(bright(&rows[29]), 0);
         assert!(rows[29].iter().all(|&v| v < 30));
+    }
+}
+
+/// D-249. The camera read a third of all tall pictures down, so one that was a
+/// single drawing ended on the hem of a coat, its face gone half way through the
+/// line about it. And any other move took its room from the top as gladly as
+/// from the bottom, which is through the eyes of whoever stands there. The head
+/// is on screen now, all of it, from the first frame to the last, whatever the
+/// move and however low the thing it goes to. A strip of panels is still read
+/// down.
+#[test]
+fn a_drawing_keeps_its_head_and_a_tall_strip_is_read_down() {
+    let dir = common::out_dir("panel-tall");
+    let output = OutputSpec::new(Aspect::Landscape16x9, 360, 30).expect("360p");
+    let tall = SourceGeometry::new(540, 960, 1, 1).expect("a real size");
+    // A red head at the top of a wall of every shade, and the same with a
+    // gutter lower down.
+    let picture = |name: &str, gutter: &str| {
+        let path = dir.join(name);
+        let mut c = FfmpegCommand::new(common::tools().ffmpeg());
+        c.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .arg("-i")
+            .arg(format!(
+                "nullsrc=s=540x960,format=yuv444p,\
+                 geq=lum='40+mod(X*3+Y*5,150)':cb=128:cr=128,\
+                 drawbox=200:36:140:120:red:fill{gutter}"
+            ))
+            .args(["-frames:v", "1"])
+            .arg(&path);
+        common::run(c);
+        path
+    };
+    let drawing = picture("drawing.png", "");
+    let strip = picture("strip.png", ",drawbox=0:500:540:14:white:fill");
+    let look = |picture: &Path| {
+        let seen = lettering::read(&common::tools(), picture, tall, &Cancel::new());
+        seen.expect("a look at it").stacked
+    };
+    let (one, several) = (look(&drawing), look(&strip));
+    assert!(!one && several);
+    let scene = |stacked, seed| ShotInput {
+        seconds: 6.0,
+        points: [(0.5, 0.95), (0.5, 0.8)],
+        bubble: None,
+        energy: SceneEnergy::Normal,
+        panel: tall.panel(&output, Fit::Blur),
+        to_read: false,
+        stacked,
+        turn: None,
+        settles: false,
+        seed,
+    };
+    // How much of the head is on screen in the first frame, the middle one and
+    // the last: 1 is all of it, at whatever size the camera shows it.
+    let head = |name: &str, picture: &Path, shot: Shot| {
+        let out = dir.join(format!("{name}.mp4"));
+        let narration = common::narration(1.0);
+        let mut request = SceneRequest::new(picture.to_path_buf(), narration, out.clone(), output);
+        request.motion = Some(MotionSpec {
+            shot: Some(shot),
+            ..MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap)
+        });
+        request.fit = Fit::Blur;
+        render_scene(
+            &common::tools(),
+            &request,
+            &Cancel::new(),
+            &spoonstill_core::diagnostics::Noop,
+            &mut |_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let pixels = (output.width() * output.height()) as usize;
+        let all = frames(&dir, "frames.yuv", &out, "null");
+        let count = all.len() / (3 * pixels);
+        [0, count / 2, count - 1].map(|n| {
+            let red = &all[3 * pixels * n + 2 * pixels..3 * pixels * (n + 1)];
+            let red = red.iter().filter(|v| **v > 200).count();
+            let (z, _, _) = camera(&shot, n as f64 / (count - 1) as f64);
+            let whole = 140.0 * 120.0 * (360.0 / 960.0 * z).powi(2);
+            red as f64 / whole
+        })
+    };
+
+    let scroll = (0..100)
+        .map(|seed| shot::plan(&[scene(several, seed)])[0])
+        .find(|shot| shot.kind == ShotKind::Scroll)
+        .expect("a strip is read down");
+    let [first, _, last] = head("strip", &strip, scroll);
+    assert!(
+        first > 0.9 && last == 0.0,
+        "read down: {first}, then {last}"
+    );
+
+    for kind in [
+        ShotKind::Push,
+        ShotKind::Pull,
+        ShotKind::Drift,
+        ShotKind::Reveal,
+        ShotKind::Context,
+        ShotKind::Settle,
+    ] {
+        let shot = (0..400)
+            .map(|seed| {
+                let this = ShotInput {
+                    turn: (kind == ShotKind::Reveal).then_some(0.3),
+                    settles: kind == ShotKind::Settle,
+                    ..scene(one, seed)
+                };
+                // Only after a blow does the camera come back out.
+                let blow = ShotInput {
+                    energy: SceneEnergy::Impact,
+                    ..this
+                };
+                if kind == ShotKind::Context {
+                    shot::plan(&[blow, this])[1]
+                } else {
+                    shot::plan(&[this])[0]
+                }
+            })
+            .find(|shot| shot.kind == kind)
+            .unwrap_or_else(|| panic!("no {kind:?}"));
+        let seen = head(kind.as_str(), &drawing, shot);
+        assert!(seen.iter().all(|share| *share > 0.93), "{seen:?}: {shot:?}");
     }
 }

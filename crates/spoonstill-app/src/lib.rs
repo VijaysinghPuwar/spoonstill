@@ -31,7 +31,9 @@ pub mod tooling;
 pub mod voice;
 
 pub use audio::{AudioCache, AudioError, ResolvedAudio};
-pub use film::{FilmError, FilmEvent, RenderProjectOptions, RenderedFilm, render_project};
+pub use film::{
+    FilmError, FilmEvent, RenderProjectOptions, RenderedFilm, SceneFailure, render_project,
+};
 pub use formats::{AspectChoice, SizeChoice};
 pub use import::{
     ImportError, MediaCheck, Mode, ProbeCheck, Project, ResolvedScene, Role, SkipProbe,

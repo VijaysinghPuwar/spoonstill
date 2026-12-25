@@ -637,6 +637,7 @@ mod unix {
     use spoonstill_media::concat::{Expectation, concat};
     use spoonstill_media::profile::SegmentProfile;
     use spoonstill_media::scene::Cancel;
+    use spoonstill_media::sound::Sound;
     use spoonstill_media::tools::Tools;
 
     /// How long the test is willing to wait for a cancelled join to come back.
@@ -684,6 +685,12 @@ mod unix {
                 let result = concat(
                     &Tools::from_env(),
                     &segments,
+                    // Never opened: FFmpeg stops at the segment before it.
+                    &Sound {
+                        path: dest.with_extension("aac"),
+                        packets: 11,
+                        reused: false,
+                    },
                     &dest,
                     &Expectation {
                         profile: &profile,

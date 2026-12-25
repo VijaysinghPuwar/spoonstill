@@ -258,6 +258,16 @@ gate_render() {
     echo "video duration $video vs scene sum $sum (tolerance one frame)"; return 1; }
   awk -v a="$film" -v b="$sum" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d <= 1/30 + 1024/48000 + 0.001) }' || {
     echo "container duration $film vs scene sum $sum"; return 1; }
+
+  # And the sound is that long to a player that plays its packets end to end,
+  # as Chrome does. Scenes joined packet by packet carried up to two each that
+  # are not in the film, and sixty of them ended 1.7 s behind (D-251).
+  local packets
+  packets=$(ffprobe -v error -count_packets -select_streams a:0 \
+    -show_entries stream=nb_read_packets -of csv=p=0 "$WORK/film.mp4")
+  awk -v p="$packets" -v b="$sum" \
+    'BEGIN { over = p * 1024 / 48000 - b; exit !(over > 0 && over <= 2 * 1024 / 48000 + 0.001) }' || {
+    echo "$packets packets of sound over $sum s of scenes"; return 1; }
 }
 check "still render — the film's duration is the sum of its scenes, within a frame" gate_render
 
@@ -283,6 +293,11 @@ gate_reuse() {
   local out
   out=$("$STILL" render "$RENDERABLE" --out "$WORK/again.mp4" --jobs 4) || return 1
   grep -q '6 narrations from cache, 6 segments reused' <<<"$out" || { echo "$out"; return 1; }
+
+  # And the film's sound, which gate 3's last render encoded (D-251).
+  local encoded
+  encoded=$(cat "$RENDERABLE/.spoonstill/logs/"*.jsonl | grep -c "the film's sound encoded")
+  [ "$encoded" = "1" ] || { echo "the sound was encoded $encoded times over two runs"; return 1; }
 }
 check "a second run reuses every narration and every segment" gate_reuse
 
@@ -441,6 +456,10 @@ gate_bounded_cache() {
   n=$(ls "$seg" | wc -l | tr -d " ")
   [ "$n" -le 12 ] || { echo "cache grew to $n files, bound is 12"; return 1; }
 
+  # Five looks and one sound: what a caption looks like is not heard (D-251).
+  n=$(ls "$proj/$STATE/cache/sound" | wc -l | tr -d " ")
+  [ "$n" = "1" ] || { echo "five looks left $n sound tracks"; return 1; }
+
   # And the point of keeping spares: the previous two themes still render for
   # free. A sweep that kept only the live set would re-encode every scene.
   local out
@@ -575,6 +594,21 @@ gate_reuse_checks_length() {
   n=$("$FFPROBE" -v error -select_streams v:0 -count_frames \
     -show_entries stream=nb_read_frames -of csv=p=0 "$WORK/wronglen2.mp4")
   [ "$n" = "300" ] || { echo "film has $n frames, expected 300"; return 1; }
+
+  # A hole in one saved scene, its header whole: only the join can tell. The
+  # same render draws that scene again and makes the film, and says so (D-252).
+  local size
+  size=$(wc -c <"$long")
+  dd if=/dev/zero of="$long" bs=1 seek=$((size / 3)) count=$((size / 3)) \
+    conv=notrunc 2>/dev/null || return 1
+  out=$("$STILL" render "$proj" --out "$WORK/wronglen3.mp4" 2>&1) || {
+    echo "a saved scene with a hole in it stopped the film:"; echo "$out"; return 1; }
+  grep -q "scene 002 is damaged, so it is being drawn again" <<<"$out" || {
+    echo "the scene drawn again was not named:"; echo "$out"; return 1; }
+  grep -q "1 segment reused" <<<"$out" || {
+    echo "expected only the damaged segment to be drawn again:"; echo "$out"; return 1; }
+  cmp -s "$WORK/wronglen2.mp4" "$WORK/wronglen3.mp4" || {
+    echo "the repaired film is not the film it was"; return 1; }
 }
 check "a cached segment of the wrong length is re-rendered, not reused" \
   gate_reuse_checks_length
@@ -827,6 +861,99 @@ gate_subtitle_file() {
 }
 check "a caption changes on its narration's pause, and --srt saves it re-encoding nothing" \
   gate_subtitle_file
+
+# --- gate 4i: a Recap film cuts (D-249) -------------------------------------
+# An effect on every cut is what this camera used to do, and what the author
+# asked to be rid of. So the claim is made of a finished film and read off its
+# frames: fourteen scenes, each a picture of one box — light on dark, then dark
+# on light, by turns — and one line that opens three weeks later. How light a
+# frame is says how large its box is, so it says all three things that matter:
+# whether a cut is one frame, whether anything pushes, slides or fades after
+# it, and whether the one dissolve is really there. A film with no accent at
+# all would pass the first two.
+#
+# The box is what makes this a check. On plain grey pictures a punch changes no
+# pixel, and v0.1.38, which punched on nearly every one of these cuts, passed.
+#
+# Drawn twice, with one worker and with four: which scene gets the accent, and
+# every shot, is decided before anything is rendered (D-077).
+gate_recap_cuts() {
+  local proj="$WORK/recap-cuts"
+  local film="$WORK/recap-cuts.mp4"
+  mkdir -p "$proj"
+  local lines=(
+    "The mill stood at the end of a long lane."
+    "Nobody had lived in the house beside it for years."
+    "A girl came by with two buckets and a dog."
+    "She set the buckets down and looked at the wheel."
+    "The dog lay in the shade of the wall."
+    "An old man leaned over the gate to watch them."
+    "He asked her what she meant to do with it."
+    "She said that she would grind her own flour."
+    "The old man laughed until he had to sit down."
+    "She picked up both buckets and went inside."
+    "The floor was soft, and most of the roof was gone."
+    "Three weeks later, the wheel was turning again."
+    "The old man stood at the gate with a sack of wheat."
+    "She let him wait there for a little while."
+  )
+  local i n field box
+  for i in "${!lines[@]}"; do
+    n=$(printf '%03d' $((i + 1)))
+    field=0x101010; box=0xf0f0f0
+    if ((i % 2)); then field=0xf0f0f0; box=0x101010; fi
+    "$FFMPEG" -y -loglevel error -f lavfi \
+      -i "color=c=$field:s=640x360,drawbox=x=160:y=90:w=320:h=180:color=$box:t=fill" \
+      -frames:v 1 "$proj/$n.png" || return 1
+    "$FFMPEG" -y -loglevel error -f lavfi -i "sine=frequency=$((300 + i * 20)):duration=1.2" \
+      -ar 48000 -ac 1 "$proj/$n.wav" || return 1
+    echo "${lines[$i]}" > "$proj/$n.txt"
+  done
+  printf 'short_edge: 360\nfps: 30\ncamera: recap\n' > "$proj/project.yaml"
+
+  # Without the kit that reads pictures, whichever machine this is.
+  local out
+  out=$(SPOONSTILL_KOKORO_ROOT="$WORK/no-kit" \
+    "$STILL" render "$proj" --out "$film" --no-subtitles --jobs 4 2>&1) || { echo "$out"; return 1; }
+
+  # The light on every frame, thirty-six to a scene.
+  "$FFMPEG" -v error -i "$film" \
+    -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -an -f null - \
+    | sed -n 's/.*YAVG=//p' > "$WORK/recap-light.txt"
+  awk '
+    { scene = int((NR - 1) / 36) + 1; at = (NR - 1) % 36
+      step = $1 - before; if (step < 0) step = -step; before = $1
+      if (scene == 1) next            # the opening fade
+      # 0.4 s is twelve frames, and the thirteenth is the first without it.
+      if (scene == 12 && at <= 12) { if (step > 1) dissolving++; next }
+      if (at == 0) { if (step < 40) soft = soft " " scene; next }
+      if (step > worst) { worst = step; worst_at = scene "+" at }
+      if (step > 1) moved[scene] = 1 }
+    END {
+      if (NR != 504) { print NR " frames, not 504"; exit 1 }
+      for (scene in moved) list = list " " scene
+      if (list != "") {
+        print "something happens after the cut in scenes" list " (most at " worst_at ": " worst ")"
+        exit 1 }
+      if (soft != "") { print "the cut is not one frame into scenes" soft; exit 1 }
+      if (dissolving < 9) { print "scene 12 does not dissolve"; exit 1 }
+    }' "$WORK/recap-light.txt" || return 1
+
+  # And the run says which it chose, and that it chose nothing else.
+  grep -h '"accents planned"' "$proj/$STATE"/logs/*.jsonl \
+    | grep -q '"dissolves":"1","settles":"0"' || {
+    echo "not one dissolve and nothing else:"
+    grep -h '"accent' "$proj/$STATE"/logs/*.jsonl; return 1; }
+
+  rm -rf "${proj:?}/$STATE"
+  SPOONSTILL_KOKORO_ROOT="$WORK/no-kit" \
+    "$STILL" render "$proj" --out "$WORK/recap-serial.mp4" --no-subtitles --jobs 1 \
+    >/dev/null 2>&1 || return 1
+  cmp "$film" "$WORK/recap-serial.mp4" || {
+    echo "one worker and four drew different films"; return 1; }
+}
+check "a Recap film cuts, dissolves where time passes, and is the same at any --jobs" \
+  gate_recap_cuts
 
 # --- gate 5: two renders of one project do not interleave -------------------
 # D-113. The lock is the operating system's, taken with `File::try_lock`, so

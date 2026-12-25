@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 use spoonstill_core::living::Living;
 use spoonstill_core::motion::{Anchor, Camera, MotionKind, MotionSpec};
 use spoonstill_core::shot::{Ease, Key, Shot, ShotKind};
-use spoonstill_core::{Aspect, Fit, OutputSpec};
+use spoonstill_core::transition::Transition;
+use spoonstill_core::{Aspect, Fit, OutputSpec, SourceGeometry};
+use spoonstill_media::command::FfmpegCommand;
 use spoonstill_media::living::LivingShot;
-use spoonstill_media::scene::{Cancel, SceneRequest, render_scene};
+use spoonstill_media::scene::{Cancel, PreviousShot, SceneRequest, TransitionIn, render_scene};
 
 const W: u32 = 1600;
 const H: u32 = 900;
@@ -67,7 +69,7 @@ fn pan() -> Shot {
         kind: ShotKind::Pan,
         keys: [key(0.0, 0.3), key(1.0, 0.7), key(1.0, 0.7)],
         count: 2,
-        ease: Ease::InOutSine,
+        eases: [Ease::Even; 2],
         bubble: false,
     }
 }
@@ -83,7 +85,7 @@ fn still_shot() -> Shot {
         kind: ShotKind::Drift,
         keys: [key(0.0), key(1.0), key(1.0)],
         count: 2,
-        ease: Ease::InOutSine,
+        eases: [Ease::Even; 2],
         bubble: false,
     }
 }
@@ -214,18 +216,205 @@ fn the_near_box_slides_against_the_far_field_by_recap_forges_amount() {
     }
 }
 
+/// D-247. The vignette was FFmpeg's, a mask it worked out again in every scene
+/// and laid over every frame; for a drawn picture it is the drawer's own. A
+/// picture of one colour looks the same wherever the camera is, so what is left
+/// to compare is the grade and the vignette — and the segment that `zoompan`'s
+/// path makes and the one the drawer makes hold the same frames, bit for bit.
+#[test]
+fn the_drawn_vignette_is_the_filters_bit_for_bit() {
+    let dir = common::out_dir("living-vignette");
+    let depth = depth_map(&dir);
+    let output = OutputSpec::new(Aspect::Landscape16x9, 720, 30).unwrap();
+    let hash_of_frames = |segment: &Path| {
+        let out = segment.with_extension("md5");
+        let mut c = FfmpegCommand::new(common::tools().ffmpeg());
+        c.args(["-hide_banner", "-loglevel", "error", "-y"])
+            .input(segment)
+            .args(["-map", "0:v", "-f", "framemd5"])
+            .arg(&out);
+        common::run(c);
+        std::fs::read_to_string(out).expect("a line a frame")
+    };
+    let mut films = Vec::new();
+    for colour in ["0x8a5f3c", "0x1d3f86", "0xe9e4d8"] {
+        let picture = dir.join(format!("{colour}.png"));
+        let mut c = FfmpegCommand::new(common::tools().ffmpeg());
+        c.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .arg("-i")
+            .arg(format!("color=c={colour}:s=1600x900,format=rgb24"))
+            .args(["-frames:v", "1"])
+            .arg(&picture);
+        common::run(c);
+        let segment = |living: Option<LivingShot>| {
+            let path = if living.is_some() {
+                "drawn"
+            } else {
+                "filtered"
+            };
+            let out = dir.join(format!("{colour}-{path}.mp4"));
+            let mut request =
+                SceneRequest::new(picture.clone(), common::narration(0.5), out.clone(), output);
+            let mut motion =
+                MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap);
+            motion.shot = Some(still_shot());
+            request.motion = Some(motion);
+            request.living = living;
+            request.encode.preset = "veryfast".to_string();
+            render_scene(
+                &common::tools(),
+                &request,
+                &Cancel::new(),
+                &spoonstill_core::diagnostics::Noop,
+                &mut |_| {},
+            )
+            .unwrap_or_else(|e| panic!("{colour} {path}: {e}"));
+            hash_of_frames(&out)
+        };
+        let filtered = segment(None);
+        let drawn = segment(Some(LivingShot {
+            depth: depth.clone(),
+            living: flat(0.0),
+        }));
+        assert_eq!(filtered, drawn, "{colour}");
+        assert!(filtered.lines().filter(|l| !l.starts_with('#')).count() >= 15);
+        films.push(filtered);
+    }
+    films.dedup();
+    assert_eq!(films.len(), 3, "three colours are three films");
+}
+
+/// D-250. An FFmpeg that takes its frames from us is not waited for on Stop.
+///
+/// The stand-in decodes the picture and then reads none of the frames, as an
+/// FFmpeg does that is held up writing to a disk that has stalled. The bound is
+/// the time the old ladder spent asking it to finish, which nothing can be
+/// quicker than that asks first.
+#[cfg(unix)]
+#[test]
+fn stop_does_not_wait_for_an_ffmpeg_that_cannot_be_asked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = common::out_dir("living_stop");
+    let started = dir.join("started");
+    let stand_in = dir.join("ffmpeg");
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *pipe:0*) : >'{}'; exec sleep 30;; esac\nexec '{}' \"$@\"\n",
+        started.display(),
+        common::tools().ffmpeg().display()
+    );
+    std::fs::write(&stand_in, script).unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tools = spoonstill_media::Tools::at(&stand_in, common::tools().ffprobe());
+
+    let mut request = SceneRequest::new(
+        common::boxed_still(W, H, BOX_W, BOX_H),
+        common::narration(3.0),
+        dir.join("stopped.mp4"),
+        OutputSpec::new(Aspect::Landscape16x9, 360, 30).unwrap(),
+    );
+    let mut motion =
+        MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap);
+    motion.shot = Some(still_shot());
+    request.motion = Some(motion);
+    request.living = Some(LivingShot {
+        depth: depth_map(&dir),
+        living: flat(0.5),
+    });
+
+    let cancel = Cancel::new();
+    let (waited, error) = std::thread::scope(|scope| {
+        let render = scope.spawn(|| {
+            render_scene(
+                &tools,
+                &request,
+                &cancel,
+                &spoonstill_core::diagnostics::Noop,
+                &mut |_| {},
+            )
+        });
+        while !started.exists() && !render.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let asked = std::time::Instant::now();
+        cancel.request();
+        let outcome = render.join().expect("the render came back");
+        (asked.elapsed(), outcome.expect_err("it was stopped"))
+    });
+    assert!(error.was_stopped(), "{error}");
+    assert!(
+        waited < spoonstill_media::command::CANCEL_GRACE,
+        "Stop took {waited:?}"
+    );
+}
+
+/// D-253. A scene whose living picture cannot be drawn is a scene all the same,
+/// and is not left under the name of the one that was asked for. It used to be,
+/// and stood flat in every film made after.
+#[test]
+fn a_scene_that_could_not_be_drawn_living_is_not_kept_as_one_that_was() {
+    let dir = common::out_dir("living_stand_in");
+    let still = common::boxed_still(W, H, BOX_W, BOX_H);
+    let (asked, flat_one) = (dir.join("asked.mp4"), dir.join("flat.mp4"));
+    let motion = MotionSpec {
+        shot: Some(still_shot()),
+        ..MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap)
+    };
+    let living = |depth: PathBuf| LivingShot {
+        depth,
+        living: flat(0.5),
+    };
+    let (there, gone) = (depth_map(&dir), dir.join("gone.depth"));
+    let made = |own: &Path, before: &Path| {
+        let _ = (
+            std::fs::remove_file(&asked),
+            std::fs::remove_file(&flat_one),
+        );
+        let mut request = SceneRequest::new(
+            still.clone(),
+            common::narration(0.5),
+            asked.clone(),
+            OutputSpec::new(Aspect::Landscape16x9, 360, 30).unwrap(),
+        );
+        request.stand_in = Some(flat_one.clone());
+        request.motion = Some(motion);
+        request.living = Some(living(own.to_path_buf()));
+        request.transition = Some(TransitionIn {
+            kind: Transition::Dissolve,
+            frames: 6,
+            previous: Some(PreviousShot {
+                image: still.clone(),
+                geometry: SourceGeometry::new(W, H, 1, 1).unwrap(),
+                motion,
+                living: Some(living(before.to_path_buf())),
+            }),
+        });
+        let made = render_scene(
+            &common::tools(),
+            &request,
+            &Cancel::new(),
+            &spoonstill_core::diagnostics::Noop,
+            &mut |_| {},
+        )
+        .expect("a scene all the same");
+        assert_eq!(made.frames, 15);
+        (made.path, asked.exists(), flat_one.exists())
+    };
+    assert_eq!(made(&there, &there), (asked.clone(), true, false));
+    // Its own picture, and the one it dissolves out of.
+    assert_eq!(made(&gone, &there), (flat_one.clone(), false, true));
+    assert_eq!(made(&there, &gone), (flat_one.clone(), false, true));
+}
+
 /// How long one 1080p frame takes to draw, single-threaded. Not a gate;
 /// `cargo test --release -- --ignored --nocapture` prints it.
 #[test]
 #[ignore = "a timing, not a check"]
 fn time_one_frame() {
-    use spoonstill_core::SourceGeometry;
     use spoonstill_media::living::Drawer;
     let dir = common::out_dir("living-timing");
     let depth = depth_map(&dir);
     let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
-    let motion =
-        MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap);
     let living = Living {
         amp: 0.0085,
         rot: 0.6,
@@ -238,7 +427,6 @@ fn time_one_frame() {
         SourceGeometry::new(W, H, 1, 1).unwrap(),
         output,
         Fit::Crop,
-        motion,
         pan(),
         &LivingShot { depth, living },
         120,
