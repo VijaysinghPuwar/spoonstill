@@ -825,11 +825,13 @@ enum ProgressView {
         reused: bool,
     },
     /// A line the voice service faltered on, asked for again after the
-    /// other scenes (D-231). Not a failure yet.
+    /// other scenes (D-231), or a picture that was not drawn, drawn again
+    /// after them (D-254). Not a failure yet.
     Retrying {
         index: usize,
         id: String,
         detail: String,
+        drawing: bool,
     },
     Failed {
         index: usize,
@@ -1064,7 +1066,8 @@ impl spoonstill_app::MediaCheck for RememberedProbe<'_> {
         &self,
         path: &std::path::Path,
         role: spoonstill_app::Role,
-    ) -> Result<Option<spoonstill_core::SourceGeometry>, String> {
+    ) -> Result<Option<spoonstill_app::Measured>, String> {
+        use spoonstill_app::Measured::Still;
         let meta = std::fs::metadata(path).ok();
         let key = (
             path.to_path_buf(),
@@ -1073,11 +1076,17 @@ impl spoonstill_app::MediaCheck for RememberedProbe<'_> {
             meta.and_then(|m| m.modified().ok()),
         );
         if let Some(known) = self.memo.lock().ok().and_then(|m| m.get(&key).copied()) {
-            return Ok(known);
+            return Ok(known.map(Still));
         }
         let answer = self.inner.check(path, role)?;
+        // A recording's length is not kept: only a render plans by it, and a
+        // render asks the probe itself.
+        let size = match answer {
+            Some(Still(size)) => Some(size),
+            _ => None,
+        };
         if let Ok(mut memo) = self.memo.lock() {
-            memo.insert(key, answer);
+            memo.insert(key, size);
         }
         Ok(answer)
     }
@@ -1506,7 +1515,7 @@ fn edited_scene(scene: &spoonstill_app::ResolvedScene) -> EditedScene {
 
 /// The voices-on-this-computer kit, for the window's install prompt (D-226):
 /// whether it speaks, and whether it also has the models the Recap camera
-/// uses — thought bubbles (D-223) and living pictures (D-225).
+/// looks at pictures with (D-225, D-254).
 #[derive(Debug, Clone, Serialize)]
 struct VoiceKitView {
     ready: bool,
@@ -2249,6 +2258,9 @@ struct RenderRequest {
     /// Living pictures under the Recap camera (D-225). `None` is on.
     #[serde(default)]
     living: Option<bool>,
+    /// Transitions under the Recap camera (D-254). `None` is on.
+    #[serde(default)]
+    transitions: Option<bool>,
     /// How fast the lines are read, 0.5 to 2.0. `None` is the voice's own pace.
     #[serde(default)]
     voice_speed: Option<f64>,
@@ -2481,6 +2493,7 @@ async fn render_project_inner(
         provider,
         camera,
         living,
+        transitions,
         voice_speed,
     } = request;
 
@@ -2573,6 +2586,7 @@ async fn render_project_inner(
                 provider,
                 camera,
                 living,
+                transitions,
                 fit,
                 voice_speed: voice_speed.filter(|s| s.is_finite() && (*s - 1.0).abs() > 1e-9),
                 out,
@@ -2907,7 +2921,17 @@ fn view_of(event: FilmEvent) -> ProgressView {
             reused,
         },
         FilmEvent::Workers { jobs } => ProgressView::Workers { jobs },
-        FilmEvent::Retrying { index, id, detail } => ProgressView::Retrying { index, id, detail },
+        FilmEvent::Retrying {
+            index,
+            id,
+            detail,
+            drawing,
+        } => ProgressView::Retrying {
+            index,
+            id,
+            detail,
+            drawing,
+        },
         // The row says it in a line; the whole of it comes with the render's
         // own answer, which is one `StoppedView` for all of them.
         FilmEvent::Failed { index, id, detail } => ProgressView::Failed {

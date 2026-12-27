@@ -112,6 +112,8 @@ let chosenCamera = null;
 // are read (1 is the voice's own pace). Overrides for the next render.
 let chosenLiving = true;
 let chosenSpeed = 1;
+// D-254: whether some cuts are drawn as transitions, on unless turned off.
+let chosenTransitions = true;
 // The cameras, fetched once, for the Output screen's chooser.
 let cameras = null;
 // The two lists the choosers are drawn from, fetched once. Every pixel
@@ -225,9 +227,9 @@ function drawSpeed() {
 }
 
 // D-226. The voices on this computer, offered in a dialog when they are
-// missing — or, under the Recap camera, when they lack the picture models
-// (thought bubbles, living pictures). Asked once a session unless the
-// operator chose "On this computer" themselves.
+// missing — or, under the Recap camera, when they lack the models that look at
+// the pictures. Asked once a session unless the operator chose "On this
+// computer" themselves.
 let kitOffered = false;
 let kitDialogReturn = null;
 let silentDialogReturn = null;
@@ -298,12 +300,12 @@ async function offerKit(chosen) {
     : "Install the voices on this computer?";
   el("kit-said").textContent = kit.ready
     ? "They speak, but they were installed before the picture models. Updating adds them " +
-      "(about 190 MB, once): the camera then finds thought bubbles and the pictures move " +
-      "in depth, as in Recap Forge."
+      "(about 190 MB, once): the camera then finds the people and the thought bubbles in " +
+      "each picture, and near and far move apart."
     : "Kokoro's voices — Atlas, Kai, Nova and twelve more — run on this computer, " +
       "with no account and no internet once installed. The same install lets the Recap " +
-      "camera find thought bubbles and move the pictures in depth. About 850 MB, once; a " +
-      "few minutes.";
+      "camera find the people and the thought bubbles in each picture, and move near and " +
+      "far apart. About 850 MB, once; a few minutes.";
   el("kit-doing").textContent = "";
   el("kit-install").disabled = false;
   el("kit-install").textContent = kit.ready ? "Update" : "Install";
@@ -2242,7 +2244,7 @@ function drawCamera() {
     // What it does, in the menu itself: "Recap" alone says nothing until it
     // has been chosen and its sentence appears below.
     const what = choice.id === "recap"
-      ? "Recap — clean cuts, a camera that follows the story"
+      ? "Recap — a camera that follows the picture and the story"
       : "Classic — an even zoom or pan";
     option.textContent = choice.id === project.camera ? `${what} (the project's own)` : what;
     select.appendChild(option);
@@ -2254,6 +2256,9 @@ function drawCamera() {
   // Living pictures belong to the Recap camera (D-225).
   el("out-living-row").hidden = current !== "recap";
   el("out-living").checked = chosenLiving;
+  // And so do transitions (D-254).
+  el("out-transitions-row").hidden = current !== "recap";
+  el("out-transitions").checked = chosenTransitions;
 }
 
 function chooseCamera() {
@@ -2445,7 +2450,8 @@ function rememberChoices() {
       "choices:" + project.root,
       JSON.stringify({
         chosenVoice, outDir, outName, chosenSubtitles, chosenTheme,
-        chosenAspect, chosenSize, chosenFit, chosenProvider, chosenCamera, chosenLiving, chosenSpeed,
+        chosenAspect, chosenSize, chosenFit, chosenProvider, chosenCamera, chosenLiving,
+        chosenTransitions, chosenSpeed,
         subtitlePosition: el("subs-position").value,
         subtitleFile: el("subs-file").value === "srt",
       }),
@@ -2458,6 +2464,7 @@ function restoreChoices() {
   chosenProvider = null;
   chosenCamera = null;
   chosenLiving = true;
+  chosenTransitions = true;
   chosenSpeed = 1;
   chosenSubtitles = null;
   chosenTheme = null;
@@ -2492,6 +2499,7 @@ function restoreChoices() {
     // reference's look — rather than the plain one it was made under.
     else if (project.camera !== "recap") chosenCamera = "recap";
     if (typeof saved.chosenLiving === "boolean") chosenLiving = saved.chosenLiving;
+    if (typeof saved.chosenTransitions === "boolean") chosenTransitions = saved.chosenTransitions;
     if (typeof saved.chosenSpeed === "number" && saved.chosenSpeed >= 0.5 && saved.chosenSpeed <= 2) {
       chosenSpeed = saved.chosenSpeed;
     }
@@ -2696,7 +2704,13 @@ async function render() {
       // D-231: the voice service faltered on this line. Every other scene
       // carries on, and this one is asked for again after them, so it is a
       // note and not a failure; "failed" follows only if it never speaks.
-      note(`${event.id}: not spoken yet \u2014 asked again after the other scenes`, false);
+      // D-254: the same for a picture that was not drawn.
+      note(
+        event.drawing
+          ? `${event.id}: not drawn yet \u2014 drawn again after the other scenes`
+          : `${event.id}: not spoken yet \u2014 asked again after the other scenes`,
+        false,
+      );
       return;
     }
     if (event.kind === "joining") {
@@ -2780,8 +2794,9 @@ async function render() {
         // D-220, the same override rule: null is "what project.yaml says".
         provider: chosenProvider,
         camera: chosenCamera,
-        // D-225, D-226.
+        // D-225, D-226, D-254.
         living: chosenLiving,
+        transitions: chosenTransitions,
         voiceSpeed: chosenSpeed === 1 ? null : chosenSpeed,
       },
       onProgress: progress,
@@ -3748,6 +3763,10 @@ el("voice-speed").addEventListener("input", onFrame(() => {
 el("voice-speed").addEventListener("change", rememberChoices);
 el("out-living").addEventListener("change", () => {
   chosenLiving = el("out-living").checked;
+  rememberChoices();
+});
+el("out-transitions").addEventListener("change", () => {
+  chosenTransitions = el("out-transitions").checked;
   rememberChoices();
 });
 el("kit-later").addEventListener("click", closeKitDialog);

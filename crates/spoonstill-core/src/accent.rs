@@ -1,34 +1,31 @@
-//! Which cuts of a Recap film are more than a cut (D-249).
+//! What the story says happens on a cut of a Recap film (D-249, D-254).
 //!
-//! Nearly none. A straight cut keeps the viewer in the story, and an effect on
-//! every cut was the fault D-221 had already found once and then made again
-//! with fewer effects. So a cut is a cut, and two moments may earn an accent:
+//! Nearly always nothing, and two things that matter:
 //!
-//! - **time has passed, or the story is somewhere else** — a short dissolve;
-//! - **a blow lands** — the camera settles a little closer, once.
+//! - **time has passed, or the story is somewhere else** — the cut is given
+//!   time too ([`crate::transition`]);
+//! - **a blow lands** — the camera lands with it ([`crate::direct`]).
 //!
-//! No word earns one by itself. Time is a phrase that opens the line (*"three
+//! No word says so by itself. Time is a phrase that opens the line (*"three
 //! weeks later"*, not *"you have three weeks"* and not *"a ten-year-old"*), or
 //! that the line before broke off on. A blow needs two of three witnesses that
 //! do not know of each other: a sound (*"Crack!"*), force that does something to
 //! a thing (*"split the door in two"*, not *"split into groups"*, not *"would
 //! have split"*), and the picture itself. And it is told of as the cut lands.
-//! Anything less is a plain cut.
 //!
-//! The strongest go first and no two are closer than [`APART`], so a loud
-//! chapter gets its loudest moments and a quiet one gets none.
+//! The strongest blows go first and no two are closer than [`APART`]: a fight in
+//! which every scene is a blow would have none that is felt.
 //!
 //! Pure, and decided from the script and the pictures before anything is
 //! rendered: the same film has the same accents whatever order it renders in.
 
-use crate::bubble::VisualMood;
 use crate::hash::fnv1a_fields;
 use crate::hindi;
+use crate::look::VisualMood;
 use crate::phrase::inside_a_number;
 
-/// The least distance between two accents, in scenes: any ten scenes in a row
-/// hold one at most. The film opens out of black, and that is the first.
-pub const APART: usize = 10;
+/// The fewest scenes from one blow to the next.
+pub const APART: usize = 5;
 
 /// The shortest shots, in estimated seconds, with room for an accent and for
 /// looking at the picture after it.
@@ -43,14 +40,13 @@ const LEAST_PASSAGE: f64 = 1.2;
 /// is on the cut, and must not be over before anything is struck.
 const LATEST_BLOW: f64 = 1.2;
 
-/// What a scene's cut does besides cutting.
+/// What happens on the cut into a scene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Accent {
-    /// The last picture fades into this one: time has passed, or the story has
-    /// gone elsewhere.
-    Dissolve,
-    /// The camera settles closer as a blow lands.
-    Settle,
+    /// Time has passed, or the story has gone elsewhere.
+    Passage,
+    /// A blow lands.
+    Blow,
 }
 
 impl Accent {
@@ -58,8 +54,8 @@ impl Accent {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Accent::Dissolve => "dissolve",
-            Accent::Settle => "settle",
+            Accent::Passage => "passage",
+            Accent::Blow => "blow",
         }
     }
 }
@@ -71,7 +67,8 @@ pub struct Moment<'a> {
     pub text: &'a str,
     /// How long it will last, estimated from its narration.
     pub seconds: f64,
-    /// What the kit saw in the picture, [`VisualMood::Normal`] without a kit.
+    /// What the kit saw in the picture, where that says something about this
+    /// scene ([`crate::look::telling`]); [`VisualMood::Normal`] without a kit.
     pub mood: VisualMood,
     /// Whether the picture has words to read: lettering, a status window, a
     /// speech bubble. It is kept still.
@@ -94,37 +91,35 @@ pub struct Chosen {
 /// The accents of a film, one place for each scene and nearly all empty.
 #[must_use]
 pub fn plan(film: &[Moment]) -> Vec<Option<Chosen>> {
-    let mut cases: Vec<(usize, Chosen)> = (APART..film.len())
-        .filter_map(|at| Some((at, case(film, at)?)))
-        .collect();
-    // Two cases of one weight are told apart by their scenes' own seeds, not by
-    // their places, or a chapter of equal blows would beat every tenth scene.
+    // Every passage of time, where nothing stronger is said.
+    let mut plan: Vec<Option<Chosen>> = vec![None; film.len()];
+    let mut blows: Vec<(usize, Chosen)> = Vec::new();
+    for at in 1..film.len() {
+        let passage = passage_case(film[at], film[at - 1]);
+        let least = passage.as_ref().map_or(0.0, |passage| passage.weight);
+        let blow = blow_case(film[at], film[at - 1]).filter(|blow| blow.weight >= least);
+        blows.extend(blow.map(|blow| (at, blow)));
+        plan[at] = passage;
+    }
+    // Two blows of one weight are told apart by their scenes' own seeds, not by
+    // their places, or a chapter of equal ones would beat every fifth scene.
     let lot = |at: usize| fnv1a_fields(&[b"accent-v1", &film[at].seed.to_le_bytes()]);
-    cases.sort_by(|(a, one), (b, other)| {
+    blows.sort_by(|(a, one), (b, other)| {
         (other.weight.total_cmp(&one.weight))
             .then_with(|| lot(*a).cmp(&lot(*b)))
             .then_with(|| a.cmp(b))
     });
-    let mut plan: Vec<Option<Chosen>> = vec![None; film.len()];
-    for (at, chosen) in cases {
+    for (at, chosen) in blows {
         let near = at.saturating_sub(APART - 1)..(at + APART).min(film.len());
-        if plan[near].iter().all(Option::is_none) {
+        let a_blow = |near: &Option<Chosen>| {
+            near.as_ref()
+                .is_some_and(|other| other.accent == Accent::Blow)
+        };
+        if !plan[near].iter().any(a_blow) {
             plan[at] = Some(chosen);
         }
     }
     plan
-}
-
-/// The better case for an accent on the cut into scene `at`, if it has one.
-fn case(film: &[Moment], at: usize) -> Option<Chosen> {
-    let before = at.checked_sub(1).map(|i| film[i])?;
-    let scene = film[at];
-    let blow = blow_case(scene, before);
-    let passage = passage_case(scene, before);
-    match (blow, passage) {
-        (Some(blow), Some(passage)) if passage.weight > blow.weight => Some(passage),
-        (blow, passage) => blow.or(passage),
-    }
 }
 
 fn passage_case(scene: Moment, before: Moment) -> Option<Chosen> {
@@ -153,7 +148,7 @@ fn passage_case(scene: Moment, before: Moment) -> Option<Chosen> {
         weight -= 0.5;
     }
     (weight >= LEAST_PASSAGE - 1e-9).then_some(Chosen {
-        accent: Accent::Dissolve,
+        accent: Accent::Passage,
         because,
         weight,
     })
@@ -194,7 +189,7 @@ fn blow_case(scene: Moment, before: Moment) -> Option<Chosen> {
         weight += 0.3;
     }
     Some(Chosen {
-        accent: Accent::Settle,
+        accent: Accent::Blow,
         because,
         weight,
     })
@@ -364,7 +359,7 @@ const SUBJECTS: &str = "i you he she it we they a an one two three all both many
     even only somebody someone something everybody everyone everything nobody nothing when \
     while as after in at on with";
 
-/// The two reasons given for a dissolve.
+/// The two reasons given for a passage.
 const LATER: &str = "time has passed";
 const ELSEWHERE: &str = "the story is elsewhere";
 
@@ -784,7 +779,7 @@ mod tests {
             "Back in the village, the bells had begun to ring.",
             "Meanwhile, back at the harbour, the last boat left.",
         ] {
-            assert_eq!(given(line), Some(Accent::Dissolve), "{line}");
+            assert_eq!(given(line), Some(Accent::Passage), "{line}");
         }
     }
 
@@ -897,7 +892,7 @@ mod tests {
             let accent = after_a_dozen(moment(line), before).map(|chosen| chosen.accent);
             assert_eq!(
                 accent,
-                given.then_some(Accent::Dissolve),
+                given.then_some(Accent::Passage),
                 "{before} | {line}"
             );
         }
@@ -912,7 +907,7 @@ mod tests {
             "BOOOOM! The tower collapsed into the square.",
             "With a crash, the window shattered across the floor.",
         ] {
-            assert_eq!(given(line), Some(Accent::Settle), "{line}");
+            assert_eq!(given(line), Some(Accent::Blow), "{line}");
         }
         // Force that is only said, and a picture that shows it.
         for line in [
@@ -920,7 +915,7 @@ mod tests {
             "Her elbow met the door before he could turn.",
             "The hammer tore the door off its hinges and sent it flying.",
         ] {
-            assert_eq!(given_on_action(line), Some(Accent::Settle), "{line}");
+            assert_eq!(given_on_action(line), Some(Accent::Blow), "{line}");
             assert_eq!(given(line), None, "one witness is not enough: {line}");
         }
         // The sound falls on the cut when the line before ends on it.
@@ -989,38 +984,52 @@ mod tests {
         }
     }
 
-    /// The two spacing promises: never two in ten scenes, the opening fade
-    /// among them, whatever the film; and the strongest of its neighbours.
+    /// No two blows are close, whatever the film, and it is the strongest of its
+    /// neighbours that lands. Time passes as often as the story says it does.
     #[test]
-    fn no_ten_scenes_hold_two_and_the_strongest_is_kept() {
+    fn blows_are_apart_and_every_passage_is_kept() {
         let lines = [
             "Crack! The old gate split clean in two.",
             "Three weeks later, the river froze over.",
             "That evening, the lamps were lit one by one.",
             PLAIN,
         ];
+        let kinds = |plan: &[Option<Chosen>], wanted: Accent| -> Vec<usize> {
+            let is = |at: &usize| plan[*at].as_ref().is_some_and(|c| c.accent == wanted);
+            (0..plan.len()).filter(is).collect()
+        };
         for salt in 0..60_u64 {
+            let which = |i: u64| (fnv1a_fields(&[&(salt * 7 + i).to_le_bytes()]) % 4) as usize;
             let film: Vec<Moment> = (0..200_u64)
                 .map(|i| Moment {
                     seed: salt * 1009 + i,
-                    ..moment(lines[(fnv1a_fields(&[&(salt * 7 + i).to_le_bytes()]) % 4) as usize])
+                    ..moment(lines[which(i)])
                 })
                 .collect();
             let plan = plan(&film);
-            let at: Vec<usize> = (0..200).filter(|i| plan[*i].is_some()).collect();
-            assert!(at[0] >= APART, "{at:?}");
-            assert!(at.windows(2).all(|w| w[1] - w[0] >= APART), "{at:?}");
+            let blows = kinds(&plan, Accent::Blow);
+            assert!(blows.windows(2).all(|w| w[1] - w[0] >= APART), "{blows:?}");
             // And there is no room left for one that was not given.
-            assert!(at.len() >= 9, "{at:?}");
+            assert!(blows.len() >= 15, "{blows:?}");
+            let said: Vec<usize> = (1..200)
+                .filter(|i| [1, 2].contains(&which(*i as u64)))
+                .collect();
+            assert_eq!(kinds(&plan, Accent::Passage), said);
         }
 
         let mut film = vec![moment(PLAIN); 40];
-        film[14] = moment(lines[2]);
-        film[17] = moment(lines[0]);
-        film[21] = moment(lines[1]);
+        film[14] = moment(lines[0]);
+        film[17] = Moment {
+            mood: VisualMood::Impact,
+            ..moment(lines[0])
+        };
+        film[18] = moment(lines[1]);
+        film[21] = moment(lines[0]);
+        // A blow too close to a stronger one, but time has passed all the same.
+        film[19] = moment("Three weeks later, crack! The old gate split clean in two.");
         let plan = plan(&film);
-        let at: Vec<usize> = (0..40).filter(|i| plan[*i].is_some()).collect();
-        assert_eq!(at, [17], "the blow outweighs both of its neighbours");
+        assert_eq!(kinds(&plan, Accent::Blow), [17]);
+        assert_eq!(kinds(&plan, Accent::Passage), [18, 19]);
     }
 
     /// A chapter of equal blows is not a drum: which of them are kept is each
@@ -1076,13 +1085,13 @@ mod tests {
             "कई महीने बीत गए।",
             "उस रात बहुत बारिश हुई।",
         ] {
-            assert_eq!(given(line), Some(Accent::Dissolve), "{line}");
+            assert_eq!(given(line), Some(Accent::Passage), "{line}");
         }
         for line in [
             "धड़ाम! उसने एक मुक्के से दरवाज़ा तोड़ दिया।",
             "धड़ाम! दीवार चकनाचूर हो गई।",
         ] {
-            assert_eq!(given(line), Some(Accent::Settle), "{line}");
+            assert_eq!(given(line), Some(Accent::Blow), "{line}");
         }
         for line in [
             "वह कमरे में बैठा था।",

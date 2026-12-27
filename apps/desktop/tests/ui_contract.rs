@@ -1574,11 +1574,11 @@ fn pre_render_preparation_progress_is_drawn_on_the_render_screen() {
     );
 }
 
-/// D-249. The Recap camera cuts, and everything that offers it says so: the
-/// window's own menu, `still render --help`, and the README. Each of them used
-/// to promise a punch or an effect on every cut.
+/// D-254. What the Recap camera does is said in three places: the window's own
+/// menu, `still render --help`, and the README. Each of them has promised a
+/// punch on every cut (D-221), and after that a film of plain cuts (D-249).
 #[test]
-fn nothing_that_offers_the_recap_camera_promises_an_effect_on_every_cut() {
+fn whatever_offers_the_recap_camera_says_what_it_does_now() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // With the line endings the repository has: a Windows checkout writes CRLF.
     let of = |path: &str| {
@@ -1596,7 +1596,7 @@ fn nothing_that_offers_the_recap_camera_promises_an_effect_on_every_cut() {
         .lines()
         .find(|line| line.contains("\"Recap "))
         .expect("the page names the Recap camera in its menu");
-    assert!(offers.contains("clean cuts"), "{offers}");
+    assert!(offers.contains("follows the picture"), "{offers}");
     let help = of("crates/spoonstill-cli/src/main.rs");
     let (_, help) = help
         .split_once("/// How the camera moves")
@@ -1610,14 +1610,17 @@ fn nothing_that_offers_the_recap_camera_promises_an_effect_on_every_cut() {
         ("--help", help.as_str()),
         ("README.md", camera.as_str()),
     ] {
-        for gone in ["every cut", "punch", "whip", "dip to black"] {
+        for gone in ["punch", "whip", "clean cuts", "cuts cleanly", "ten scenes"] {
             assert!(!text.contains(gone), "{place} still promises: {gone}");
         }
     }
-    assert!(
-        help.contains("ten scenes") && camera.contains("No ten"),
-        "the promise it makes"
-    );
+    for (place, text) in [("--help", &help), ("README.md", &camera)] {
+        assert!(text.contains("thinking"), "{place} leaves out the bubble");
+    }
+    // Whoever wants a film of plain cuts finds out how, where the camera is
+    // described and in the window.
+    assert!(camera.contains("--transitions off"));
+    assert!(read("index.html").contains("id=\"out-transitions\""));
 }
 
 #[test]

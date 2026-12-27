@@ -5,8 +5,7 @@ Written by spoonstill into its own private environment and run by it, one comman
     speak   MODELS THREADS VOICE SPEED TEXT_FILE OUT_WAV   say one scene's line in one of VOICES
     align   MODELS THREADS WAV TEXT_FILE OUT_TSV           when each word of TEXT_FILE is said in WAV
     prepare MODELS                                         fetch and check the models, load them once
-    bubbles MODELS THREADS FFMPEG LIST_FILE OUT_TSV        each picture's thought bubble, and its points of interest
-    depth   MODELS THREADS FFMPEG LIST_FILE                how far away each part of each picture is
+    look    MODELS THREADS FFMPEG LIST_FILE                what is in each picture, and how far away each part is
 
 THREADS is how many cores one call may use; spoonstill runs several calls at once and divides the
 machine between them. Only `prepare` touches the network: the word-timing model is fetched into
@@ -43,13 +42,14 @@ KOKORO_FILES = {
 WHISPER = "base.en"
 SR = 24000
 
-# The image model that finds thought bubbles (D-223): CLIP ViT-B/32's vision half, quantized —
-# the very file Recap Forge uses, with the digest it pins.
+# The image model that says what sort of moment a picture is, a fight or a quiet one: CLIP ViT-B/32's
+# vision half, quantized — the very file Recap Forge uses, with the digest it pins.
 VISION_FILE = ("vision_model_quantized.onnx",
                "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model_quantized.onnx",
                89117001, "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299")
 
-# The model that tells near from far for the living pictures (D-225): Depth Anything V2 Small,
+# The model that tells near from far for the living pictures (D-225), and in which the heads and the
+# thought bubbles are found (D-254): Depth Anything V2 Small,
 # Apache-2.0, the ONNX build Recap Forge downloads, with the digest it pins.
 DEPTH_FILE = ("depth_anything_v2_vits.onnx",
               "https://github.com/fabio-sim/Depth-Anything-ONNX/releases/download/v2.0.0/"
@@ -471,227 +471,224 @@ def align(models, wav, text_file, out_tsv):
     print(json.dumps(info))
 
 
-# ------------------------------------------------------------------------------- bubbles
-# What a window of a picture is compared with (D-223): CLIP's text embeddings of two phrasings of a
-# thought bubble and of the thirteen things it was most often mistaken for in the Samir chapter,
-# computed once with CLIP's text half and kept here as float16, so the text model is never needed.
-BUBBLE_POSITIVE = 2   # the first two rows
-BUBBLE_PROMPTS = (
-    "fSaVofscGCKlo66mT6UqsBOfIyb4nAQDoSIroyedMQ0TpZGeeaRKJOsnqZoqmRmbXpgcpT8kMaPlpJSj1SRbptih/R/BnJcY"
-    "YaCDHzeeoJ5jKmek4qR7JgElbCVDIwUhmSCjmc6hGKVQJVipXCMto94e5yO7nN+n4Cghmh0hJhvHoqalkh0fIGUlGx3QJTEc"
-    "JKNxnuuiyxhtnK6l9iScpacYJideoRcoSpqZoUGh1KSupdqWE6Ggnjax2if0p5kdwpatGZMMwKSvJI0kEitxGAGoW41pJTek"
-    "DR4CJuodViAPoM+ZA6LCodiidiaIGqgo5Q+IrMEnOiEupB+owCOCH+ob6J0DEDGkLBfXOJEeLyNmGyCmMBfil2Kg659tJbig"
-    "1B+xHfqhvpz7ns0Zwh2ul/EoaiPGH7Ahuh1KIKikbhWVoyCRASLpIAsmgqPwnCmluyULpJajsBoJKEwSORHHH6uosKV1o42m"
-    "Ux4RHbYkeyPyJCCq8qMwjtOkB53io7ugK57vmWEW1w7AKHkRVp4Go88n5KHGpaQZTR+EGAkdPw2Xo8qnEiK5JK4fFg2wH8eh"
-    "uh1tn6ImyKsfJDKp9qDhJeAmDqLiICWhGqWVnSsRfiR6GAae8CY/lDohGyUrn3ilbJQ2HV8lRSIWpK2cqKOpIJwjQyVznHmY"
-    "oqTkH+KkHykkkocoW53FoO+c4h8+pDCY6qElmQ0hraJ6oBaf1R1RFG2hpqVcjowbhyLOJDaeeZKFI4onNCYHgvuddyEHpQ2c"
-    "7x/BHXGNP6TvJvYh6CEFlhehCpSWnjAhJyVFEOQkUR0bIEgkfBYHJaKkDaWHJEGc2DhRFEQZi6XdpguVTKhSJPUbVSaemYMe"
-    "FSiJHSIn9xnNqDy0OpxKGEQVk5x4JN6QfaWInhQlhpR7pRKc8J8IJeEkaSASHauSqaTDIG4hSKSUIgakzxYaJm+k4hkEHdMi"
-    "OqSbqGEhoSLzJ0ok3J06JaqhM5xuJCUP+iR9FSEg95aXG5Yd66jBpxgYD6cEmEojLaXcJbSh/RtNGJ4k8iWwIE+iwB06ICkl"
-    "ORX/pYqoiBkRJwgl1ZQ0IKcmLaYoHNQL3CQkmCIdbB8eGN+VoZ0vHHkf6phPovYotRPHI1Yf+6P1F0Ge7x6dJcIkSynxIc+d"
-    "K6i2KrGDHxjFocOhSqQynpKoZaknH8ebGppEIQ8cAqo3mc0i/ifgHDUk9h8vpLuhnaSDJsoYCxQhpLWbdxnaJxaldJiemiKm"
-    "S6C2n1ofjiMwIQelwiLPnEsfLKIxpI8lw6SFqYUltZwkmSGnhiMnnZ2gJZ7pmQooMZ0xKsIfgyMYIXIiBByaooOoGJwro34n"
-    "nSjzoTqdo5SfpACs7Y5Yos8Il6CNH3gmUCLCqQGkOK7inlYlFyJiGEEsV6iGJNcmrqM3mZwghioyIvkohySkJX0YcaqNoQ8i"
-    "TyURqNEJXqWAobEj26TRpQof3KYmFRepFibKIr2ZPyz7JFwnsSKjkdMQdiFHmnWkUJ5XDXUgZal6J08e4Sg/qaMqR6AmGZEn"
-    "dqaLoP2kxCkaKlkmnSGbo0ye3hcZqIcquSlGpN6cpCFtJlAn+KVTLJKk94nWoveqeqtQp8scfatvr3EpxaipHNIm6BnfIoAm"
-    "N5z5IV0nS5oHHMMkXaWiIpEndimSIFmhOKJjCw2fg6PLmoAVbaJZI9mchK0iJeOlMiELp98k5B8LqVSgDKVLqCqnkzg1ptYl"
-    "ricroqKgsKWmoDSjXyiQHBYhm6IZoFsl+B0IqJEmH6KBIpcUuiMkJQUkAp2soGYl1h0hKLkhWqXsoQmgySOQolsn16QYJtqo"
-    "GyRSoqYm7iS9qWwfnKMBqDqlVCc6GhIj0iHRlIckFplNHDOlHyAlJ8QeqCBEF+onQSzBJE6kIqiVIS0cLpxUntQjoSgcj9Mp"
-    "qqIKI7ggLiuvJuogwySin1Eh5iH/LBisNCjQqHIc6Si/JqKkfKBjqXObpCFDH00oEKPbDukhJyl0G5Ka26P8p0QlnZ3QJf8e"
-    "c6ajpY6RkiegI0oikJtxpVwkKyLapQgmKwzMJHujC5ymGi8o/iDupYmYOBhyGkinGJ3uKK2kmKNXJKimQycnHPghTSaknOKk"
-    "VYaOJ5YpaaH7G9EehZ9eJ7EjkKewHuulvig6JCMZpqWip0IhQxxppisbwCTPIqSipaWTpZgr3xmfoX6leyijoJI4hJpfIvsX"
-    "dqKQIrulDyqgkjYoZSJ+JKMpeia5KCGgqiGqsTwevp5xmugh+SAnoSqpFKVtJbwjbqYRI6kk8w+SHRAXMaXZJACnS6F8IaOe"
-    "46bkJOOkAibOpvsqlyFXCnUg7adrJnqcNaHkII4jiybHocIffpzLnhok0iL+Hbmh1B5SHLqpZKmDohCjzqagmxikd5UpqKok"
-    "uqDcJe6if6U1pNofqSawG2Yis6T/pAqkxCmaKeWi86eDIRWqi5pxoZ8lhyYKoVYlSJKOjAahxSRLJnKkPKSRJGQhKhiIKOGp"
-    "n6ENqx+h6SDRIK4ngCKdJdOgvShOo8Qj9qWBEcifNibBIgmoZROZkTmkVh7Yp0GoCBiBKNApECC/JTYkMicbqLulAycDFLUf"
-    "HaoOphWR5R0RqpIotpnTqhcl8w/EIWwoNiiWEw0m/ZxTJ9Kh+ZyzKM2pFq09KMiZSCXknlcTzRO2pfwedp2rJtYoQiz4KJ4Z"
-    "0yELIBwgIiT3ok6ocJ+VH60oVSh5lFCoFKdGobglRKULpq6iRSYYGtueFqktqBmw7qUHKlYhzx1AIBWeXSa9KOgkkSFToFaW"
-    "4ClSIjWlhxsDH5cdWSNrHbGlIyO8pbSiORtQGZao0SClIz0hzqgqH2am66jXH0wqMR2yJMwou561JhYjMaDZn5ck2psqolkk"
-    "laY0ojyn/qTqKFKpqiIDlEYnP6dKpZSoiCkuoGwp4ihTHAAnT6CnqPoYeKnbH3Wf+6CXI7QbrChWpCuooJhJGf8mvCHZGvyi"
-    "k7AXKGynIiCaJ9se6JZSquWhSaKdlZYhoZ4jG5GbMSiWnGYpaKX7ovmkMyOiqKGiCajVJVoYVBf9JSKq0JwVpg8o1CSZGHAj"
-    "eKdmHZYf9iKZl5Q4u6eLo7Gps6niJEukUJ1/JRCkfCP4nxYiDJ0doMIeLBzWpfao06WRHAAlpSZTGD4lSJxlnxEppA8yKDso"
-    "RajtJa6cspnnIWkhJCUeoYokUaKkFvCkLqvLIPifTCUtJcAYeaaOqG0XPKVIIMEkPqQIqSki56Z2mUml2R6qmzokkCV7JHOo"
-    "aJxnpcknpyASmyqmYaWloN6e/SPeIacnF4IuKIWkvSAjnNihU6ZsncahYaXOojMoCCjhpBgoL5G/J90lyCGMpNwWkZu7KW0p"
-    "lCTGIkupq6gUKHgsCKqcoiCkW548KdulbijJKMGkAiX/osEp16b8IRedTxyuIdyQGyZqo2KPSaPxI2olzCkSGAukehkcoMeg"
-    "JiTxpMUl/Jw+IKKp8imJneklySISpx+Q3SrbJpso5Kdjo1egl6YjoBYnIyFWqJAmY6gxGsybwqrfHXkQ5agJIqeoiaCqpRmh"
-    "DCaepZqZhp2SOL0iYh6rINyWlZ44Jj6cuyR2KU8q0iK3ohMktCMZKSYoiLJqpBufviEVJ/UkVJdLJBQmRRrLqQKbGqE7GQ0V"
-    "LSgvml6Y6Z/3qV+mw6FtnOKpb6DpI+6TxqBJJICp9B5QIh2nCSeiKISfD6GXnJGmCKJqmFMhDKlpJOYhmJW+oqGmbCU0pIEZ"
-    "qaKAnc4lOaUZIimjJZjhJHUZy6CnpBgot5g2K96m156qJTilkSeaK9KkK6VGis0SWSWko1QooKA7IoWeTCbmHmKYkijkJt4i"
-    "5aDameOklp0zJMOlgpn/mRAnYCK5ndmIXiInIZ8iZ5ppqMImkSuhHMYm/RLQpfEbrSRYqFsktp/coFUlzZSEm6Qlrp0jIh8P"
-    "raXfJEcl8ygSKSylxhA3JVIeiaZ9JYao/CaKFfMoQ6JklCgiQh9apMmg8ad9n5qosKLDKRuocR99oMmqgyl6o1Mgv6asKGmo"
-    "pCl5pb4ighufJKsuAaBcJ/ahcQ4Epfck3SD3o7gkmaD+oFmoBB4UnMuko6jZoXelWCP8JZ4itRxhnv6URKj9rckh0JxfHjqn"
-    "WKL2opGjgyoMpJ8g/SG1pSUkl5znKcAmo6UdKNIknaTQmHEi16VAICKfriO9IbiiF5tQJbEVLh/wmHOd6KgUKXcnHSPvlQOk"
-    "dyS5IKSkLKVLJDwYZqOQCxOoxoQKIHcgNiWxpSCg+R0WI4GeeKYiHUAo4qY7J0uepaKvEEKpLyQ0J6GEsY1mqS+nE6Y+qCgn"
-    "CyNFIa2MKawlodWd5iffIaKwI5PCp5QnXJ9BHhEct6RwEHiiwyPzmXmoz6AXoSKcrRw0KwYkv5+jIA2f4SIYnkUjcShQoEol"
-    "cKQMrO8nGqKgJ3eoS6LMnJOoXpnwo38isyW7ONyntqEGIDSsZyaVICmf+hi2pF0hcKH5HjgeaaNuqAeiIxhLqNOk4SQMHY4d"
-    "5yMNJ+moRKKRpQQigiPsIx6riaXGIr4YdSA5oRElzxslo0smlKk2KsaqVJhvI5Wn/iMoIfWlMyZqJZmpzSjQJNUcNCChIVkc"
-    "8Ry6H0mn1yPtnIUg4imvJQqhTppjpAQktqL4qBQn+R5MGDukrChsKCoiI6hfI1kiGRvrJXqbgaKfnZWgNad6GzIfhqWnqG6a"
-    "dx0HnMcdE54IHXohCyrVKT6W0qHUqHylNCY2I6ukDCCioiqmQiBGnYQkKSjHkOGngylzKLIlLyZopFYiESDMJWyinSi1Gk2Y"
-    "K6F6nIAjMiGkphcityGVJYQjm6AcpkgjriUmJ3Ek8SP1Jd+dCSliKOqkGCLFI4ygtKWeIaKgHhzJIYimEKi/ojmrYaOxlmel"
-    "K5vRmBwgsZZWKNOiDKYRIrUgCKThJVQhvjhpqImlJ52Cp9KjuyCkJtgZRSr0KZMiz6VbIQIkzCEqpIqyg5zhJtoooBlIoq6c"
-    "5CNyJxogMx1BH7oo7SMtoZ+dyKAPndkXNSFpogEKWiQmKpAaXh5Jo/sihh2Yo6UWPqchp/ih5SZKpRsPqCLTJCwkRaVqoD6i"
-    "dKebJfKnn6LInSweKBNEooimGqFgH6+kLaFFqoOoqo3vJqGjD6iDG/6d+STRo3iiSCcKm4qllybUJiMjDRmmGuAkv6JxJqcc"
-    "Gh7yonicaiWupkUhN6E6IKieiKQGovqZoChKnHMbMZ/9nHKfsJj0JJckZiYpnk2ZuacnJGkmX6TQp3EiXR8HqFmjeqajI64k"
-    "PJ9vJk6oE6kXIcChbR89o4kkM6RLIYiYYqGlIBwoQqj/HcYjAZ+GJR4sBJ3gJoioJJj9IfmgdKX4mX8ljqUIDL2a1iFFJSsl"
-    "ahn4qvwnm41qHXajjyQSnKYYj6keH2yX6ySVKySpWCj+GhGWg6SMI8YnCaitqYmlqaQnHhWkS4C2pJmnJqWXJLaq0B7IKBMl"
-    "dhBMoYqiOKvCICGkDiTKo+4nH6MkozKoMRRxI98ZQCn+JHAmNSYSqDaRHqm0pvaUcqImJOEkQ6jGJpgiyaoPKOaX0iQCpIIj"
-    "xqDCoeUnaS1OJMgjaKNfJSEhqyu7oqUkIp2gHG4rcyAQrKkn46dgpWgYOqyQIjEjdCMQJjmeRCIYHRulFSSQqdek1CJTIy+n"
-    "PiY0GFEgA6y0lE4lfqf2qhepLhQqH7UU1iHsJp8imCUrrvIpZKY8IRgpjimujw2mXaH3IPcn1aSyqdSdq5v6hpwnbCOWna6r"
-    "iyDhJTGCJSoyJOIsL6QRnNShYa3AIXmrKyggk/Ip8iSGKz6g0BziqKOAUTjipXcl8BFsqVep9yV3nw6hypsLpiUnmyujqKAl"
-    "PCDWpKosPalnmEImwyVWH9gjxwmUlsgqI6d3lnycUCdhJUirSSUEGqIg2Rf0ncanU6sbpxgewCFTraGpZqmMIl0eABcNKTEk"
-    "MiWSqMcfF58yHDKa6piDIPwc5hp8KbMfBKf/pxonSqN2JyElwqvaJv2eBCZ4ISydeZtFH3AV2yv/J+YiqKGqJxKqFp1iowsp"
-    "Ayl6mzCj3aJWKTuj1CCZqmagoad/Jz8knJ8yoCagoSVxnvOgHahoqHwfKSjPnIGmDafBoRolnqbtoeQopiJEqbwnKyLVpeIb"
-    "sqU+KH0ktiFUqEkkuqrPJEsBwZldmAWgLqthIWchqJ0FolwXjaT0owqmSyQtqeooEaB6JXUnKKbWplGqEhz/mVolOaolKKwk"
-    "h6lYJGusliGIkT2aFixnJ1YoI6DcqmMqO6aPqOKjsZ2jqvSNlaBYp1I4qyLwIBWatZxDqB0nDKgjpogp5yZAnAWk7Saknb2o"
-    "KaTGrHKppSCBqFAjNaUHJeydYZ60Jm+pC6ILIwwqkypGouOeLqm/mbeahymPoJiinylyqMumxqiVJaIb2qULFtAjlREFE4Mh"
-    "l6i5F1ylDB7GpgkeDRorGRioLSfPqxkpc6VsIOSnN6bfJ1SjlYl4qXQjIqJ6qdApZJTmI8KsByu0LOclWp6lnHAlSiQwIZAo"
-    "nSRSIU8gFyriGKcmsxpqpDIcrKVFJToe9Sgsq/2YO6Z3qo4D0SgcJqkkzqLon+ypShlVmW0nYCdjJDungqPFqHWp4ya6I38U"
-    "cyAInP2d3aWvqeuhzKK1qf8mIigVIHsish0toiyk0yH7nyiqyarlqJOlqKQrpZGqJ4Q1rK+ebqJ9pgAsXKSxISgpQaY7o/QN"
-    "1xvSpWIUYaHRBxeUR6Z+F5wnx6XLoB8oHJCepwklpCjqItkhWSRlGlspoi+lJNymMZb1JFIgFqTGoJoflCYoIYUIESllIjwb"
-    "NZ+NGPQbHKTJGYImMyJAJJQpkJ2jmgmubCW+JIqiV6z7ocGkDCfjphkk6yVAp3yjHSqfKn4pKx3Jpo8mR59voJOgVSokobqi"
-    "OiF4ooSlIyhhKNUo2qcQJa+YwKSGnTYdtqNukzUlbaGtJfah6ii8pu6kfR43KgKo96JhJ7IjoiEDoLuqS58iJdYoPqIFpHEZ"
-    "2CQjG8upQKYqJLuWHqOUGRki1CKaHFskBaR4olifISu7qBaiZ6XPoIwhNiT7HzYhpa/EKgwpqSXgJIWVjxQ1qgQnEqixKSKp"
-    "fqBro86izh0tHvoeh5zvqNokqR0hqb+YRaH7KI2k6BWvIPGpSShIqv0gkiDNpRGhA6R+JiClMiPxIoA4kiCBF8gggZy3q/Aa"
-    "d5jgJ/GiUqVWpiShe5+IlUQkK6YnqZUd/5kvIOImOKimjRwkSiXuF0WljqC/m46opSRqHhQqo6YKpIMm8CRSpYMkb54oIHMm"
-    "rKnflpqhRKn9IVEnJ54cGEAkC6CzCOiceR7ZIFeUkSPJJBqgjZqUoNEmMSHsJs4k/qIxG3QepqJpH5GlKht/qXamJql6KGUp"
-    "n6J8JakotpWPo0qpB6FSpaigS6ESpNIqJyUunImZkZvOJBqmnSB0nJygRSDMlW4lxxpUKHioeJFdGJUnfacpobcibCJgpdUh"
-    "OCXdp6erraD5IHioKiQ3IgwPQ6GYI8ecByraEcukZSI4qsSlDCtYpsEhAaE2HqYfyCJ6pemnyhdBj8SmBCkJJA8b9aOTIWkX"
-    "yae8IVIlVKUqJgahQhyaou2kPp9Jm7Ojw6oUHnWmnx+lpWug5iJUJO2e1Kb3pncr4qJKGfybhSR9OGonKibwovEiPZySpdSe"
-    "xCS0KeopJCWyoVcqRCArIWEmQbFAoygkySRMpxGdQahVJoQoIiRxkiOpq6eQHocn+6SDqrWePaerpNWp4qR2JWQp9CP+npAW"
-    "4KoTKbakcKISqaen5KZiGhwdlKnRGd4kQCcjp9ueRRyTJfAizyXmJYmokxqGKe8SgBwLngarZqcQLIkYiqlDp0ujWiAWpyUo"
-    "sSaFJXIVAhTvKAKhSZ/FKwQcFCdCqCMop6QkJ8oe36rqJtWrEyPpqdcciiaPpOIm06iSp+gqXym0FBklTapGrXEofaflKVml"
-    "fqDAIUiouqbQm42kU5wnpr0htqnKElujNSEHqCmoPqjnJDUih6VBmgmpPqAcoqUk3aCzIt8ljBVKJbWo5J1QkBKiaaQHHQMs"
-    "VyksprQp4ahInosouqQwqU4gEKnNoPyoPqhmIbwlTaRmJH2qyiInGTqhAKG7JhmoLiUAJRggGh8BltssXygFqhYbKhkMqNKc"
-    "SY6gmCWfJCQSHUkjkCKzKH0iPaRjp4GmyZ0qIZgmBybODo6lIpw1r9Wm4imCpJGoKaO9lioiQxsiptWfJJhrkWcp5aQOKAii"
-    "mqn6Bzknz6MMpgMhAhiboKIZzB8Lq+anHyNUpf6fwab5oFakkICuHcEmrCLGpKoj9yFMJJ0gKROvJAul/JqOhPqlpSX9pMkh"
-    "2aScoJshjxXipb8keCYfo0IXOoygpG2kbB2ZmvunbSWAJZAjECCeon2nF6H1HaoqUB2gHtYkuqVipJmlSSJ6ndewDhzpoKol"
-    "TihWJDYoiaVRJciVYyttIeSm2aC4GxUejSH2IoiIpSRNpyIq96IUpnEk0aCPGJ8kiyMwp6SkoCNlH7iohqhYo2mfkCUIoGgk"
-    "jKawOJShwpXJoqGkeB01mDigfxQIofYpXaXpGp8moqZFmdoiiCYNpRchTxQdo+qlhaDcpMIhVpkapQUcM6WvptKmhhmqICWk"
-    "YiK2o8Uh6iMEl2GagiTRJvGiRSALIomiViBYJ7waHBSPqQIRkhkTogAAxZ4qHsAcCqkbpgaddRt9KcwlMaMMmvupCxzAJ/oc"
-    "pYjVohycs5/VoJGeHSYAKD0kMx/VoPSYaSTPmLslrRKkomsf1KPuoF8hxKX4JoMmJae0F40Z2KAcJWGaeCZfK4kgrh8rlvqe"
-    "lx2KI8qgIiQOIIsqlqiHqN0dzBmnnDon5Z7RJ4cl3CTOJw6knJi1KM4kAij9J1AhDaljm6OS3qJ+pXQcuBq3IZscraXanTch"
-    "QR6EJTIkIxX7JomiLyZ3HR6kIZmXnCod8ZDnkZkhA6O4KW0qb6ZBELemQSTplRMhBKizn1CWLigAIx6k/Rg6nBQjExfJpW0o"
-    "rjhTmVucUidNIUIm9SkXI5IpbyiuJ+Ki3ScqoWOiVqiBpGSynacZJ88k2KY0oHCiP5MZJPmipp4UHkMeKyR5o4whTaTvnict"
-    "UCU+I+EpSacyIvMkdKQBHXSfVCCWp5woq6tspWUmLSejGNGhBiinGDuiPagZHm6SsBjZJXUQLCexosiiyKczHwIWqQXfJcyn"
-    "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"
-    "OqSnIM8mkKFom1+mcqEPKGch5aQuJfEfAyFZniMafKRqJfQhD55/ko6bf6EmHi+lYByuJPwloiRSJwYomCSbou4eJaNgofUT"
-    "55rZnXgYdKMqm/AjXCShpGaZJZ3cGvihWCR1IicdQRh7Jp8mtZo8oNiQYKJMJCsjWZXYHksjy5CnoLCmzSU1pLyhYiC4qUKk"
-    "v5mxICekBiJTJxulZKV5oXOZgJ48phydDiYSprAVEanmOLwkaKC6IL2l4KJ3IEcgxCn1KBkktyAWIQsehR3jqFghDrTjohCb"
-    "2CeKHH+X0aSKpWAmOiSnIv0jiaAEoBWhwSRQppgoEyU4piEjUBgzJAegkhy/pQQkBKGEG0QWeJkQpcalG5pqnXYiP5wQKRSS"
-    "OyJzHMOjuiAXoECkM52HJR2lmCSQqXck1KcjohyhE5pXJUmkmRFHJNMErqWaJIseb6CFHnCMrB3coL4c4aTqKeqeWoGfgokm"
-    "8KQXo7QZQqO1Geeh3SBdpE8cSyf+nSqjVCQ1JSsoDxqaHC+NAxdfHzuYH6YeptWY2xxQIZ2cvKT2pDKmYyQpIN4cVaFgpkAd"
-    "qaIOJfSaC6NMoLAkc6ZzoEsgkSQvpdwhbRayG3Sf6Z+nKH8j1Rimov+JGCAqoDYexijzo14Y6aRRJO4hkiAro4+MKaLHnfgg"
-    "YCW5nAoojSMun6msKiBOE+mejKDGoVkk5SWTJnmn7hQipNkoCxmgGjUg6pKoJIQcBpfOof+jpiTfnFgjvKGDoIWlyavHpPwn"
-    "gJglpKidsCHYIqqmA6cQrYQW+iCEIfKnOx9poIIjmBx1KiknbaA+CmssNSeYpnCmbqZkoask0CZfp7gc0CYIqNekipBcnnWd"
-    "7aIqpSmgCqDXonUaT6FfLGUkuyn1lPEk5SLyIkeoWqEjJ/OlSaZko3ChCqLTJSWisCnUodsmXadGFGqoE6JsmSylPSfxIied"
-    "xx70oC+nUyhjKfwi2qXoqEaioybhoaEcoBxMFdQmAaRxpvClmKFrIL6wAyhenZsdsqC9nvYm+SQ8IAMpaSkaJSapvKQhFi2k"
-    "oZ3gIVSUa6GonCmW7CC8o8Ml6yGGo6WlDKpHqxydx6mMJuarFKQLppaeLSlcIeGj0aWyOB8hV5STqMWoYZ5LpcCeYic/puWm"
-    "0KVTIHWnK6TapLeowJ2IpdUomJ4aF+2miyTUopCkTqBapv+igh4Jp8mmvJTCHLCl7iK5qHwh9qF9pDqVhp5zIoCdfCDHE2Uj"
-    "Fh5PJSWhKqV1qIshBp+ap0ClGBzHIsMhTSkLnGYqGBrwI0MmEKGNmHAcXqM+o/MouZzypa6fjaRinyKdKyqDJSoo4if5H4KZ"
-    "TiHVF2QotKVXISYg/6Nzitmmdad+F5AfdJuWoBgXfigqmaagWCe1IfOZW6dIpzIk9iT/p7YewCB/poGn4pwMINyhAqWDJBmo"
-    "xCrloMSm8qKTpdeePqAoo0knzqXvGDyh66QCIQ4paiiyHV+k2aidpr4mp5/PqFoaKCuqKDkhU6DnGRMeoCnQHiSkvhFpp+iT"
-    "nST/qj0ozKJ1KRmW7pH0omyksyR0JHuQoyDgntufyKIBHC4gtxvEFeQmaKeCnSQnsjikoPqh3ihzotWhgSSMotcnIShvJYAo"
-    "VKfxnbMbrqTOHq2yORsXKDmdrafxHAcfiCY4J6oiy6WIpEmjjhmDnTmkGJhsoSQp1JhOl8OgHqAcIZImfSYCJiicEKEoIc4h"
-    "2CKip4eqApNkGxmoLo5koTWatCacpquk2Z4CJICkaKMinY4de6wDJOudBaWBJIUk3aUuI36neiYzpxwdjhlyHjkirhRIFesn"
-    "Vh+6HemgjiquJ4UoG6AjHFAY4aOxJjSne6FhJkoXkBRsFaQlP6edo7+heyBgn36lriRJorsmlZvOi4cAOab8Ig2b/ycLqbMe"
-    "PaGIJ8uoYihsGf6i1aGrpdWoPqXann+gXp6XoTepA6izonacIyVtpDIgWKTBlEsnPKQfmwQc2ahjIHUhZpXBoeIXFSJkJCyh"
-    "nKOMJSyhQ4wZIEIfbiSjJx+k6SCGoZsq6STtqugcGiRoqLilWyEEJBYkE6RzI08VvRjNKxadtKL/JIokgSQ6JsYkJhlvqOEn"
-    "jCm7IcAe5KT1p0OomwtPonUjA5PcI7UhWR44p5WmXq4+mHEk25gbIBkcDparFQMhwicQJuqmO5QLLFAdxSODolSpZyDhI30o"
-    "F6nnIzQolaSWqX8C/ZY8qZqcjBu3IPyho6WaoskkNyizJG4qAaCHJWAkvyNYoG+l3yLVn0OjgqUMnBIkkaVfnbsq46GMKHoj"
-    "xx1fpdwUdSAMoUwdgyThn2AeOZJWo44hnSjPlTGlpaSjn4ci2aJGKkGblI+YIOKoipV0pA0ZcaD1sHmdSCNvH44Y3xxUJwoh"
-    "9CW7HhApESS2pMGhOSK2BDiPaqTXJGMlQCe3JfElXKfFoOeXAqXMoC+eBanBotqkq6JCqFkifx6ckyAo7B++oK6l2zj0HqGj"
-    "CJ5gp2knS6U1mCch+aUPKJmkdx/QpgkhQKhYGyckiCNhJvUSpKKOpJygk5yNpmGjSagBoRQdpqJ4JLCg75qznQsiSaRQkrMg"
-    "NKYKmPug/SfFmMIfSSUpm4IkFCf2FyaZS6hbIPSf+6SOn96hdiVmodig0JkCovwiMBCrIsec+aReJQGl1aM4JMWbqZlnpFCf"
-    "xiCAFdgqnCgeHy0g9CRGIIai0qCHJK+mYpwvmHmkCQ1xpKyURZ7jHoMkCKIhpIskoJ5bpGsnbR+vkeygWpt3n9kY/BtuHZoc"
-    "WaidpwyoyCMbpSoi8gZqIKQqXyN8oH8cRZsppZSQ76AmJ8+gZSXupB+oOB/IKLMfwSGrJqSflKgXKHmmgKC6JXco1xtKI2Gk"
-    "TiGtnAMnoCF4GCscN6aiHj+lnaUOJeihlB7ZIeejxKQSp8aaKZ8OooslVKAOlWwhHaRkBA2cz5wnJbqg9xrmoNo4PKJcolwq"
-    "nqj/ogApzhn3JUAmJSV0KIuirSDKm8sbP48fs8UWECh1HTmkwKMxJ5ClOCVwo9WcYiYEIN4nIx+pILybpxDsJqYlHY33od0g"
-    "+CDnIwSg3idlJSajZaK1IEcl56bVqEYZTRv6oLslVRmSIScjLKEGHEqZAiC5IN0ejCFDHLapgiaqo+khEiQ3puclGKWSHFsl"
-    "RqEgImiiqRpSJZoh1R9QKSChaZiCoicqFSitIZIkkSKghxcN5iRLouaeLyQzJdwfgqKIKDmm3CAmn/GheRt+IwweciJDHyUi"
-    "IiCLFHKgdBD6HHkm/KS3osONCSGLnFAo4KMiptel9aFDpUCa66UOou+kGqOwqTml6Rt1j/CkOAT8IMElLp/VJVYmBx91oJqo"
-    "xCWRnqqe+5ysJwilDSg9HRkhex62JDWceiLiouIguyhDnkakJ4cPKjad+quaIb4hAqSQHYsmHyT6JBikgqR7IO2hEilfHZcg"
-    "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"
-    "UigWIoiYTCRqIn8XnSO0KAUimSKbJWyWS4qHJOMk0CNbqBcoTKPUqsApeStbH/4bV6gwFuUQsR9rpECh4igaqdmmtqjAJVug"
-    "aSbkpBuhL6pkp7gbC5BiqGsmMSnhpFsitaBfpRUh1yKJKJMlTKnmIy+q4x9oJ9uoeyAap++mIiXoI8OSJh9jJTaoBZgfpWqR"
-    "7KQFpImmmCSdJnebjSmcJIOc35mPpMcg1ijXojQpXalVpPGk+akUqU2kG6CBKiSoE6iUJQsmRaTkqAskUSIlrIssw6aVqcio"
-    "DIQCq1SoXqgKp74qXyrQJOQh1yDaqb2eyiX1HpMoLiiqGGagriSIKfOVOSibJI2laKApKCQsnBovEqgnqx4ypeejA6Kmo4ob"
-    "kKlbrKUnNagmHFmgfiZtI3SpwqRHI8KqBKLZKXIdJyzDKLSZLigmK/oofqrplHAm7SzIJH8fTyR/qKsfmh3MKLmiQhnxAuia"
-    "xSH/HYikYK+aH7ol06QFpWWd8SRRoRqhSyJCoS2lw6jEKYOgSSGgInqf8qc8ISWkk5mrI9Qam6dvlVykHJcOJqag8CbnmoMh"
-    "5COIpa2keaTiJSYk76QfI5whnCEIGjqjaCZTpQUgTCRroGskS6VMonQlaKWNKDWgqqcxqFmk86Vfo+icVBYlpW2kgCpUp3Yk"
-    "riT2JRonLiRRoh6iEicxIRohWqACqK6mgaNrnRopVR1OsCEo0SU/J/YcxqJqI3+ri5bdHqMsNZzzqDQeICRJJpmkN45nIkKl"
-    "yRg/JsEnIiaqpL4YCZyJoBkl3aSDJBepnyiTIGioyqgoJKgjQCFfFs+i0ThWE2KiNaDAm7CgVZOwJHsWWyCsISekTCUNpz0j"
-    "EqYsKLOjBCTYljuihCIgoWKmR4iCHPsjpxoun0eZriAfINsiE5mmpx+awiW1JTapeprxoJCogh/oqOOkE6X2ARon0RafpGOj"
-    "HhqepHCgmKPHpD2kx4mPqF6hRiIinUipuZwJKDUdQKjKIbck1BspH9Knk6UxIleffSBFo/ccJSYFpHwjKBd/or+ocp1ynSef"
-    "dKIZp3ShoiVCH0GaOyUTjNCe7p0IKMwl6KKbJc4YbSaIG3QgA5jdpzkkniNXqA+csRz4p6AlHak1HaqYk6jiogccEaTylxOb"
-    "9SRrpIsnN55+IAQhRqRYIbuhFaHnKA+o3yXDnN8YGaPgHJ2mxySQJG+gM5/wJRYlXRaoJT8ntSS/nvooPSflokKNzhuSIWyl"
-    "GqejISOqdafppSsq8qQUJKyo8Z3WopEn8xqCHZ6koyjHIo4avpRJnNA4XSRqHMsniyKnIjGShCBsKCUqYiZ8IFekqyJ9HJwn"
-    "cZ0IsjOZgSO9I8MkIiJNCnKmkZmrJ62mvaQIpWKdmZ/aJqipaRFepdYf4ab9HIYiYZ4UIcgXfh7gni4iM4RGJbmiEaPNlasg"
-    "sqAApiqk0pi0ot4kpRx9JBallihsmyUi4qmzIh8XBaDCG80VPKSkHAei352GqFgfIplxH++jYCWhlOaeVZJEJDsoT6GFpcgo"
-    "myD8mIanGyKlJXqaf6bOpWImnRyXKLqe/ZzxjM8pJSRmqeiojqI6KWak85ispGWqqyQSpXycZaYlJXqdr6aKleqn0JAgJWMm"
-    "AygppRWgqShVqNSej5lkoTqe8B3zHlSl+aLfJD8kgJ9wp4wlxySvpewkshxyJ6WovpnAoxigZCWRJlqmJiFADKyjDyigo32j"
-    "ayJ2qSUeKCO2IxYmuBhtnl0VLqvcoHUdSKFNHe4hD4xRJlyeBCaMI5Umfy0inqgkDyN5HYCpiJ53IR8lniUSCzIgqyAQp1wm"
-    "aaqkqO4hpR/MISkh/R/rmPecyqRlH2CtNaCiJnycep9YJBGlcJ6fnBgf2yV7plidvixRpE4nCQ7Loi0lcxvaoA2URSpOnomm"
-    "KSGen66j3agfpFaZ8qGbCOGiNaJJpAWXticejY0mQqeBozcZ8SLyGoAcoqZ9nqWhGJ8MmRIhHKfRIAioQx6jp3WlMJjnli0J"
-    "NKEFot6g1Z0VJGeioZ0JoHIpBienpyEkbJ9OnFai8Sgbo0Qcw5yqpMagpCRwJTmaqq+BK9ejhCCXHP8lipCnqSoj9Rc/KEae"
-    "BqQ6pzmlXyMunjOYr58ioMKaJRddokolKp8PKIUk6x/WIf2khSYzprQiU6B6qs2RCyT8KLMlEyjoD884KJs3HRie+alDpj6d"
-    "ViS/HC6oximBoFicDiDPpPCo0KaomCuZDybyKGGaWqVons8i66BJpNulhCTLqFSgaqL3HocoZaZcoJSfaygXI7efQhyKpdEm"
-    "LqOdp0kdJKTCIikoUqWfpdmgLiF2F/ioTZ4KI+IcRiQ/pY+iRp5TGAQepZ75nASo+acKqOKVbAIZmvqnxh91nK4ZFKZLKpYb"
-    "3yd+J7UhMaG6G/OkwJ7VoVQoNCRpHCkWMKXCDr4kw6Tfpt2iCyBDJCyhfREwKJYqkBlQoxmjIajbFdokHaTmJIul+iosGRQi"
-    "cKdqqeGgLyV+mWMoMiQ3H8wnNhlqKMEpVyRGoByhGyjbnROhzCo/o9ahUyOWpaOdbh2+pISj6qQlpJObciZPnJ0l85pGoy4j"
-    "AKjdK0eZVCYEINKkySR8o5wZa5oDp6moNaXuJX6UN6MhJ4KkA5ZeFHWlXagWn7Ig2SK3FHSg55/OOIQdBymLGrOYpqjLnmuc"
-    "fiWsKNQlj5lOp1AhZxbxoTualLFwpCEiYB2eoeElwheGnc8etyO5JXCbqKASE9OeDif8H+YllSKOIEyjvhw6oVcceyQZrCaj"
-    "mqWWKDonBygZqkKpjKQIJfekzJGUFAkgHqh0m3GidqKsqFScup8hJuOnqqUeoB8rZaJrKAskUKUqI7Gi5KNEIeKkmh6Opjcn"
-    "GyEeG0igByksE0kdb6eLKSGl4J2Zo0YkEqKmpKShAZ5UHDGlWp/splOkxChlJKsp5B3IoGYgqSjgpq0dlqQEqvukpJcxpIsg"
-    "myDBHTUlQ6m4IEgeu6CfnAihvaGAIReeqqUFINOhoKChJJ0d3CHDqY4iESQ9pCcbeKCMKmUmryMmJQafjqHCJSserBzyFsEp"
-    "hiY9p7sXBJ9EpNckNyGdqbYk3JtaJlyh4KUtKKwdaiSvocKrqiJ2oZsmxaFOI+eibCHspBchBqA4IhgtNiScI3Wh7B3WIV4d"
-    "kx02pU6koStDJvSJuyAGkfok+KmKouqp"
+# ------------------------------------------------------------------------------ pictures
+# Where the heads are in a picture, and its thought bubble (D-254). The depth model begins by
+# describing the picture in 37 by 37 patches (DINOv2, which knows a face from a cloud without
+# being told); READER is what turns one patch's 768 numbers into ten: how sure it is of a head and
+# of a bubble, and for each, where the middle is and how large. It was fitted to 2,875 of the
+# author's pictures, people's heads and one monster's, and tried on each film with that film left
+# out: 91 to 98 heads in a hundred found, 187 of 196 thought bubbles, and one bubble seen where
+# there was none in every hundred pictures. Half-precision: 768 rows of ten, then ten to add.
+PATCHES = 37
+READER = (
+    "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"
+    "pqdjIoMgAxrKo8yiaR9dINahL54yobyMo5lZmbWuIC8nnsEf6J9Bm0gnGZ3PFoEYGilFn+mbriFXIZEf66L7H6MaZxvvkQmtYpg6np2Y2JKW"
+    "p0aipRxNGYmZIae4FbuWHIlNnHekWCPNIL0fhyK8KF+R4xy1EUkbAJ+YHkWcpZn1KWqr+x4GGb+JlRjJpcEhHxdImj2u26yWGtGeSJ0noE0j"
+    "U6DtmGeXjy5CsPidxhXBFxkTqZ6gFG0XbBYfLucdWBmEl3SehJ2TGIolfiBBHZijdqjsmU6YWJQ0lp0glCGEFV8ah65+rJmToaBDmDCYZpji"
+    "oBKZNpzJpmWhSZtamtOa6J7spECcepn0lKMr0xzuEe4c9p6HmS8jHCLDnDaPuqYXqfSZyA0FHaofZSF2nEudKKCxrOyleRBlHPGgRphRkCWd"
+    "c5Wdmg2okCeJokggV5CiF80deJnhm1KcrCEWnjePep+UCQGCkqBEHxsTyZMuKPMtKZa7iggdyx4moWug8pjikYCmwqYnGqcg6RwpHfwjDqF1"
+    "HRYftSl8KtYU25cYnUSeeB3zl4kRMYaHL/6p0hScIVcINZm4GDcjciBJIHks5auCmiYkEpqQGW8i5CHcmI0VQZYao2ybFRdxlNKc3BkNJAAX"
+    "TgXNn7wpqJeaHN+bZJoloc0mpB3RH1Gvqyf5nrmcKR/rG46biZxOm86abqmAJsIiWaG/Ixwi7CGYJIwTmBxvJtWhCiCNoL+WCxrAGwal+qFV"
+    "oCsuqaPYkxydMR5fHYCTDJ0qnXSev6SUL6WcFh/hmDGXjCD4ELCd4Z4cpGuiwBq3GUkY2xbhFPghY5rMlU2t6in+GN8kG5w6nMuc8iNmoRag"
+    "zS/zHh6jKCS6nh6gOqK2JHka6BMUqW4smZifHIWi8KBsoHyhqpsKncSqMRuLHIMY4RPAEXqY5RwIlvecAaLkqA+ciZ0KoRCfQiF0oJyUIZIk"
+    "q+QunxRVIOkR6Bh8HHWKu46RnXwmEqwqFtChaJ8loJybu6Ihm0CWBSdUpjQchBRrnEmYoSITjBAgqByPpsaaZZGzo2uWTxNBIT+dJqHenBar"
+    "xBVSnxgkcqGcopuf0ZsFGXWclqUKKFAbHpt7nk4WX6SyJPcb4h3JKR4tCZtZorEf4xrXo+Qgpx4fHheukakwmPaUo54IoKQlhqCHkJ2aD636"
+    "KXESc6I4GKIVbiIXoYWZD5jsKpAlzpjHoSwkECOaljae/B+PGgWrYK0enr8XFCQZIxsgBZx5lGcX3S6KqO+cKRuAokSh1aHjJ38YIxPuJgsh"
+    "mJxNINYdUhkFmyGhYoLbmFAv26vYHDIj05himHAY8aSFnfKf6SpypgqeCaX2H4QeyBvTkt+UapTFI/kdGRrjmxoH0Rg+oJ8fE5eslLIsUCsY"
+    "HD8do548n++gqJ15m5KIRS01F52btiKKGvUd+SBFmgIYGotWo5AkoaGkmFic9JuaDb+cjpkonDeuMqkdGtWZTx6VHxEfSR/+muSPn65EK1ed"
+    "f59cHHsa9SICmsSfPJhpoCodwJEwDEOeJKDeFrYJoxgeFQ6k7qIvFBkgqh6dGsmckCKjkjSZSadzJoefDhFKJTAkFKOVIOEaZBg1rLgp/5Un"
+    "ITeiSaPjCQSeW5w2nVMt0p3imS+WbSEvHkghb58ymOQT9qz1JGEetyUFmS8XoCdjIwQelRz5q9GifJi+mDkcZBlhIA4gnQ1bFIkok6jTjVug"
+    "CaKGpOEltR/+FvUQmptGLnIUDSYyErSOhiP8KRchziB1Kyul3BWDH7Kh5qPxoO+i1J6JnnasRycklwAdzJiJjlcn548JFlAYVqkdILgKeBxd"
+    "FNUMiBvJmreSs45/rICrvSAFGskdVBvKoy4i+hoVGwkqCaKMkvYiFSRoJBYokZc+niacvSnDLCkha5I3H/kdoJrXFycTIBH3pJuo6RfCn3Eh"
+    "ECGJJNGUtpvIneOZHSr3G62UPxZxnmekmyDJm8sUiagcLmocpZZGFZGXjpmAnlyY5RLfrmUckgybJTWdSqD8GeKko5d5j7mrmSzXlQaf/psH"
+    "mm8grCA/kJ0c9akhqCGY5Z2kIDwiDCYkHZchkB7/o+ck1RhJmHCdd5kLIbGhg5yrDGWr/y3doHkeoxmGEGSieyCOm3uJwR4cLRGdiKKuGEEW"
+    "uaOQIQ6DnhdcFzGpCZwLIMgZ+xt9o6gkSiGkIE2giSfcnAuRhSPmIRgkpiAhIsEgESrRH2iej56Gn6GeZx6BG3KZb5vuJGeqlBOMHRMeHRuA"
+    "In4hMRChHeYlQpUlHI0by52amj4ga50MnE+ZiaDPptSf85yPnHCfNgOIIEgYOBlSqjEgDpWtHWEdDRXZnn8cl5CQGZiqD6Zdmd6WMpAHnoik"
+    "Lxk5n8+ZRCtKJJGZOBe5CHYRLJ2qHSmct5jwJbwk4RblnSqhtp/PGb0TjxlMF4MtoiSZHTcdcJbYFV8mzgugnIKQcq0LK3sdlZpFoFqfepTY"
+    "lUEaPxZXIS4oX5yvIKAa3h3ni4ghQJxFliku+Ct+Hfod1wxUFeKgeSGpmieTAihuJYOcihFBnhWUHSHLnrGeE5kdMPws7ggUlX4hWSNknG2Y"
+    "3hYYGC4roCc9nW2flKAWoSqi56C7oUqhKqznLIiMfZ1LG+OYbhICI4QcIR7ZIhYvUR1XnRiV55aUprQXWpd1kVqvLZduHWMa6J2HoFsljSNU"
+    "F5MTBysQGQccoxl8lcCZyijYGLEc/xzwqROdHx/qoHwbDRyBEIEhIyDMH4ytORbohwAOHR46H1cl+xaJobeeSSYhKtueJSDsGpQVeyJcIOyc"
+    "vxO5I3KulxzeojAiWSHxo5QkzBxiHZiw8aTlnfcYNKH6osEcwyAyIAEYSq3zLVQZG5+zFyiRJSP7IVEeFhv6LbqgeZwtIMUcviCUmPuiFpAI"
+    "k0myoa/2nYsmUqTzoZijm5XeHAAdJy6Mq3AcjJgTGiwcB6XYofiNDRQ8I/ofR5e7n0QarxrPHL0dQBrtGHCie6gsDneUFZvTkc8aQp/bHBgW"
+    "vakGInMZMCAGmL2RZiBUIjMRUhmbLrShFJy9nY8hKyCBnLcRsJtpBAgsKKicAfcbkBteGKOhSJ/mm7OZDyDtrfCZHpg6IC8WfpUSHlwg+h+X"
+    "q1Ksq5Njod2QdZKLAMsmvyNWIoSkfCcGoMsdAAxdlE8ltB+sGFkYQqpnKCCct5UBm3OWrh4kDymVM5FFqZCsWR5gGtCd7py8JTOitZ5snMyt"
+    "lSTroIWi7Bk3EQwb9p+Jl0OWFK9QKewgz5imHfMc85JAEjoDDgw7J6OvIAd0lsqZXxeWoDch+Zk9kOsn8qtsmUUVABlrHGMdWJ4KnGecqJ2h"
+    "n66dGBRAoL+hfadLHoAfjByvLqEtnR5jIxsePiCgnTsZqBFykcKq4rS7H9CijyLvI1YkMiDcIjYh5qmnIwAgnRtOGMMbigTfJMYBSxbZKEkU"
+    "HRraIheTExg6GgWc0JB0F2QklauiILKlgBxKFHMd+iA7ISgfRC2sqxUJgR96jY0UdR0foo+YjZejqBeo0SCYHuWde5kUpF8mmCLKH/arkKzt"
+    "Gu8T3BIKkqwjhp+Jl7KaJqjJLo6VKqMpmNGcFikmHoGZMZRuKnMgQhrmEI4YPht3He8c846UiKuthqAZHRMcoptDmjqShp+dnZyc+6C2pO2b"
+    "VyPMiQ2R9hjqG0IW1YtdK5MtmBnAmg0hfx9hoQ4m+hmVHL0rrCloGbedbBUHHMiRmKhQnkGhPio/rW+OaBqiG2QQdaQFGK6fB5xvIPEgg547"
+    "IkgbRBtcmmAhuhU6klurWCs/m7sjcJ3skguhHgoVG/6XJ67PqPuZASPdHyYgJSG0IUug0pv0KDGtixSPGVQhySCcJoshoxQ9G1KtLxCLByUJ"
+    "4xvaF/2fB54OmsGWTjPQrVkRUh2THUMf+SUWF7SC4BharCspP5MPoQOaT5wOoViVnh4AHTepequPHJiVqpD4miOe8qAbE8eWDCgaL/kQhJU2"
+    "m62cWCBgo46Xyp3FrVEtvpVJF3oarxkznFwe3JoElHWrDSPfGB8cch5CG9cZkRqnnF6diycMLhyZuyLfE8EZf6UMIroYIgyfrt2m95ognW2M"
+    "zYkEJJ+i4JqglR2egqS/kPskeRy7FyqgYSRgH7cdbCZxKLMPoBgsG3kU8KOGpBWhHp5rJpYkfwv5naiUBZjQJRujVh79FRqqLShngi0jEJ00"
+    "nbMekSbUHj8fJay4J3ag2KBWHQuUAp89pDGcbJ2LLCSwgxcwHbGiQqIeJAIU4xx2GGyn8KtCFvSYBJwIoJmfnJqfESkLqS3THFAa6BDIIWsh"
+    "cZ7YFhWi9ZguK/uhP5qpENmhFKKsGNscQZ7LmOsdFikKHo+gNaENoOSh0BTbnOSZSi1OLbyZFiOqFpCJs5uVGgScdZjTK4eqsiC3HoOZBB0v"
+    "pCefip0dnGerchtxlUIgLpyxmn2QCSb2HZcfmKtFHDSYlaUOobmgAJ4JoOQTtpGrKhChk5nDmbsJkpVnmDqicZ6unvOodSicl7kiaYotmTwf"
+    "KCcNH7kdkTB3KJwd5R/aIcUhAqKvJR2aWgvmK0cjYR2cGW0dPh8BmEikEJ8vm4ibf6vdlZCec5w7nE+hFRj0FiKE+DCUqpydd51PEgyYEKEi"
+    "I50fTR3wKX+qVpiHIlWTeZTjmOQVfZ95nCsq4qP6lKIOUyAKICsYQiKMGLcYtyxSJMYc1pzJHNAWLaD9npmcaRXVrZgt5RxEpMyd258apf6k"
+    "HpsWm5Sp8qRokV4J+A7MGqQjwiQdGacaKy8TJQ6bURGLHGceDCBaoTMcQwdfLCWvz5UMm3eTjJS6oPilEJn4nUkwjSrYG9IaOgGwlI6hbx6s"
+    "lY0Wly5oITAij6XvICsWpRoKI7qWxxpBKrEpKBU+nIqdcZ7ZmnAZNBn+B44e7yt9lx0iR56jnEAlSqdJjBOapiQ9Js0eHxokGWYaxqL6plWh"
+    "6qLOKDIsuh6jm+YWGAzvnL6eLp1FmqcrVaxQksAft6Fbo5cdHB5lE62TIa4GomkcpqELnsOfMJqGosOe6Z2zLuOrBZyzn6yfZqDYHx6bbCPX"
+    "ICmuXyorjYWcDpssjmCg7aEZoKeeMKxWKxQT+yA0GliYiaEOISqbRQoXHlAuEB9fG7+ZugarJyalUZ6tni0weSlmnDYhIhv/GwKeEyKCIVsg"
+    "SLFdKrGT2qFGmkSb9yTwH3AgNB+/rBQsR5zAmaoTqhtVpwEiwhKNGSQsByhQHgUbwBpKGs0RmCOsFOMfNKYuqUgQjhoFoQGitaPUlg+cipw5"
+    "LYIt8pqsHbGYgZxSI4yiu52fCnEpCS2VE1mZIJWPFdkZWptxnMKXwC8PpgaYORxYjVQY9RnamAcR5g5gmlEVIxigIGSeF5x4JCqbkJvSmVIt"
+    "yywsltkdWxhQGN2kXaUDEnqXS6q4LO0YT6MeIW0h3qH1EeyXTpn8m7epVR7hHLYYLBaKmCeS8ZBhm3QlDawbFTqfzA07EmuiCo5GlveaxCmq"
+    "n2ccc5qsoE2gxSKTID2gs55IMT8sD5g8k7qYIJagod6JEhuPmJopvKV2jd4VxJ0gm9MhbaGSnUacjSM3Fx0TVI/5mlybQSImn0GWFJlbLNqi"
+    "KQ4EIeWf8poBpTak/KGvnM+igSrhmOgWgp95nBGish22nNCcqp4WpHOZR6XDngeh9B1VH2Edah1Yr3GmpaE6HFEehxplpNcVsBJvmDGoP6kJ"
+    "meshWxOHmCiP6h2JGbEbJqqspoyZKaAZHVsYeyBRnoqLtpdyq5WrkZ03nu2jyaEDHpmQpJ9inRercqXsmSCgjx9bHYshxaNgnhSeK6GLKjOg"
+    "vyFJm1gIeCIRpRuh1Z+Oraqoh5fNGOKV1ZYOoTwg2woIF5ktbSTfIqyZ9RyEHZ+ldqHcDTubu6slrDAXAJvXmJSW7CF8oDaI+BUFrcCsTxfi"
+    "mCQgwiB7oCMegSP1Hisk1CzlGBmjLp9JnHal4KHlGVmXLa44JcEWiyQvnXKbjaPFHAsXKRhCqzMgsKBCIaqathmDoa6bEZu8mTUpayUtIX4d"
+    "kaFbn5Oh+hKDkiaceKwsJWqbUKCBJygnch1zo3UdwYgwFjgk5RyRmpoJNBM2HsGht5oQmSklLKQynm4e+BKQB3wbjiOKFCkbTiekIGMZ05Gr"
+    "iIUYF50cpIWaw5zXIdYvoZoRHjMi3CNoJ+Mkvhy6HpOY0p9LEOIaqhFWF38fdSMhGdIVb8YwyMYsuJwUvjW8JTNAtEW6vLc="
 )
+
+# What the edges of a picture usually look like to that model. What is left when it is taken away
+# says where the picture is set, and two pictures that differ in it are set in different places.
+PLACE_MEAN = (
+    "O8C9Pvw4djlNO2avIrvGuBK4GTz1OeIru7JpODg8ELhpu2O//zvqvCQqtrucLj7BBriHOAc84zirPjy5arkKpWi1Ebh8PaSzzTg9POU0SC5a"
+    "NT48yrF6PJiwWLxcvZi67TzMuZg6KDloLLa5+7trPnM0vDsKOGK9vDt+NEW4oS9LuUw+/DhRN6dD7bm2vbivWLmCvHA8/jELuxA2OLnJwQm3"
+    "A7GIJFwuiLflNLO9lbkfvYI8HT/+uV84Rbk9Ncy4FTwrvA6wxbwYtsAj/zb5tk42fjW7Nv20rT2asyU8+rpaNWKzxDgBvi28iC5yMdE03jpB"
+    "u/k1KDzcPYo4rDnfuSU8lDthuLA8WDmSMAc5WTwQuSo8QLnCN9S7/b14MOC5cbVnvKC4PzpvN8ms/jicN+AtNUApvnTAXj0AuFAtEa+WOL6z"
+    "S7nsNFRA57mrtJa8iDDFrAwz3y5aPLU+QbdEvXu6ODFwvB5DLjUnPaekpTPpOD88jD0UL662KDKfsjky7jBKt2O0CzpYoPy6fLmYq9O2LbnZ"
+    "Pfw85LSpOkIvyaNpPtqUIj3zuMy6+DHPuDQ8B7w1vms1H0OfOO+7Y7jyOgU6ArfipDctZLxFuJgwyLSqqpi2Rbp8tF84qrU8O6U4TT1Hut+x"
+    "V7WePL87qrH8taW9aLT8Nt47Dzcjq3OkWromNd03mDKlOnU6/bZxw2u03Tfmtpe9sLeCLR26kjoNqA6sqjq7OPKztbxqOFHFarkovYEtWjgL"
+    "JmM/kDl0NqS0FrDsszS98axkNaE4aiITuki5ejjgNac5PjW9Nhq5M7D5P0475zYBOQa1XTNOPMktqkLeuze31zdsN927EruiNKO4cjvishg+"
+    "U77lr8o4UbfYMBu7bDolOg0937vzrum7DD34JvWnlDr5OgO67ju8vZ6ysz1CNlo2KDhFPdeuQzsAOG+9SjVKuMev1jZdQIc66KlKNMU9ZLyl"
+    "MgO5u7FYO8evOb0hulk69DhuOUc8GDvEOWG4SbWqwFq98jdAPNMr"
+)
+PLACE_NUMBERS = 32
+
 CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
 
@@ -1363,13 +1360,6 @@ CALM_LABELS = frozenset((
 ))
 
 
-def bubble_prompts():
-    import base64
-    import numpy as np
-    raw = base64.b64decode("".join(BUBBLE_PROMPTS))
-    return np.frombuffer(raw, "<f2").astype(np.float32).reshape(-1, 512)
-
-
 def scene_prompts():
     import base64
     import zlib
@@ -1460,138 +1450,6 @@ def ahead(pool, work, items, most=4):
         yield waiting.popleft().result()
 
 
-def bubbles(models, ffmpeg, list_file, out_tsv):
-    """For each picture: how sure CLIP is that it holds a thought bubble, where the bubble is,
-    how far apart two independent guesses at that place landed, the two saliency points of
-    interest, and what CLIP saw in the picture as a whole (impact, calm, system, normal).
-
-    Windows at two sizes (62% and 42% of the short side) cover the picture; each is scored against
-    BUBBLE_PROMPTS in the exact calibrated 34-window batch. One to three full-height square views
-    score the whole picture against SCENE_PROMPTS to steer camera energy and cuts. FFmpeg decoding,
-    saliency FFT, and crop preparation run ahead on two worker threads so ONNX never waits on I/O.
-    """
-    import concurrent.futures
-    import numpy as np
-    import onnxruntime as ort
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = THREADS[0]
-    options.inter_op_num_threads = 1
-    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    vision = ort.InferenceSession(os.path.join(models, VISION_FILE[0]), options,
-                                  providers=["CPUExecutionProvider"])
-    in_name = vision.get_inputs()[0].name
-    out_names = [o.name for o in vision.get_outputs()]
-    emb_idx = out_names.index("image_embeds") if "image_embeds" in out_names else 0
-    prompts = bubble_prompts()
-    s_prompts = scene_prompts()
-    mean, std = np.array(CLIP_MEAN, np.float32), np.array(CLIP_STD, np.float32)
-
-    def embed(batch):
-        e = vision.run(None, {in_name: batch})[emb_idx]
-        return e / np.linalg.norm(e, axis=1, keepdims=True)
-
-    def scores(batch):
-        e = embed(batch)
-        logits = 100.0 * (e @ prompts.T)
-        logits -= logits.max(axis=1, keepdims=True)
-        p = np.exp(logits)
-        return p[:, :BUBBLE_POSITIVE].sum(1) / p.sum(1)
-
-    def visual_mood(batch_v):
-        ev = embed(batch_v)
-        logits = 100.0 * (ev @ s_prompts.T)
-        sp = np.exp(logits - logits.max(axis=1, keepdims=True))
-        sp = sp / sp.sum(axis=1, keepdims=True)
-        max_probs = dict(zip(SCENE_KEYS, sp.max(axis=0)))
-        mean_probs = dict(zip(SCENE_KEYS, sp.mean(axis=0)))
-        top_k, top_p = max(max_probs.items(), key=lambda kv: kv[1])
-        calm_max = max(max_probs[k] for k in CALM_LABELS)
-        calm_mean = sum(mean_probs[k] for k in CALM_LABELS)
-        act_max_sum = sum(max_probs[k] for k in ACTION_LABELS)
-        act_mean_sum = sum(mean_probs[k] for k in ACTION_LABELS)
-        if top_k == "system" and top_p >= 0.35 and top_p >= calm_max + 0.12:
-            return "system"
-        if top_k == "energy":
-            sure = top_p >= ENERGY_FLOOR
-        else:
-            sure = top_p >= 0.35 or (act_max_sum >= 0.60 and top_p >= 0.25)
-        if top_k in IMPACT_LABELS and sure and top_p >= calm_max + 0.12:
-            return "impact"
-        if calm_mean >= 0.48 and act_mean_sum < 0.20 and max_probs["system"] < 0.20:
-            return "calm"
-        return "normal"
-
-    def prepare_picture(entry):
-        path, width, height = entry
-        width, height = int(width), int(height)
-        if width >= height:
-            W, H = 672, max(64, round(672 * height / width))
-        else:
-            W, H = max(64, round(672 * width / height)), 672
-        img = picture(ffmpeg, path, W, H)
-        if img is None:
-            return path, W, H, None, None, None, None
-        pts = interest(ffmpeg, path)
-        short = min(W, H)
-        boxes, crops = [], []
-        for fraction, along, across in ((0.62, 5, 2), (0.42, 8, 3)):
-            side = int(short * fraction)
-            nx, ny = (along, across) if W >= H else (across, along)
-            for cy in np.linspace(side / 2, H - side / 2, ny):
-                for cx in np.linspace(side / 2, W - side / 2, nx):
-                    x0, y0 = int(cx - side / 2), int(cy - side / 2)
-                    crops.append(square(img[y0:y0 + side, x0:x0 + side], 224))
-                    boxes.append((x0, y0, side))
-        batch = ((np.stack(crops) - mean) / std).transpose(0, 3, 1, 2).astype(np.float32)
-
-        xs = [0, (W - short) // 2, W - short] if W > H * 1.15 else [(W - short) // 2]
-        y_off = (H - short) // 2
-        views = [square(img[y_off:y_off + short, x:x + short], 224) for x in xs]
-        batch_v = ((np.stack(views) - mean) / std).transpose(0, 3, 1, 2).astype(np.float32)
-        return path, W, H, pts, boxes, batch, batch_v
-
-    with open(list_file, encoding="utf-8") as f:
-        wanted = [line.rstrip("\n").split("\t") for line in f if line.strip()]
-    partial = out_tsv + ".partial"
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-    with open(partial, "w", encoding="utf-8") as out, concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        for path, W, H, pts, boxes, batch, batch_v in ahead(pool, prepare_picture, wanted):
-            if batch is None:
-                row = f"{path}\t-1\t0.5\t0.5\t9\t0.5\t0.5\t0.5\t0.5\tnormal"
-                out.write(row + "\n")
-                print('{"step": 1}', row, sep="\t", flush=True)
-                continue
-            (ax, ay), (bx, by) = pts
-            p = scores(batch)
-            mood = visual_mood(batch_v)
-            large = 10
-            rows = np.linspace(0, 1, H)[:, None]
-            prior = np.clip(1.0 - 0.6 * np.maximum(rows - 0.5, 0) / 0.5, 0.4, 1.0)
-
-            def peak(chosen):
-                heat = np.zeros((H, W), np.float32)
-                cover = np.zeros((H, W), np.float32)
-                for i in chosen:
-                    x0, y0, side = boxes[i]
-                    heat[y0:y0 + side, x0:x0 + side] += p[i]
-                    cover[y0:y0 + side, x0:x0 + side] += 1
-                heat = heat / np.maximum(cover, 1) * prior
-                ys, xs = np.nonzero(heat >= 0.85 * heat.max())
-                return xs.mean() / W, ys.mean() / H
-
-            x, y = peak(range(len(boxes)))
-            big, small = peak(range(large)), peak(range(large, len(boxes)))
-            apart = ((big[0] - small[0]) * W / H) ** 2 + (big[1] - small[1]) ** 2
-            row = (f"{path}\t{float(p[:large].max()):.4f}\t{x:.4f}\t{y:.4f}\t{apart ** 0.5:.4f}"
-                   f"\t{ax:.4f}\t{ay:.4f}\t{bx:.4f}\t{by:.4f}\t{mood}")
-            out.write(row + "\n")
-            # Said as it is known, so a render stopped half-way keeps what it read (D-237).
-            print('{"step": 1}', row, sep="\t", flush=True)
-    os.replace(partial, out_tsv)
-    print(json.dumps({"pictures": len(wanted)}), flush=True)
-
-
 def horiz_max(p, reach):
     """Exact horizontal sliding-window maximum of radius `reach` via O(log reach) doubling shifts."""
     import numpy as np
@@ -1631,68 +1489,240 @@ def dilate_disc(img, r):
     return out
 
 
-def depth(models, ffmpeg, list_file):
-    """Recap Forge's living pictures (D-225): for each picture, how near each part of it is, 1 the
+def opened(data, names):
+    """A model file's bytes, with some of what it works out on the way handed back beside its answer.
+
+    An ONNX file is a protobuf message: its field 7 is the graph, whose field 12 is an output, whose
+    field 1 is its name. The names are added at the graph's end, which needs no library to do.
+    """
+    def number(at):
+        value = shift = 0
+        while True:
+            byte = data[at]
+            at += 1
+            value |= (byte & 127) << shift
+            shift += 7
+            if byte < 128:
+                return value, at
+
+    def written(value):
+        out = bytearray()
+        while value > 127:
+            out.append(value & 127 | 128)
+            value >>= 7
+        out.append(value)
+        return bytes(out)
+
+    at = 0
+    while at < len(data):
+        start = at
+        tag, at = number(at)
+        if tag & 7 == 2:
+            size, body = number(at)
+            if tag >> 3 == 7:
+                more = b"".join(b"\x62" + written(len(name) + 2) + b"\x0a" + written(len(name)) + name.encode()
+                                for name in names)
+                view = memoryview(data)
+                return b"".join((view[:start], written(tag), written(size + len(more)),
+                                 view[body:body + size], more, view[body + size:]))
+            at = body + size
+        elif tag & 7 == 0:
+            _, at = number(at)
+        else:
+            at += 4 if tag & 7 == 5 else 8
+    raise Refused("the depth model is not a model")
+
+
+def reader():
+    """READER as its two tables, PLACE_MEAN, and the 32 directions a place is measured in, each a
+    row of signs that never changes."""
+    import base64
+    import numpy as np
+    table = np.frombuffer(base64.b64decode("".join(READER)), "<f2").astype(np.float32)
+    mean = np.frombuffer(base64.b64decode("".join(PLACE_MEAN)), "<f2").astype(np.float32)
+    bits = b"".join(hashlib.sha256(b"place%d" % i).digest() for i in range(len(mean) * PLACE_NUMBERS // 256))
+    signs = np.unpackbits(np.frombuffer(bits, np.uint8)).reshape(len(mean), PLACE_NUMBERS)
+    return table[:-10].reshape(-1, 10), table[-10:], mean, signs.astype(np.float32) * 2 - 1
+
+
+def found(answers, of, least):
+    """The things of one sort in a picture, as [sure, left, top, right, bottom] in fractions of it.
+
+    Every patch that is more sure than not says where the thing it is part of has its middle and how
+    large it is. Patches that say the same are one thing: they are counted together, the most agreed
+    on first, and what it covers is not looked at again. How sure is how sure they are, less when
+    there are too few of them for a thing that size.
+    """
+    import numpy as np
+    at = 2 + 4 * of
+    sure = 1 / (1 + np.exp(-answers[:, of]))
+    mine = np.flatnonzero(sure > 0.5)
+    if not len(mine):
+        return []
+    px, py = (mine % PATCHES + 0.5) / PATCHES, (mine // PATCHES + 0.5) / PATCHES
+    x, y = px + 0.1 * answers[mine, at], py + 0.1 * answers[mine, at + 1]
+    wide, high = np.exp(np.clip(answers[mine, at + 2:at + 4], -4.5, 0)).T
+    sure = sure[mine]
+    agree = ((np.abs(x[:, None] - x) < 0.3 * wide[:, None]) & (np.abs(y[:, None] - y) < 0.3 * high[:, None]))
+    left, things = np.ones(len(mine), bool), []
+    while left.any():
+        votes = (agree * (sure * left)).sum(1) * left
+        one = agree[votes.argmax()] & left
+        share = sure[one] / sure[one].sum()
+        cx, cy, w, h = (float((v[one] * share).sum()) for v in (x, y, wide, high))
+        patches = max(1.0, 0.6 * 0.785 * w * h * PATCHES * PATCHES)
+        score = min(1.0, float(votes.max()) / patches) * float(sure[one].mean())
+        inside = (np.abs(px - cx) < (w + 1 / PATCHES) / 2) & (np.abs(py - cy) < (h + 1 / PATCHES) / 2)
+        left &= ~(one | inside)
+        if score >= least:
+            things.append([score] + [min(1.0, max(0.0, v)) for v in (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)])
+    return things
+
+
+def look(models, ffmpeg, list_file):
+    """Everything the camera wants to know of each picture, in one look at it (D-254).
+
+    LIST_FILE holds one `picture<TAB>map file<TAB>width<TAB>height` a line. For each, as soon as it is
+    known, one line is printed: `{"step": 1}`, then the line's number from 0, then
+
+        mood     what CLIP sees in the whole of it: impact, calm, system or normal
+        points   its two points of interest (D-224), as four fractions
+        bubble   its thought bubble, `sure/left/top/right/bottom`, or `-`
+        heads    the same for each head, `;` between them, or `-`
+        place    where it is set, 32 signed bytes in hex, or `-`
+
+    tab-separated. A picture that cannot be read answers its number and nothing else. A model that
+    was never installed leaves its own part empty.
+
+    The map file is Recap Forge's living picture (D-225): how near each part of the picture is, 1 the
     nearest. Its `depth.estimate` — the whole picture squeezed to 518 square, ImageNet's mean and
     spread, the model, then stretched between its 1st and 99.5th percentiles — and its
     `_load_depth` — the near parts grown by 1.2% of the width so a character moves as one piece,
-    then blurred by 1.4% — done once here rather than on every render.
+    then blurred by 1.4% — done once here rather than on every render. It is `SSDEPTH1`, the map's
+    width and height (u32), the processed map (u16 a value, rows top down), then the unprocessed map
+    averaged down to 64 by 64, which is where Recap Forge reads the subject's depth from.
 
-    LIST_FILE holds one `picture<TAB>out file` a line. Each out file is `SSDEPTH1`, the map's
-    width and height (u32), the processed map (u16 a value, rows top down), then the unprocessed
-    map averaged down to 64 by 64, which is where Recap Forge reads the subject's depth from.
-
-    The pictures are decoded a few ahead on their own threads, so the model never waits for one.
+    The pictures are decoded a few ahead on their own threads, so the models never wait for one.
     """
     import concurrent.futures
     import numpy as np
     import onnxruntime as ort
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = THREADS[0]
-    options.inter_op_num_threads = 1
-    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    model = ort.InferenceSession(os.path.join(models, DEPTH_FILE[0]), options,
-                                 providers=["CPUExecutionProvider"])
-    name = model.get_inputs()[0].name
-    mean = np.array([0.485, 0.456, 0.406], np.float32)
-    std = np.array([0.229, 0.224, 0.225], np.float32)
-    with open(list_file, encoding="utf-8") as f:
-        wanted = [line.rstrip("\n").split("\t") for line in f if line.strip()]
 
-    def prepare_depth(entry):
-        path, out_file, width, height = entry
+    def session(model):
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = THREADS[0]
+        options.inter_op_num_threads = 1
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        return ort.InferenceSession(model, options, providers=["CPUExecutionProvider"])
+
+    depth_file, vision_file = (os.path.join(models, own[0]) for own in (DEPTH_FILE, VISION_FILE))
+    depth = vision = None
+    if os.path.exists(depth_file):
+        with open(depth_file, "rb") as f:
+            depth = session(opened(f.read(), ["pretrained_norm_1_2", "pretrained_norm_1_3"]))
+    if os.path.exists(vision_file):
+        vision = session(vision_file)
+        s_prompts = scene_prompts()
+    table, add, usual, signs = reader()
+    edge = np.ones((PATCHES, PATCHES), bool)
+    edge[8:, 8:29] = False
+
+    def visual_mood(batch):
+        names = [o.name for o in vision.get_outputs()]
+        seen = vision.run(None, {vision.get_inputs()[0].name: batch})
+        ev = seen[names.index("image_embeds") if "image_embeds" in names else 0]
+        ev = ev / np.linalg.norm(ev, axis=1, keepdims=True)
+        logits = 100.0 * (ev @ s_prompts.T)
+        sp = np.exp(logits - logits.max(axis=1, keepdims=True))
+        sp = sp / sp.sum(axis=1, keepdims=True)
+        max_probs = dict(zip(SCENE_KEYS, sp.max(axis=0)))
+        mean_probs = dict(zip(SCENE_KEYS, sp.mean(axis=0)))
+        top_k, top_p = max(max_probs.items(), key=lambda kv: kv[1])
+        calm_max = max(max_probs[k] for k in CALM_LABELS)
+        calm_mean = sum(mean_probs[k] for k in CALM_LABELS)
+        act_max_sum = sum(max_probs[k] for k in ACTION_LABELS)
+        act_mean_sum = sum(mean_probs[k] for k in ACTION_LABELS)
+        if top_k == "system" and top_p >= 0.35 and top_p >= calm_max + 0.12:
+            return "system"
+        if top_k == "energy":
+            sure = top_p >= ENERGY_FLOOR
+        else:
+            sure = top_p >= 0.35 or (act_max_sum >= 0.60 and top_p >= 0.25)
+        if top_k in IMPACT_LABELS and sure and top_p >= calm_max + 0.12:
+            return "impact"
+        if calm_mean >= 0.48 and act_mean_sum < 0.20 and max_probs["system"] < 0.20:
+            return "calm"
+        return "normal"
+
+    def prepared(entry):
+        at, (path, out_file, width, height) = entry
         width, height = int(width), int(height)
         rgb = picture(ffmpeg, path, DEPTH_SIZE, DEPTH_SIZE)
         if rgb is None:
-            return out_file, width, height, None
-        x = ((rgb - mean) / std).transpose(2, 0, 1)[None].astype(np.float32)
-        return out_file, width, height, x
+            return at, out_file, width, height, None, None, None
+        x = (rgb - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
+        x = x.transpose(2, 0, 1)[None].astype(np.float32)
+        views = None
+        if vision is not None:
+            W, H = ((672, max(64, round(672 * height / width))) if width >= height
+                    else (max(64, round(672 * width / height)), 672))
+            img = picture(ffmpeg, path, W, H)
+            short = min(W, H)
+            across = [0, (W - short) // 2, W - short] if W > H * 1.15 else [(W - short) // 2]
+            down = (H - short) // 2
+            if img is not None:
+                views = np.stack([square(img[down:down + short, v:v + short], 224) for v in across])
+                views = (views - np.array(CLIP_MEAN, np.float32)) / np.array(CLIP_STD, np.float32)
+                views = views.transpose(0, 3, 1, 2).astype(np.float32)
+        return at, out_file, width, height, interest(ffmpeg, path), x, views
 
+    def keep_map(d, out_file, width, height):
+        lo, hi = np.percentile(d, 1), np.percentile(d, 99.5)
+        d = np.clip((d - lo) / max(1e-6, hi - lo), 0, 1)[:, :, None]
+        mw = DEPTH_MAP_WIDTH
+        mh = max(8, round(mw * height / max(1, width)))
+        full = square_to(d, mh, mw)[:, :, 0]
+        # The subject's depth: Recap Forge averages the full-size map down to 64 by 64.
+        grid = square_to(d, 64 * 8, 64 * 8)[:, :, 0].reshape(64, 8, 64, 8).mean(axis=(1, 3))
+        r = max(1, int(0.012 * mw))
+        near = blur_gauss(dilate_disc(full, r), max(1.0, 0.014 * mw))
+        partial = out_file + ".partial"
+        with open(partial, "wb") as out:
+            out.write(b"SSDEPTH1")
+            out.write(np.array([mw, mh], "<u4").tobytes())
+            out.write(np.round(np.clip(near, 0, 1) * 65535).astype("<u2").tobytes())
+            out.write(np.round(np.clip(grid, 0, 1) * 65535).astype("<u2").tobytes())
+        os.replace(partial, out_file)
+
+    def told(thing):
+        return "/".join(f"{v:.4f}" for v in thing)
+
+    with open(list_file, encoding="utf-8") as f:
+        wanted = [line.rstrip("\n").split("\t") for line in f if line.strip()]
     done = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        for out_file, width, height, x in ahead(pool, prepare_depth, wanted):
+        for at, out_file, width, height, points, x, views in ahead(pool, prepared, enumerate(wanted)):
             if x is None:
-                print('{"step": 1}', flush=True)
+                print('{"step": 1}', at, sep="\t", flush=True)
                 continue
-            d = model.run(None, {name: x})[0][0].astype(np.float64)
-            lo, hi = np.percentile(d, 1), np.percentile(d, 99.5)
-            d = np.clip((d - lo) / max(1e-6, hi - lo), 0, 1)[:, :, None]
-            mw = DEPTH_MAP_WIDTH
-            mh = max(8, round(mw * height / max(1, width)))
-            full = square_to(d, mh, mw)[:, :, 0]
-            # The subject's depth: Recap Forge averages the full-size map down to 64 by 64.
-            grid = square_to(d, 64 * 8, 64 * 8)[:, :, 0].reshape(64, 8, 64, 8).mean(axis=(1, 3))
-            r = max(1, int(0.012 * mw))
-            near = blur_gauss(dilate_disc(full, r), max(1.0, 0.014 * mw))
-            partial = out_file + ".partial"
-            with open(partial, "wb") as out:
-                out.write(b"SSDEPTH1")
-                out.write(np.array([mw, mh], "<u4").tobytes())
-                out.write(np.round(np.clip(near, 0, 1) * 65535).astype("<u2").tobytes())
-                out.write(np.round(np.clip(grid, 0, 1) * 65535).astype("<u2").tobytes())
-            os.replace(partial, out_file)
+            bubble, heads, place = "-", "-", "-"
+            if depth is not None:
+                d, early, late = depth.run(None, {depth.get_inputs()[0].name: x})
+                keep_map(d[0].astype(np.float64), out_file, width, height)
+                answers = np.concatenate([early[0, 1:], late[0, 1:]], axis=1) @ table + add
+                bubbles = sorted(found(answers, 1, 0.55), key=lambda b: -b[0] * (b[3] - b[1]))[:1]
+                # A head in the bubble is what somebody is thinking of, and not somebody here.
+                people = [h for h in found(answers, 0, 0.45)
+                          if not any(b[1] < (h[1] + h[3]) / 2 < b[3] and b[2] < (h[2] + h[4]) / 2 < b[4] for b in bubbles)]
+                bubble = told(bubbles[0]) if bubbles else "-"
+                heads = ";".join(told(h) for h in people) or "-"
+                v = (late[0, 1:].reshape(PATCHES, PATCHES, -1)[edge].mean(0) - usual) @ signs
+                place = np.round(v / (np.linalg.norm(v) + 1e-9) * 127).astype(np.int8).tobytes().hex()
+            mood = visual_mood(views) if views is not None else "normal"
+            (ax, ay), (bx, by) = points
+            print('{"step": 1}', at, mood, f"{ax:.4f}\t{ay:.4f}\t{bx:.4f}\t{by:.4f}", bubble, heads, place,
+                  sep="\t", flush=True)
             done += 1
-            print('{"step": 1}', flush=True)
     print(json.dumps({"pictures": done}), flush=True)
 
 
@@ -1854,12 +1884,9 @@ def main(argv):
             worker(args[0])
         elif command == "prepare" and len(args) == 1:
             prepare(args[0])
-        elif command == "bubbles" and len(args) == 5:
+        elif command == "look" and len(args) == 4:
             THREADS[0] = int(args[1])
-            bubbles(args[0], args[2], args[3], args[4])
-        elif command == "depth" and len(args) == 4:
-            THREADS[0] = int(args[1])
-            depth(args[0], args[2], args[3])
+            look(args[0], args[2], args[3])
         else:
             raise Refused(f"unknown command {' '.join(argv[1:])!r}")
     except Refused as refusal:

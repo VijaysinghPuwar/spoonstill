@@ -20,20 +20,24 @@ use std::time::Duration;
 
 use spoonstill_core::captions::SubtitleSpec;
 use spoonstill_core::diagnostics::{Diagnostics, Event};
-use spoonstill_core::motion::final_frame_filter;
-use spoonstill_core::transition::{Transition, held_frame};
+use spoonstill_core::motion::{Camera, drawn_frames_filter};
+use spoonstill_core::shot::Shot;
+use spoonstill_core::transition::Transition;
 use spoonstill_core::{
-    Fit, MotionSpec, OutputSpec, SAMPLE_RATE, SourceGeometry, build_filter, timing,
+    Fit, MotionSpec, OutputSpec, SAMPLE_RATE, SourceGeometry, build_filter, hash, timing,
 };
 
 use crate::atomic::{ensure_parent, move_into_place, partial_path};
 use crate::caption::{self, WordsImage};
 use crate::command::{FfmpegCommand, Progress};
+use crate::cut::Cut;
+use crate::draw::Drawer;
 use crate::error::MediaError;
 use crate::hardware::VideoEncoder;
-use crate::living::{Drawer, LivingShot};
+use crate::living::LivingShot;
 use crate::probe::{self, DEFAULT_PROBE_TIMEOUT, ProbeResult};
 use crate::profile::{self, SegmentProfile};
+use crate::reel::Reel;
 use crate::strip::Strip;
 use crate::tools::Tools;
 
@@ -112,14 +116,12 @@ pub struct SceneRequest {
     /// operator turn subtitles on, look, and turn them off again without
     /// re-rendering anything (D-043).
     pub subtitles: Option<SubtitleSpec>,
-    /// What this scene opens with, drawn over its first frames (D-221).
-    /// `None` is a plain cut — nearly every one (D-249) — and leaves the graph
-    /// exactly what it was before transitions existed: no filter, and no
-    /// frame of the scene before.
+    /// What this scene opens with, drawn over its first frames (D-254), when it
+    /// has a planned shot. `None` is a plain cut.
     pub transition: Option<TransitionIn>,
-    /// The living picture (D-225): its depth map and how it travels. With a
-    /// planned Recap shot, the frames are drawn by spoonstill instead of by
-    /// `zoompan`; `None` leaves the graph exactly what it was.
+    /// The living picture (D-225): its depth map and how it travels. `None` for
+    /// a planned shot whose depth nobody read; its frames are drawn all the
+    /// same, and near and far stay together.
     pub living: Option<LivingShot>,
     /// Pre-measured source geometry, when the caller has already probed the
     /// still during project validation. `None` probes the still here.
@@ -130,30 +132,31 @@ pub struct SceneRequest {
     pub narration_duration: Option<f64>,
 }
 
-/// What a scene opens with, when it does not simply cut (D-221).
+/// What a scene opens with, when it does not simply cut (D-254).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransitionIn {
     /// Which effect.
     pub kind: Transition,
     /// How many of the scene's first frames it takes.
     pub frames: u32,
-    /// The outgoing scene, when the effect is drawn from its last frame.
+    /// The scene before, when the effect shows it.
     pub previous: Option<PreviousShot>,
 }
 
-/// What the outgoing scene's last frame is made from: its still, how that
-/// measured, and its move — the frame is drawn again here rather than taken
-/// from the previous segment, so the two still render side by side.
+/// What the end of the scene before is drawn from: its still, how that
+/// measured, and its shot. It is drawn again here, going on from its last
+/// frame, rather than taken from the previous segment, so the two still render
+/// side by side.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreviousShot {
     /// The outgoing scene's still.
     pub image: PathBuf,
     /// How it measured, for the same square-pixel and cover-fit steps.
     pub geometry: SourceGeometry,
-    /// Its move, whose end is the frame held.
-    pub motion: MotionSpec,
-    /// Its living picture, when its frames were drawn by spoonstill (D-225):
-    /// the frame held is then drawn the same way, or the cut would jump.
+    /// Its shot, as it was planned: how long it turned out does not change
+    /// where it ends ([`Shot::lasting`]).
+    pub shot: Shot,
+    /// Its living picture (D-225), or the cut would jump.
     pub living: Option<LivingShot>,
 }
 
@@ -623,30 +626,26 @@ fn render_scene_inner(
         }
     };
 
-    // D-225: a living picture's frames are drawn here; anything that stops
-    // them being drawn costs the living move, never the scene.
+    // D-225, D-254: the frames of a planned shot are drawn here.
     let mut undrawn = false;
-    let drawer = drawn(
-        || match (&request.living, motion.camera, motion.shot) {
-            (Some(living), spoonstill_core::motion::Camera::Recap, Some(shot)) => Drawer::new(
-                tools,
-                &request.image,
+    let planned = motion.shot.filter(|_| motion.camera == Camera::Recap);
+    let mut reel = match planned {
+        Some(shot) => {
+            let shot = shot.lasting(duration);
+            let own = Drawn {
+                image: &request.image,
                 source,
-                request.output,
-                request.fit,
                 shot,
-                living,
-                frames,
-            )
-            .map(Some),
-            _ => Ok(None),
-        },
-        request,
-        log,
-        &mut undrawn,
-    );
-    let filter = if drawer.is_some() {
-        spoonstill_core::motion::drawn_frames_filter(request.output)
+                living: request.living.as_ref(),
+            };
+            let own = own.drawer(tools, request, log, &mut undrawn)?;
+            let cut = cut_into(tools, request, &own, log, &mut undrawn);
+            Some(Reel::new(own, cut, frames, fps))
+        }
+        None => None,
+    };
+    let filter = if reel.is_some() {
+        drawn_frames_filter()
     } else {
         build_filter(source, request.output, request.fit, motion, frames)
     };
@@ -656,7 +655,7 @@ fn render_scene_inner(
     // a render is wrong rather than failed, this is the record that says
     // whether the wrongness entered at measurement or at encoding.
     let mut resolved = Event::info("render", "scene resolved");
-    // D-221: which cut opens the scene, and over how many frames.
+    // Which cut opens the scene, and over how many frames.
     if let Some(cut) = &request.transition {
         resolved = resolved.with(
             "transition",
@@ -685,12 +684,14 @@ fn render_scene_inner(
             .with("motion", motion.descriptor())
             .with(
                 "living",
-                match (&drawer, &request.living) {
-                    (Some(d), Some(l)) => {
-                        format!("{} canvas={:.3}", l.living.descriptor(), d.scale())
-                    }
+                match (&reel, &request.living) {
+                    (Some(_), Some(living)) => living.living.descriptor(),
                     _ => "off".to_owned(),
                 },
+            )
+            .with(
+                "drawn_from",
+                reel.as_ref().map_or_else(String::new, Reel::describe),
             )
             .with("motion_seed", format!("{:016x}", motion.seed))
             .with("filter", filter.clone()),
@@ -717,19 +718,10 @@ fn render_scene_inner(
         );
     }
 
-    // The outgoing shot's last frame, when it was a living one: drawn as its
-    // own render drew it, to a raw file beside the segment (D-225).
-    let held = drawn(
-        || held_living_frame(tools, request, &temporary),
-        request,
-        log,
-        &mut undrawn,
-    );
     let result = run_ffmpeg(
         tools,
         request,
-        drawer.as_ref(),
-        held.as_ref().map(HeldFrame::path),
+        reel.as_mut(),
         &filter,
         frames,
         &expected,
@@ -767,130 +759,98 @@ fn render_scene_inner(
     })
 }
 
-/// A living picture or a frame of one, or `None` when there is none to draw or
-/// it could not be drawn, which is logged and marked `undrawn`.
-///
-/// Tried twice: what stops it is nearly always passing, such as an FFmpeg that
-/// was ended because memory ran short.
-fn drawn<T>(
-    draw: impl Fn() -> Result<Option<T>, MediaError>,
-    request: &SceneRequest,
-    log: &dyn Diagnostics,
-    undrawn: &mut bool,
-) -> Option<T> {
-    draw().or_else(|_| draw()).unwrap_or_else(|error| {
-        log.record(
-            &Event::warn("render", "living picture not drawn")
-                .with("scene_index", request.scene_index.to_string())
-                .with("detail", error.to_string()),
-        );
-        *undrawn = true;
-        None
-    })
+/// A still and how it is filmed: what a [`Drawer`] is made from.
+struct Drawn<'a> {
+    image: &'a Path,
+    source: SourceGeometry,
+    shot: Shot,
+    living: Option<&'a LivingShot>,
 }
 
-/// A transition's part of the graph, and the still it reads.
-struct Cut<'a> {
-    graph: String,
-    previous: Option<&'a Path>,
-    /// Whether `previous` is a drawn frame, raw, rather than a still (D-225).
-    raw: bool,
-}
-
-/// A drawn frame on disk for as long as the scene renders.
-struct HeldFrame(PathBuf);
-
-impl HeldFrame {
-    fn path(&self) -> &Path {
-        &self.0
+impl Drawn<'_> {
+    /// Its drawer. What stops the picture's depth being used costs the living
+    /// move, never the scene: it is then drawn flat, which is written down and
+    /// marked `undrawn`.
+    fn drawer(
+        &self,
+        tools: &Tools,
+        request: &SceneRequest,
+        log: &dyn Diagnostics,
+        undrawn: &mut bool,
+    ) -> Result<Drawer, MediaError> {
+        let with = |living: Option<&LivingShot>| {
+            twice(|| {
+                let into = (request.output, request.fit);
+                Drawer::new(tools, self.image, self.source, into, self.shot, living)
+            })
+        };
+        with(self.living).or_else(|error| {
+            if self.living.is_none() {
+                return Err(error);
+            }
+            log.record(
+                &Event::warn("render", "living picture not drawn")
+                    .with("scene_index", request.scene_index.to_string())
+                    .with("image", self.image.display().to_string())
+                    .with("detail", error.to_string()),
+            );
+            *undrawn = true;
+            with(None)
+        })
     }
 }
 
-impl Drop for HeldFrame {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+/// Try something again if it fails: what stops a picture being drawn is nearly
+/// always passing, such as an FFmpeg that was ended because memory ran short.
+fn twice<T>(make: impl Fn() -> Result<T, MediaError>) -> Result<T, MediaError> {
+    make().or_else(|_| make())
 }
 
-/// The outgoing living shot's last frame, drawn to a raw file (D-225), or
-/// `None` when the cut needs no previous frame or that shot was not living.
-/// For one that cannot be drawn the still's own last frame does.
-fn held_living_frame(
+/// The transition into the scene, or `None` for a cut. One whose scene before
+/// cannot be drawn is a cut too, which is written down and marked `undrawn`.
+fn cut_into(
     tools: &Tools,
     request: &SceneRequest,
-    temporary: &Path,
-) -> Result<Option<HeldFrame>, MediaError> {
-    let previous = request
-        .transition
-        .as_ref()
-        .filter(|transition| transition.kind.needs_previous())
-        .and_then(|transition| transition.previous.as_ref());
-    let Some((previous, living, shot)) = previous
-        .and_then(|previous| Some((previous, previous.living.as_ref()?, previous.motion.shot?)))
-    else {
-        return Ok(None);
-    };
-    // The previous shot's own length does not matter: its last frame is the
-    // end of its move, which is the same at any length but for the sway,
-    // which a planned length of two seconds fixes.
-    let frames = 2 * request.output.fps();
-    let drawer = Drawer::new(
-        tools,
-        &previous.image,
-        previous.geometry,
-        request.output,
-        request.fit,
-        shot,
-        living,
-        frames,
-    )?;
-    let mut frame = vec![0u8; drawer.frame_len()];
-    drawer.draw(frames - 1, &mut frame);
-    // Held before it is written, so a disk that fills up part way leaves
-    // nothing behind.
-    let held = HeldFrame(temporary.with_extension("held.yuv"));
-    std::fs::write(held.path(), &frame).map_err(|source| MediaError::Io {
-        doing: "writing the previous shot's last frame",
-        path: held.path().to_path_buf(),
-        source,
-    })?;
-    Ok(Some(held))
-}
-
-/// The filter text for the cut into this scene, from the camera's `[cam]` into
-/// `out`, or `None` when the scene simply starts (D-221).
-fn transition_graph<'a>(
-    request: &'a SceneRequest,
-    out: &str,
-    held: Option<&'a Path>,
-) -> Option<Cut<'a>> {
+    own: &Drawer,
+    log: &dyn Diagnostics,
+    undrawn: &mut bool,
+) -> Option<Cut> {
     let transition = request.transition.as_ref()?;
-    let output = request.output;
-    let previous = transition
+    // What an uneven edge is uneven by: every cut's own, and made of what the
+    // segment is named by, so that one found again is the one that would be
+    // drawn.
+    let of = |shot: Option<Shot>| shot.map_or_else(String::new, |shot| shot.descriptor());
+    let before = transition.previous.as_ref().map(|previous| previous.shot);
+    let seed = hash::fnv1a_fields(&[
+        of(before).as_bytes(),
+        of(request.motion.and_then(|motion| motion.shot)).as_bytes(),
+    ]);
+    let shown = transition
         .previous
         .as_ref()
         .filter(|_| transition.kind.needs_previous());
-    let drawn = held.is_some();
-    let held_graph = previous.map(|shot| {
-        let last = if drawn {
-            spoonstill_core::motion::drawn_frames_filter(output)
-        } else {
-            final_frame_filter(shot.geometry, output, request.fit, shot.motion)
+    let before = shown.map(|previous| {
+        let before = Drawn {
+            image: &previous.image,
+            source: previous.geometry,
+            shot: previous.shot,
+            living: previous.living.as_ref(),
         };
-        held_frame(2, &last, transition.frames, output.fps(), "old")
+        before.drawer(tools, request, log, undrawn)
     });
-    let drawn_cut = transition.kind.graph(
-        transition.frames,
-        output.fps(),
-        "cam",
-        previous.map(|_| "old"),
-        out,
-    )?;
-    Some(Cut {
-        graph: format!("{}{drawn_cut}", held_graph.unwrap_or_default()),
-        previous: previous.map(|shot| held.unwrap_or(shot.image.as_path())),
-        raw: held.is_some() && previous.is_some(),
-    })
+    let before = match before.transpose() {
+        Ok(before) => before,
+        Err(error) => {
+            log.record(
+                &Event::warn("render", "transition not drawn")
+                    .with("scene_index", request.scene_index.to_string())
+                    .with("detail", error.to_string()),
+            );
+            *undrawn = true;
+            None
+        }
+    };
+    Cut::new(transition.kind, transition.frames, before, own, seed)
 }
 
 /// Build and run the FFmpeg invocation. Argument vectors only.
@@ -898,8 +858,7 @@ fn transition_graph<'a>(
 fn run_ffmpeg(
     tools: &Tools,
     request: &SceneRequest,
-    drawer: Option<&Drawer>,
-    held: Option<&Path>,
+    reel: Option<&mut Reel>,
     filter: &str,
     frames: u32,
     expected: &SegmentProfile,
@@ -929,25 +888,17 @@ fn run_ffmpeg(
     // With no cues this is byte-identical to the graph a project without
     // subtitles produces, which is what makes the cache key honest.
     //
-    // D-221: a transition goes between the two — after the camera, under the
-    // words — and the outgoing still, when it needs one, is input 2.
     let video_out = if captions.is_none() { "v" } else { "vbase" };
-    let cut = transition_graph(request, video_out, held);
-    let first_caption = if cut.as_ref().is_some_and(|c| c.previous.is_some()) {
-        3
-    } else {
-        2
-    };
-    let camera = match &cut {
-        Some(cut) => format!("[0:v]{filter}[cam];{}", cut.graph),
-        None => format!("[0:v]{filter}[{video_out}];"),
-    };
-    // 0 is the still and 1 is the narration, so the captions are input 2 — or
-    // 3, after a transition's outgoing still.
-    let captioned = captions.map_or_else(String::new, |own| own.graph(first_caption));
-    let graph = format!("{camera}{captioned}{audio_chain}");
+    // 0 is the still, or the frames drawn from it, and 1 is the narration, so
+    // the captions are input 2.
+    let captioned = captions.map_or_else(String::new, |own| own.graph(2));
+    let graph = format!("[0:v]{filter}[{video_out}];{captioned}{audio_chain}");
 
-    let raw_frames = |command: &mut FfmpegCommand| {
+    let mut command = FfmpegCommand::new(tools.ffmpeg());
+    command.args(["-hide_banner", "-nostats", "-loglevel", "warning", "-y"]);
+    let fed = reel.is_some();
+    if fed {
+        // D-225: the frames, drawn here, on stdin — exactly `frames` of them.
         command
             .args(["-f", "rawvideo", "-pixel_format", "yuv420p"])
             .arg("-video_size")
@@ -957,14 +908,8 @@ fn run_ffmpeg(
                 request.output.height()
             ))
             .arg("-framerate")
-            .arg(fps.to_string());
-    };
-    let mut command = FfmpegCommand::new(tools.ffmpeg());
-    command.args(["-hide_banner", "-nostats", "-loglevel", "warning", "-y"]);
-    if drawer.is_some() {
-        // D-225: the frames, drawn here, on stdin — exactly `frames` of them.
-        raw_frames(&mut command);
-        command.args(["-i", "pipe:0"]);
+            .arg(fps.to_string())
+            .args(["-i", "pipe:0"]);
     } else {
         // D-030: a single still, with no `-loop`. The unbounded `-loop 1` form
         // is the five-hour "hang", and it is unreachable from here because
@@ -972,18 +917,6 @@ fn run_ffmpeg(
         command.input(&request.image);
     }
     command.input(&request.audio);
-    // The outgoing still: one picture, decoded once and held by the `loop`
-    // filter — no `-loop` here either (D-030). A living shot's is its drawn
-    // last frame, raw (D-225).
-    if let Some(cut) = cut.as_ref()
-        && let Some(previous) = cut.previous.as_ref()
-    {
-        if cut.raw {
-            raw_frames(&mut command);
-        }
-        command.input(previous);
-    }
-
     if let Some(captions) = captions {
         command.args(["-f", "mov"]).input(&captions.path);
     }
@@ -1036,7 +969,7 @@ fn run_ffmpeg(
     }
     let mut child = command.spawn()?;
     let display = child.display().to_string();
-    let feed = drawer.and_then(|_| child.take_stdin());
+    let feed = if fed { child.take_stdin() } else { None };
 
     // Every command executed, recorded in a form an operator can paste into a
     // terminal. lossless-cut's LastCommands panel is the pattern: when a render
@@ -1055,9 +988,9 @@ fn run_ffmpeg(
         // The feeder (D-225): every frame drawn and written, then stdin
         // closed, which is FFmpeg's end of input. It stops early when the
         // render is cancelled or FFmpeg stops reading.
-        let feeder = match (drawer, feed) {
-            (Some(drawer), Some(mut stdin)) => {
-                Some(scope.spawn(move || drawer.stream(&mut stdin, &|| cancel.is_requested())))
+        let feeder = match (reel, feed) {
+            (Some(reel), Some(mut stdin)) => {
+                Some(scope.spawn(move || reel.stream(&mut stdin, &|| cancel.is_requested())))
             }
             _ => None,
         };
@@ -1072,7 +1005,7 @@ fn run_ffmpeg(
                 // what it would be asked on is where the frames go. Ended
                 // before the feeder is waited for: one that has stopped
                 // reading, on a disk that has stalled, would hold it (D-250).
-                if drawer.is_some() {
+                if fed {
                     let _ = child.kill();
                 }
                 break Waited::Cancelled;
@@ -1085,13 +1018,24 @@ fn run_ffmpeg(
             std::thread::sleep(Duration::from_millis(20));
         };
         if let Some(feeder) = feeder {
-            let sent = feeder.join().unwrap_or(0);
-            if sent != frames && matches!(waited, Waited::Exited) {
+            // `None` when the drawing itself panicked.
+            let sent = feeder.join().ok();
+            let went = sent.as_ref().map_or(0, |sent| sent.frames);
+            if went != frames && matches!(waited, Waited::Exited) {
                 log.record(
-                    &Event::warn("render", "living picture cut short")
+                    &Event::warn("render", "drawn frames cut short")
                         .with("scene_index", request.scene_index.to_string())
-                        .with("frames_sent", sent.to_string())
-                        .with("frames", frames.to_string()),
+                        .with("frames_sent", went.to_string())
+                        .with("frames", frames.to_string())
+                        .with(
+                            "why",
+                            match sent {
+                                None => "the drawing stopped".to_owned(),
+                                Some(sent) => {
+                                    sent.refused.map_or_else(String::new, |why| why.to_string())
+                                }
+                            },
+                        ),
                 );
             }
         }
@@ -1382,29 +1326,12 @@ mod tests {
     }
 
     /// D-253. What stops a picture being drawn is nearly always passing, so it
-    /// is tried twice. Only the second failure costs the scene its living move,
-    /// and is written down.
+    /// is tried twice, and only the second failure is one.
     #[test]
-    fn a_living_picture_that_fails_once_is_tried_again() {
-        use spoonstill_core::Aspect;
-        use spoonstill_core::diagnostics::Event;
-
-        struct Lines(std::sync::atomic::AtomicUsize);
-        impl Diagnostics for Lines {
-            fn record(&self, _: &Event) {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        let request = SceneRequest::new(
-            PathBuf::from("still.jpg"),
-            PathBuf::from("narration.wav"),
-            PathBuf::from("out.mp4"),
-            OutputSpec::new(Aspect::Landscape16x9, 360, 30).expect("a size it renders"),
-        );
+    fn a_picture_that_fails_once_is_drawn_again() {
         for (failures, wanted) in [(0, Some(7)), (1, Some(7)), (2, None)] {
-            let (tries, log) = (std::cell::Cell::new(0), Lines(0.into()));
-            let mut undrawn = false;
-            let draw = || {
+            let tries = std::cell::Cell::new(0);
+            let got = twice(|| {
                 tries.set(tries.get() + 1);
                 if tries.get() <= failures {
                     return Err(MediaError::Io {
@@ -1413,12 +1340,9 @@ mod tests {
                         source: std::io::ErrorKind::OutOfMemory.into(),
                     });
                 }
-                Ok(Some(7))
-            };
-            let got = super::drawn(draw, &request, &log, &mut undrawn);
-            assert_eq!(got, wanted);
-            assert_eq!(undrawn, wanted.is_none(), "after {failures} failures");
-            assert_eq!(log.0.into_inner(), usize::from(undrawn));
+                Ok(7)
+            });
+            assert_eq!(got.ok(), wanted, "after {failures} failures");
         }
     }
 

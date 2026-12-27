@@ -623,7 +623,7 @@ pub(crate) fn ends_sentence(word: &str) -> bool {
 /// A stop inside a quotation is not the end of the sentence quoting it, and in
 /// Hindi the next word says so: *"बस "उम्म! उम्म!" ही निकला"* was cut after
 /// the cry, and a scene opened on *"ही निकला"* (D-236).
-fn sentence_ends_at(words: &[&str], i: usize) -> bool {
+pub(crate) fn sentence_ends_at(words: &[&str], i: usize) -> bool {
     ends_sentence(words[i])
         && !words
             .get(i + 1)

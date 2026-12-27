@@ -103,9 +103,11 @@ pub fn worker_memory_bytes(output: OutputSpec, graphics: bool) -> u64 {
 /// **2.9 GB** together over 30 scenes, and Kokoro's eight speakers alone at
 /// **3.3 GB** over 720. Without a reserve, eight workers began beside them on
 /// a machine with 7.8 GB free and the machine ran out of memory within seven
-/// seconds. 3.5 GB is above both, as every number in this module is above
-/// what it was measured at.
-pub const LOCAL_MODEL_RESERVE_BYTES: u64 = 3584 * 1024 * 1024;
+/// seconds. Pictures are now read for more than depth, by up to four programs
+/// beside the voice, and those hold **3.2 to 3.6 GB** together over 40 scenes
+/// where 0.1.39's held 2.9 (D-254). 4 GB is above all of them, as every number
+/// in this module is above what it was measured at.
+pub const LOCAL_MODEL_RESERVE_BYTES: u64 = 4096 * 1024 * 1024;
 
 /// The same for a render whose voice is a service: edge-tts and the
 /// normalising FFmpeg are small, and something must stay for the window.

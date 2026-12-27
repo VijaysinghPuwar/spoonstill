@@ -136,6 +136,27 @@ impl MediaError {
     pub fn was_stopped(&self) -> bool {
         matches!(self, MediaError::Cancelled { .. })
     }
+
+    /// Whether the same again may go better (D-254): a program that could not
+    /// start, ended badly or wrote too little, or a disk that refused, is as
+    /// often the machine just then as anything lasting. What is wrong with a
+    /// file, or with what was asked, is not.
+    #[must_use]
+    pub fn may_pass(&self) -> bool {
+        match self {
+            MediaError::Spawn { .. }
+            | MediaError::Exit { .. }
+            | MediaError::Timeout { .. }
+            | MediaError::ProfileMismatch { .. }
+            | MediaError::Io { .. } => true,
+            MediaError::BinaryMissing { .. }
+            | MediaError::Cancelled { .. }
+            | MediaError::UnreadableProbe { .. }
+            | MediaError::UnusableInput { .. }
+            | MediaError::JoinStopped { .. }
+            | MediaError::Geometry(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for MediaError {

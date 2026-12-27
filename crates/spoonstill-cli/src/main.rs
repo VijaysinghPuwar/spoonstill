@@ -298,12 +298,12 @@ struct RenderArgs {
 
     /// How the camera moves and the film is cut: `classic` or `recap` (D-220).
     ///
-    /// `classic` is an even, slow zoom or pan on every still. `recap` moves
-    /// slowly toward what each picture is about, holds still when there are
-    /// words in it to read, and cuts cleanly: a jump in time may dissolve and a
-    /// real blow may land, never two of them within ten scenes (D-249). Without
-    /// the flag, `camera:` in `project.yaml` decides, and without that,
-    /// `classic`.
+    /// `classic` is an even, slow zoom or pan on every still. `recap` films
+    /// each picture as a scene: it goes to a face and on to what they are
+    /// thinking, from one person to another, up a figure or out to the whole
+    /// room, timed by the line, and holds still when there are words to read
+    /// (D-254). Without the flag, `camera:` in `project.yaml` decides, and
+    /// without that, `classic`.
     #[arg(long, value_name = "CAMERA")]
     camera: Option<String>,
 
@@ -322,8 +322,16 @@ struct RenderArgs {
     /// (D-225). On, each shot's near parts move against its far ones, read
     /// from the picture's depth by the voices-on-this-computer kit; off, every
     /// shot is a flat move.
-    #[arg(long, value_name = "ON|OFF")]
-    living: Option<String>,
+    #[arg(long, value_name = "ON|OFF", value_parser = parse_on_or_off)]
+    living: Option<bool>,
+
+    /// Transitions under the Recap camera: `on` (the default) or `off`
+    /// (D-254). On, a cut that has a reason for it is more than a cut: time
+    /// passes in a slow dissolve, the camera's own move carries on into the
+    /// next picture, a thought opens into the next scene. Off, every cut is a
+    /// plain one.
+    #[arg(long, value_name = "ON|OFF", value_parser = parse_on_or_off)]
+    transitions: Option<bool>,
 
     /// How fast every written line is read: `1` is the voice's own pace,
     /// `1.2` a fifth faster, `0.5` to `2` allowed. Over whatever
@@ -517,6 +525,15 @@ fn parse_aspect(text: &str) -> Result<Aspect, String> {
     Aspect::parse(text).ok_or_else(|| {
         format!("{text:?} is not one of 16:9, 9:16, 1:1 (or landscape, portrait, square)")
     })
+}
+
+/// `on` or `off`, for the flags that turn one thing off for a run.
+fn parse_on_or_off(text: &str) -> Result<bool, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("it is on or off".to_owned()),
+    }
 }
 
 fn parse_fit(text: &str) -> Result<Fit, String> {
@@ -1622,17 +1639,6 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         ),
     };
 
-    let living = match args.living.as_deref().map(str::trim) {
-        None => None,
-        Some(v) if v.eq_ignore_ascii_case("on") => Some(true),
-        Some(v) if v.eq_ignore_ascii_case("off") => Some(false),
-        Some(v) => {
-            return Err(format!(
-                "{v:?} is not a living-pictures setting. It is on or off."
-            ));
-        }
-    };
-
     if let Some(speed) = args.speed
         && !(0.5..=2.0).contains(&speed)
     {
@@ -1660,7 +1666,8 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         subtitle_theme,
         subtitle_placement,
         camera,
-        living,
+        living: args.living,
+        transitions: args.transitions,
         fit: args.fit,
         voice_speed: args.speed,
         // Three answers, like `--subtitles`: yes, no, or whatever the project
@@ -1802,8 +1809,19 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         FilmEvent::Workers { jobs } => {
             println!("  now {jobs} at a time, by the memory free");
         }
-        FilmEvent::Retrying { id, detail, .. } => {
+        FilmEvent::Retrying {
+            id,
+            detail,
+            drawing: false,
+            ..
+        } => {
             eprintln!("  later  {id}: asked again after the other scenes — {detail}");
+        }
+        FilmEvent::Retrying { id, detail, .. } => {
+            eprintln!(
+                "  later  {id}: drawn again after the other scenes — {}",
+                detail.lines().next().unwrap_or_default()
+            );
         }
         // In a line: the run ends by printing every failure in full.
         FilmEvent::Failed { id, detail, .. } => {

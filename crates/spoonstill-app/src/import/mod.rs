@@ -76,6 +76,17 @@ impl Role {
     }
 }
 
+/// What a look at a file measured, on its way to finding it usable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Measured {
+    /// How big a still is.
+    Still(SourceGeometry),
+    /// About how many seconds a narration lasts, as its own header has it: to
+    /// plan by (D-254). What a scene lasts is measured on the normalized
+    /// artifact (D-021).
+    Narration(f64),
+}
+
 /// Deciding whether a file really is the media it claims to be.
 ///
 /// A trait because the answer needs a subprocess, and because the tests for
@@ -88,23 +99,22 @@ impl Role {
 /// "a check may be asked from several threads at once" is a promise every
 /// implementation makes, including the stand-ins in tests.
 pub trait MediaCheck: Sync {
-    /// The file's geometry if it is usable in that role, or a human cause
-    /// (D-052).
+    /// What was measured of the file if it is usable in that role, or a human
+    /// cause (D-052).
     ///
-    /// `Some` for an image the probe measured, `None` for a narration and for
-    /// any check that does not measure — a stand-in in a test, or
+    /// `None` for any check that does not measure — a stand-in in a test, or
     /// `--no-probe`, which believes every extension and looks at nothing.
     ///
-    /// The geometry is **returned rather than discarded** because the probe
-    /// that decides whether a still is usable is the same probe that knows how
-    /// big it is, and asking twice would double the cost of `still validate`
-    /// to learn something already in hand (F-13).
+    /// It is **returned rather than discarded** because the probe that decides
+    /// whether a still is usable is the same probe that knows how big it is,
+    /// and asking twice would double the cost of `still validate` to learn
+    /// something already in hand (F-13). A narration's length likewise.
     ///
     /// # Errors
     ///
     /// A sentence an operator can act on — already mapped from FFmpeg's
     /// stderr, never raw.
-    fn check(&self, path: &Path, role: Role) -> Result<Option<SourceGeometry>, String>;
+    fn check(&self, path: &Path, role: Role) -> Result<Option<Measured>, String>;
 
     /// Whether this check can run at all on this machine (D-103).
     ///
@@ -156,7 +166,7 @@ impl MediaCheck for ProbeCheck {
         self.tools.ready()
     }
 
-    fn check(&self, path: &Path, role: Role) -> Result<Option<SourceGeometry>, String> {
+    fn check(&self, path: &Path, role: Role) -> Result<Option<Measured>, String> {
         // A sentence first, then the evidence (D-150). A probe that exits
         // non-zero used to reach the operator as `ffprobe exited 1` over an
         // argv and a `[mp3 @ 0x…]` line — a traceback, in a list where the
@@ -182,18 +192,18 @@ impl MediaCheck for ProbeCheck {
             // exactly that, and it must be named rather than divided by.
             Role::Image => probed
                 .source_geometry()
-                .map(Some)
+                .map(|geometry| Some(Measured::Still(geometry)))
                 .map_err(|e| e.to_string()),
             Role::Audio => {
                 if probed.audio().is_none() {
                     return Err("carries no audio stream".to_owned());
                 }
-                // Duration is *not* trusted here — D-021 measures it on the
-                // normalized artifact, later. This only refuses the file that
-                // has no usable audio at all, `zero_byte.mp3` being the
-                // fixture.
+                // This refuses the file that has no usable audio at all,
+                // `zero_byte.mp3` being the fixture. The duration is something
+                // to plan by and no more: D-021 measures it on the normalized
+                // artifact, later.
                 match probed.audio_duration() {
-                    Some(_) => Ok(None),
+                    Some(seconds) => Ok(Some(Measured::Narration(seconds))),
                     None => Err("has an audio stream but no usable duration".to_owned()),
                 }
             }
@@ -220,7 +230,7 @@ impl MediaCheck for ProbeCheck {
 pub struct SkipProbe;
 
 impl MediaCheck for SkipProbe {
-    fn check(&self, _path: &Path, _role: Role) -> Result<Option<SourceGeometry>, String> {
+    fn check(&self, _path: &Path, _role: Role) -> Result<Option<Measured>, String> {
         Ok(None)
     }
 }
@@ -286,6 +296,8 @@ pub struct ResolvedScene {
     /// Canonical path to the supplied narration, for
     /// [`AudioSource::File`] scenes only.
     pub audio: Option<PathBuf>,
+    /// About how many seconds that narration lasts, when the probe ran.
+    pub length: Option<f64>,
 }
 
 /// A project, as far as it can be known without rendering anything.
@@ -527,6 +539,7 @@ pub fn load(root: &Path, media: &dyn MediaCheck, cancel: &Cancel) -> Result<Proj
             spec,
             image,
             geometry: files[index].geometry,
+            length: files[index].length.filter(|_| audio.is_some()),
             audio,
         });
     }
@@ -609,6 +622,8 @@ struct ResolvedFiles {
     /// `--no-probe`, which measures nothing.
     geometry: Option<SourceGeometry>,
     audio: Option<PathBuf>,
+    /// The narration's length, under the same condition.
+    length: Option<f64>,
 }
 
 /// Resolve one row's files, recording a problem for each that will not do.
@@ -642,16 +657,23 @@ fn resolve_files(
     let audio = cell(&draft.audio)
         .and_then(|path| resolve_file(root, &id, &path, Role::Audio, media, probes, problems));
 
+    let measured = |file: &Option<(PathBuf, Option<Measured>)>| file.as_ref()?.1;
     ResolvedFiles {
-        geometry: image.as_ref().and_then(|(_, geometry)| *geometry),
+        geometry: match measured(&image) {
+            Some(Measured::Still(geometry)) => Some(geometry),
+            _ => None,
+        },
+        length: match measured(&audio) {
+            Some(Measured::Narration(seconds)) => Some(seconds),
+            _ => None,
+        },
         image: image.map(|(path, _)| path),
         audio: audio.map(|(path, _)| path),
     }
 }
 
 /// Resolve one path, and carry back what the probe measured while it was
-/// there (F-13) — `None` for a narration, and for a check that does not
-/// measure.
+/// there (F-13) — `None` for a check that does not measure.
 fn resolve_file(
     root: &Path,
     id: &spoonstill_core::SceneId,
@@ -660,7 +682,7 @@ fn resolve_file(
     media: &dyn MediaCheck,
     probes: bool,
     problems: &mut Vec<Problem>,
-) -> Option<(PathBuf, Option<SourceGeometry>)> {
+) -> Option<(PathBuf, Option<Measured>)> {
     let value = requested.display().to_string();
 
     let resolved = match resolve_within(root, requested, &StdFs) {
@@ -702,7 +724,7 @@ fn resolve_file(
     }
 
     match media.check(&resolved, role) {
-        Ok(geometry) => Some((resolved, geometry)),
+        Ok(measured) => Some((resolved, measured)),
         Err(detail) => {
             problems.push(Problem::in_scene(
                 id.clone(),
@@ -919,7 +941,7 @@ mod tests {
     struct Accepting;
 
     impl MediaCheck for Accepting {
-        fn check(&self, _path: &Path, _role: Role) -> Result<Option<SourceGeometry>, String> {
+        fn check(&self, _path: &Path, _role: Role) -> Result<Option<Measured>, String> {
             Ok(None)
         }
     }
@@ -937,7 +959,7 @@ mod tests {
             ))
         }
 
-        fn check(&self, _path: &Path, _role: Role) -> Result<Option<SourceGeometry>, String> {
+        fn check(&self, _path: &Path, _role: Role) -> Result<Option<Measured>, String> {
             unreachable!("no file is probed when the probe cannot run")
         }
     }
@@ -946,7 +968,7 @@ mod tests {
     struct Refusing(&'static str);
 
     impl MediaCheck for Refusing {
-        fn check(&self, path: &Path, _role: Role) -> Result<Option<SourceGeometry>, String> {
+        fn check(&self, path: &Path, _role: Role) -> Result<Option<Measured>, String> {
             if path.to_string_lossy().contains(self.0) {
                 Err("probes as 0x0 — the file is truncated".to_owned())
             } else {
@@ -1359,7 +1381,7 @@ mod tests {
     }
 
     impl MediaCheck for NeedsCompany {
-        fn check(&self, _path: &Path, _role: Role) -> Result<Option<SourceGeometry>, String> {
+        fn check(&self, _path: &Path, _role: Role) -> Result<Option<Measured>, String> {
             self.arrived.fetch_add(1, Ordering::SeqCst);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while self.arrived.load(Ordering::SeqCst) < 2 {
@@ -1445,9 +1467,9 @@ mod tests {
     struct Measuring(&'static [(&'static str, u32, u32)]);
 
     impl MediaCheck for Measuring {
-        fn check(&self, path: &Path, role: Role) -> Result<Option<SourceGeometry>, String> {
+        fn check(&self, path: &Path, role: Role) -> Result<Option<Measured>, String> {
             if role == Role::Audio {
-                return Ok(None);
+                return Ok(Some(Measured::Narration(7.25)));
             }
             let name = path
                 .file_name()
@@ -1458,10 +1480,30 @@ mod tests {
                 .iter()
                 .find(|(n, _, _)| *n == name)
                 .ok_or_else(|| format!("no size recorded for {name}"))?;
-            Ok(Some(
-                SourceGeometry::new(*w, *h, 1, 1).expect("a real size"),
-            ))
+            let geometry = SourceGeometry::new(*w, *h, 1, 1).expect("a real size");
+            Ok(Some(Measured::Still(geometry)))
         }
+    }
+
+    /// D-254. A shot is planned before anything is measured, and a recording
+    /// has been looked at by then: a long one is not planned as a short one.
+    #[test]
+    fn a_recording_is_known_to_be_as_long_as_it_says() {
+        let scratch = Scratch::new(&[
+            ("001.png", ""),
+            ("001.mp3", ""),
+            ("002.png", ""),
+            ("002.txt", "A line to be spoken."),
+        ]);
+        let sizes = [("001.png", 1920, 1080), ("002.png", 1920, 1080)];
+        let sizes: &'static [(&str, u32, u32)] = Box::leak(Box::new(sizes));
+        let read = |media: &dyn MediaCheck| {
+            let project = super::load(&scratch.0, media, &Cancel::new()).expect("it reads");
+            let of = |scene: &ResolvedScene| (scene.geometry.is_some(), scene.length);
+            project.scenes.iter().map(of).collect::<Vec<_>>()
+        };
+        assert_eq!(read(&Measuring(sizes)), [(true, Some(7.25)), (true, None)]);
+        assert_eq!(read(&SkipProbe), [(false, None), (false, None)]);
     }
 
     /// F-13, the headline case: the author's real corpus is 1376x768 into a
@@ -1569,7 +1611,7 @@ mod tests {
     struct StopsOnFirstLook(Cancel, std::sync::atomic::AtomicUsize);
 
     impl MediaCheck for StopsOnFirstLook {
-        fn check(&self, _path: &Path, _role: Role) -> Result<Option<SourceGeometry>, String> {
+        fn check(&self, _path: &Path, _role: Role) -> Result<Option<Measured>, String> {
             self.1.fetch_add(1, Ordering::Relaxed);
             self.0.request();
             Ok(None)

@@ -7,17 +7,20 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use spoonstill_core::bubble::SceneEnergy;
-use spoonstill_core::living::{Living, PANEL_AMPLITUDE, camera};
-use spoonstill_core::motion::{build_filter, final_frame_filter};
-use spoonstill_core::shot::{self, Ease, Key, Shot, ShotInput, ShotKind};
-use spoonstill_core::transition::Transition;
+use spoonstill_core::direct::{Scene, direct};
+use spoonstill_core::lettering::Area;
+use spoonstill_core::living::{Living, PANEL_AMPLITUDE};
+use spoonstill_core::look::SceneEnergy;
+use spoonstill_core::motion::build_filter;
+use spoonstill_core::shot::{Key, Shot, ShotKind};
+use spoonstill_core::transition::{Drawn, Transition};
+use spoonstill_core::window::Window;
 use spoonstill_core::{
     Anchor, Aspect, Camera, Fit, MotionKind, MotionSpec, OutputSpec, SourceGeometry,
 };
 use spoonstill_media::command::FfmpegCommand;
 use spoonstill_media::lettering;
-use spoonstill_media::living::{Drawer, LivingShot};
+use spoonstill_media::living::LivingShot;
 use spoonstill_media::scene::{Cancel, PreviousShot, SceneRequest, TransitionIn, render_scene};
 
 /// A 600x1200 picture, a flat colour with a black square in every corner, so
@@ -130,44 +133,20 @@ fn a_landscape_picture_in_a_short_is_whole_too() {
     assert!((130..=142).contains(&luma(0.67)), "{}", luma(0.67));
 }
 
-/// The frame a transition starts from is the frame the scene before ended on.
-#[test]
-fn a_held_panel_is_the_last_frame_of_its_own_scene() {
-    let dir = common::out_dir("panel-held");
-    let picture = cornered(&dir, "panel.png", "0x5AA0D0");
-    let output = OutputSpec::new(Aspect::Landscape16x9, 360, 30).expect("360p");
-    let mut recap =
-        MotionSpec::new(MotionKind::PanRight, 0.1, Anchor::NorthWest).with_camera(Camera::Recap);
-    let classic = MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::West);
-    let eased = recap;
-    recap.shot = Some(slide());
-    for motion in [classic, eased, recap] {
-        let scene = build_filter(panel(), output, Fit::Blur, motion, 12);
-        let all = frames(&dir, "scene.yuv", &picture, &scene);
-        let held = final_frame_filter(panel(), output, Fit::Blur, motion);
-        let held = frames(&dir, "held.yuv", &picture, &held);
-        assert_eq!(all.len(), 12 * held.len());
-        let last = &all[11 * held.len()..];
-        let worst = last.iter().zip(&held).map(|(a, b)| a.abs_diff(*b)).max();
-        assert!(worst <= Some(1), "{}: {worst:?}", motion.descriptor());
-        assert_ne!(last, &all[..held.len()], "the shot moved");
-    }
-}
-
+/// A little way in, from left of the middle to right of it.
 fn slide() -> Shot {
-    let key = |t, cx| Key {
-        t,
-        z: 1.1,
-        cx,
-        cy: 0.5,
-    };
-    Shot {
-        kind: ShotKind::Pan,
-        keys: [key(0.0, 0.4), key(1.0, 0.6), key(1.0, 0.6)],
-        count: 2,
-        eases: [Ease::Even; 2],
-        bubble: false,
-    }
+    let at = |x| Window::close(1.1, (x, 0.5));
+    let keys = [
+        Key {
+            t: 0.0,
+            at: at(0.46),
+        },
+        Key {
+            t: 1.0,
+            at: at(0.54),
+        },
+    ];
+    Shot::new(ShotKind::Slide, &keys, 0.0)
 }
 
 /// A depth map that is near where `near` says, by fractions of the picture.
@@ -198,158 +177,8 @@ fn split_depth(dir: &Path) -> PathBuf {
     depth_map(dir, "split.depth", |_, y| y < 0.5)
 }
 
-/// A place in the picture moves by the depth of that place, and not by that of
-/// wherever it happens to be on the canvas.
-#[test]
-fn a_panels_depth_is_read_where_the_picture_is() {
-    let dir = common::out_dir("panel-depth");
-    let white = common::boxed_still(600, 1200, 600, 1200);
-    let barred = dir.join("bars.png");
-    let mut c = FfmpegCommand::new(common::tools().ffmpeg());
-    c.args(["-hide_banner", "-loglevel", "error", "-y"])
-        .input(&white)
-        .args(["-vf"])
-        .arg("drawbox=140:0:20:1200:black:fill,drawbox=440:0:20:1200:black:fill")
-        .arg(&barred);
-    common::run(c);
-    let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).expect("1080p");
-    let key = |t| Key {
-        t,
-        z: 1.0,
-        cx: 0.5,
-        cy: 0.5,
-    };
-    let shot = Shot {
-        keys: [key(0.0), key(1.0), key(1.0)],
-        ..slide()
-    };
-    let living = Living {
-        amp: PANEL_AMPLITUDE,
-        dx: 1.0,
-        dy: 0.0,
-        focus: 0.0,
-        phase: 0.0,
-        breath: 0.0,
-        rot: 0.0,
-    };
-    // The bars are at 0.25 and 0.75 of the picture, which are 0.43 and 0.57 of
-    // the canvas.
-    let depth = depth_map(&dir, "left.depth", |x, _| x < 0.4);
-    let drawer = Drawer::new(
-        &common::tools(),
-        &barred,
-        panel(),
-        output,
-        Fit::Blur,
-        shot,
-        &LivingShot { depth, living },
-        30,
-    )
-    .expect("a drawer");
-    let mut frame = vec![0; drawer.frame_len()];
-    let mut bars = |i| {
-        drawer.draw(i, &mut frame);
-        let row = &frame[540 * 1920..541 * 1920];
-        let middle = |from: usize, to: usize| {
-            let dark: Vec<usize> = (from..to).filter(|&x| row[x] < 90).collect();
-            dark.iter().sum::<usize>() as f64 / dark.len() as f64
-        };
-        (middle(720, 960), middle(960, 1200))
-    };
-    let ((near, far), (near_end, far_end)) = (bars(0), bars(29));
-    let want = 2.0 * 0.55 * living.at(29, 30, 30, 1920).sx;
-    assert!(want > 12.0, "{want}");
-    assert!(
-        (near_end - near - want).abs() <= 1.0,
-        "{near} to {near_end}"
-    );
-    assert_eq!(far, far_end);
-}
-
-/// The depth inside a panel moves and its edges do not: every row of every
-/// frame has them where the flat camera puts them.
-#[test]
-fn a_living_panels_edges_stay_straight() {
-    let dir = common::out_dir("panel-living");
-    // White, with a black bar down the middle to see the depth move by.
-    let picture = common::boxed_still(600, 1200, 600, 1200);
-    let barred = dir.join("barred.png");
-    let mut c = FfmpegCommand::new(common::tools().ffmpeg());
-    c.args(["-hide_banner", "-loglevel", "error", "-y"])
-        .input(&picture)
-        .args(["-vf", "drawbox=290:0:20:1200:black:fill"])
-        .arg(&barred);
-    common::run(c);
-    let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).expect("1080p");
-    let depth = split_depth(&dir);
-    let drawer = |amp: f64, breath: f64| {
-        let living = Living {
-            amp,
-            dx: 1.0,
-            dy: 0.3,
-            focus: 0.5,
-            phase: 1.0,
-            breath,
-            rot: 0.0,
-        };
-        Drawer::new(
-            &common::tools(),
-            &barred,
-            panel(),
-            output,
-            Fit::Blur,
-            slide(),
-            &LivingShot {
-                depth: depth.clone(),
-                living,
-            },
-            60,
-        )
-        .expect("a drawer")
-    };
-    let (living, flat) = (drawer(PANEL_AMPLITUDE, 0.0035), drawer(0.0, 0.0));
-    let width = output.width() as usize;
-    let (mut a, mut b) = (vec![0; living.frame_len()], vec![0; flat.frame_len()]);
-    // Where a row crosses half-way between the blur's grey and white, to a
-    // fraction of a pixel, from the left and from the right.
-    let edges = |row: &[u8]| {
-        let level = 185.0;
-        let cross = |i: usize, j: usize| {
-            let (p, q) = (f64::from(row[i]), f64::from(row[j]));
-            i as f64 + (level - p) / (q - p) * (j as f64 - i as f64)
-        };
-        let left = (0..width)
-            .find(|&x| f64::from(row[x]) > level)
-            .expect("a panel");
-        let right = (0..width)
-            .rfind(|&x| f64::from(row[x]) > level)
-            .expect("a panel");
-        (cross(left - 1, left), cross(right + 1, right))
-    };
-    let bar = |row: &[u8]| {
-        let dark: Vec<usize> = (700..1200).filter(|&x| row[x] < 90).collect();
-        dark.iter().sum::<usize>() as f64 / dark.len() as f64
-    };
-    let (mut bent, mut moved): (f64, f64) = (0.0, 0.0);
-    for i in (0..60).step_by(3) {
-        living.draw(i, &mut a);
-        flat.draw(i, &mut b);
-        for y in (4..1076).step_by(8) {
-            let row = |frame: &[u8]| frame[y * width..(y + 1) * width].to_vec();
-            let (ra, rb) = (row(&a), row(&b));
-            let ((l, r), (fl, fr)) = (edges(&ra), edges(&rb));
-            bent = bent.max((l - fl).abs()).max((r - fr).abs());
-            moved = moved.max((bar(&ra) - bar(&rb)).abs());
-        }
-    }
-    assert!(bent <= 0.5, "an edge moved {bent:.2} px");
-    assert!(moved >= 5.0, "the depth moved only {moved:.2} px");
-    eprintln!("edges held to {bent:.2} px while the depth moved {moved:.2}");
-}
-
-/// Both canvases in one graph, on both render paths, end to end: the segment
-/// passes its own profile check, opens on the outgoing panel and ends on the
-/// incoming one.
+/// A panel into a panel, end to end, with depth and without: the segment passes
+/// its own profile check, opens on the outgoing one and ends on the incoming.
 #[test]
 fn a_panel_dissolves_into_a_panel() {
     let dir = common::out_dir("panel-dissolve");
@@ -367,12 +196,10 @@ fn a_panel_dissolves_into_a_panel() {
             living: Living {
                 amp: PANEL_AMPLITUDE,
                 dx: 1.0,
-                dy: 0.0,
                 focus: 0.5,
-                phase: 0.0,
-                breath: 0.0,
-                rot: 0.0,
+                ..Living::FLAT
             },
+            still: Vec::new(),
         }),
     ] {
         let mut request = SceneRequest::new(
@@ -386,11 +213,16 @@ fn a_panel_dissolves_into_a_panel() {
         request.living = living.clone();
         request.transition = Some(TransitionIn {
             kind: Transition::Dissolve,
-            frames: Transition::Dissolve.frames(30, 30),
+            frames: Drawn {
+                kind: Transition::Dissolve,
+                seconds: 0.4,
+                because: "a test",
+            }
+            .frames(30, 30),
             previous: Some(PreviousShot {
                 image: bright.clone(),
                 geometry: panel(),
-                motion,
+                shot: slide(),
                 living,
             }),
         });
@@ -454,24 +286,41 @@ fn a_drawing_keeps_its_head_and_a_tall_strip_is_read_down() {
     };
     let (one, several) = (look(&drawing), look(&strip));
     assert!(!one && several);
-    let scene = |stacked, seed| ShotInput {
+    let panel = tall.panel(&output, Fit::Blur).expect("a tall one");
+    // The head, on the canvas.
+    let place = |x: f64, y: f64| tall.on_frame(&output, Fit::Blur, (x / 540.0, y / 960.0));
+    let ((left, top), (right, bottom)) = (place(200.0, 36.0), place(340.0, 156.0));
+    let head_area = Area {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    // Whether or not anybody saw the head, for a kit that is not there; the
+    // place to look at is as low as one can be.
+    let scene = |stacked, seen: bool, seed| Scene {
+        text: "He stood where he had always stood, and he waited. Nobody came.",
         seconds: 6.0,
-        points: [(0.5, 0.95), (0.5, 0.8)],
-        bubble: None,
         energy: SceneEnergy::Normal,
-        panel: tall.panel(&output, Fit::Blur),
+        heads: if seen { vec![head_area] } else { vec![] },
+        bubble: None,
+        words: vec![],
+        points: [place(270.0, 912.0), place(270.0, 768.0)],
+        panel: Some(panel),
         to_read: false,
         stacked,
-        turn: None,
-        settles: false,
+        blow: false,
+        most: 2.0,
+        lives: true,
         seed,
     };
     // How much of the head is on screen in the first frame, the middle one and
     // the last: 1 is all of it, at whatever size the camera shows it.
     let head = |name: &str, picture: &Path, shot: Shot| {
         let out = dir.join(format!("{name}.mp4"));
-        let narration = common::narration(1.0);
+        let narration = common::narration(6.0);
         let mut request = SceneRequest::new(picture.to_path_buf(), narration, out.clone(), output);
+        request.encode.preset = "veryfast".to_string();
         request.motion = Some(MotionSpec {
             shot: Some(shot),
             ..MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap)
@@ -491,14 +340,14 @@ fn a_drawing_keeps_its_head_and_a_tall_strip_is_read_down() {
         [0, count / 2, count - 1].map(|n| {
             let red = &all[3 * pixels * n + 2 * pixels..3 * pixels * (n + 1)];
             let red = red.iter().filter(|v| **v > 200).count();
-            let (z, _, _) = camera(&shot, n as f64 / (count - 1) as f64);
+            let z = shot.lasting(6.0).at(n as f64 / 30.0).zoom();
             let whole = 140.0 * 120.0 * (360.0 / 960.0 * z).powi(2);
             red as f64 / whole
         })
     };
 
     let scroll = (0..100)
-        .map(|seed| shot::plan(&[scene(several, seed)])[0])
+        .map(|seed| direct(&[scene(several, false, seed)])[0])
         .find(|shot| shot.kind == ShotKind::Scroll)
         .expect("a strip is read down");
     let [first, _, last] = head("strip", &strip, scroll);
@@ -507,35 +356,30 @@ fn a_drawing_keeps_its_head_and_a_tall_strip_is_read_down() {
         "read down: {first}, then {last}"
     );
 
-    for kind in [
-        ShotKind::Push,
-        ShotKind::Pull,
-        ShotKind::Drift,
-        ShotKind::Reveal,
-        ShotKind::Context,
-        ShotKind::Settle,
-    ] {
-        let shot = (0..400)
-            .map(|seed| {
-                let this = ShotInput {
-                    turn: (kind == ShotKind::Reveal).then_some(0.3),
-                    settles: kind == ShotKind::Settle,
-                    ..scene(one, seed)
-                };
-                // Only after a blow does the camera come back out.
-                let blow = ShotInput {
-                    energy: SceneEnergy::Impact,
-                    ..this
-                };
-                if kind == ShotKind::Context {
-                    shot::plan(&[blow, this])[1]
-                } else {
-                    shot::plan(&[this])[0]
-                }
-            })
-            .find(|shot| shot.kind == kind)
-            .unwrap_or_else(|| panic!("no {kind:?}"));
-        let seen = head(kind.as_str(), &drawing, shot);
-        assert!(seen.iter().all(|share| *share > 0.93), "{seen:?}: {shot:?}");
+    // Six of the kinds that drawings get when a film is all of them;
+    // `direct.rs` has every kind.
+    let film = |known: bool| {
+        (0..60)
+            .map(|seed| scene(one, known, seed))
+            .collect::<Vec<_>>()
+    };
+    let mut seen: Vec<ShotKind> = Vec::new();
+    let shots = [true, false].map(|known| (known, direct(&film(known))));
+    for (known, shot) in
+        (shots.iter()).flat_map(|(known, all)| all.iter().map(move |s| (*known, *s)))
+    {
+        assert_ne!(shot.kind, ShotKind::Scroll, "a drawing is not read down");
+        if seen.len() == 6 || seen.contains(&shot.kind) {
+            continue;
+        }
+        seen.push(shot.kind);
+        let shares = head(shot.kind.as_str(), &drawing, shot);
+        // A tilt comes up to it and stays; any other has it all the time.
+        let from = if shot.kind == ShotKind::Tilt { 2 } else { 0 };
+        assert!(
+            shares[from..].iter().all(|share| *share > 0.93),
+            "{known} {shares:?}: {shot:?}"
+        );
     }
+    assert!(seen.len() >= 4, "only {seen:?}");
 }

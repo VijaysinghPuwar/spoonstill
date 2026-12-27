@@ -1,13 +1,10 @@
-//! Living pictures, rendered by real FFmpeg from frames spoonstill draws
-//! (D-225).
+//! Living pictures, on segments encoded from the frames spoonstill draws
+//! (D-225, D-254).
 //!
-//! Two things are measured off the segments, one row of pixels a frame:
-//!
-//! - **The camera is `zoompan`'s.** With the depth travel at zero, a drawn
-//!   pan puts a white box where `zoompan`'s pan puts it, frame for frame.
-//! - **Near moves against far.** A white box marked near on a black field
-//!   marked far slides across the shot by the amount Recap Forge's formula
-//!   gives, while the field stays where it is.
+//! What is measured is one row of pixels a frame. A white box marked near on a
+//! black field marked far slides across the shot by the amount its plan says,
+//! while the field stays where it is; and a scene whose depth cannot be used is
+//! drawn all the same, with near and far together.
 
 mod common;
 
@@ -15,9 +12,10 @@ use std::path::{Path, PathBuf};
 
 use spoonstill_core::living::Living;
 use spoonstill_core::motion::{Anchor, Camera, MotionKind, MotionSpec};
-use spoonstill_core::shot::{Ease, Key, Shot, ShotKind};
+use spoonstill_core::shot::{Key, Shot, ShotKind};
 use spoonstill_core::transition::Transition;
-use spoonstill_core::{Aspect, Fit, OutputSpec, SourceGeometry};
+use spoonstill_core::window::Window;
+use spoonstill_core::{Aspect, OutputSpec, SourceGeometry};
 use spoonstill_media::command::FfmpegCommand;
 use spoonstill_media::living::LivingShot;
 use spoonstill_media::scene::{Cancel, PreviousShot, SceneRequest, TransitionIn, render_scene};
@@ -58,36 +56,11 @@ fn depth_map(dir: &Path) -> PathBuf {
     path
 }
 
-fn pan() -> Shot {
-    let key = |t, cx| Key {
-        t,
-        z: 1.2,
-        cx,
-        cy: 0.5,
-    };
-    Shot {
-        kind: ShotKind::Pan,
-        keys: [key(0.0, 0.3), key(1.0, 0.7), key(1.0, 0.7)],
-        count: 2,
-        eases: [Ease::Even; 2],
-        bubble: false,
-    }
-}
-
+/// The camera a little way in, and standing still.
 fn still_shot() -> Shot {
-    let key = |t| Key {
-        t,
-        z: 1.1,
-        cx: 0.5,
-        cy: 0.5,
-    };
-    Shot {
-        kind: ShotKind::Drift,
-        keys: [key(0.0), key(1.0), key(1.0)],
-        count: 2,
-        eases: [Ease::Even; 2],
-        bubble: false,
-    }
+    let at = Window::close(1.1, (0.5, 0.5));
+    let keys = [Key { t: 0.0, at }, Key { t: 3.0, at }];
+    Shot::new(ShotKind::Hold, &keys, 0.0)
 }
 
 fn render(
@@ -130,52 +103,14 @@ fn middle(row: &[u8]) -> f64 {
 
 fn flat(focus: f64) -> Living {
     Living {
-        amp: 0.0,
-        dx: 1.0,
-        dy: 0.0,
         focus,
-        phase: 0.0,
-        breath: 0.0,
-        rot: 0.0,
+        dx: 1.0,
+        ..Living::FLAT
     }
 }
 
 #[test]
-fn with_no_depth_travel_the_drawn_camera_is_zoompans() {
-    let dir = common::out_dir("living-camera");
-    let depth = depth_map(&dir);
-    let (zoompan, frames, output) = render(&dir, "zoompan", pan(), None);
-    let (drawn, drawn_frames, _) = render(
-        &dir,
-        "drawn",
-        pan(),
-        Some(LivingShot {
-            depth,
-            living: flat(0.0),
-        }),
-    );
-    assert_eq!(frames, drawn_frames);
-    let a = common::row_luma(&zoompan, output.width(), output.height() / 2);
-    let b = common::row_luma(&drawn, output.width(), output.height() / 2);
-    assert_eq!(a.len(), b.len());
-    let mut worst: f64 = 0.0;
-    for (i, (ra, rb)) in a.iter().zip(&b).enumerate() {
-        let gap = (middle(ra) - middle(rb)).abs();
-        worst = worst.max(gap);
-        assert!(
-            gap <= 1.5,
-            "frame {i}: zoompan {} drawn {}",
-            middle(ra),
-            middle(rb)
-        );
-    }
-    // And the pan really moved, or the comparison proves nothing.
-    assert!((middle(&a[0]) - middle(&a[a.len() - 1])).abs() > 300.0);
-    eprintln!("largest gap between the cameras: {worst:.2} px");
-}
-
-#[test]
-fn the_near_box_slides_against_the_far_field_by_recap_forges_amount() {
+fn the_near_box_slides_against_the_far_field_by_what_was_planned() {
     let dir = common::out_dir("living-depth");
     let depth = depth_map(&dir);
     let living = Living {
@@ -186,20 +121,24 @@ fn the_near_box_slides_against_the_far_field_by_recap_forges_amount() {
         &dir,
         "living",
         still_shot(),
-        Some(LivingShot { depth, living }),
+        Some(LivingShot {
+            depth,
+            living,
+            still: Vec::new(),
+        }),
     );
     let rows = common::row_luma(&video, output.width(), output.height() / 2);
-    let centre = f64::from(output.width()) / 2.0;
+    let centre = f64::from(output.width() - 1) / 2.0;
     for (i, row) in rows.iter().enumerate() {
-        // Recap Forge: offset −dd·sx, dd the depth difference clipped at
-        // 0.55; a pixel shows what lies `offset` to its side, so the box
-        // appears moved by +0.55·sx.
-        let d = living.at(i as u32, frames, output.fps(), output.width());
-        let expected = centre + 0.55 * d.sx;
+        // A pixel shows what is `-dd·sx` to its side, `dd` being how much
+        // nearer it is than what stays still, up to 0.55: so the box is seen
+        // moved by 0.55·sx.
+        let share = i as f64 / f64::from(frames);
+        let expected = centre + 0.55 * living.at(&Window::WHOLE, share, 1920.0).sx;
         let got = middle(row);
         assert!(
             (got - expected).abs() <= 1.5,
-            "frame {i}: box middle {got:.1}, Recap Forge's formula {expected:.1}"
+            "frame {i}: box middle {got:.1}, not {expected:.1}"
         );
     }
     let travel = middle(&rows[rows.len() - 1]) - middle(&rows[0]);
@@ -216,60 +155,22 @@ fn the_near_box_slides_against_the_far_field_by_recap_forges_amount() {
     }
 }
 
-/// How far apart two stretches of `yuv420p` frames are: the largest difference
-/// between the averages of two 16 by 16 blocks in the same place.
-fn furthest(a: &[u8], b: &[u8], (w, h): (usize, usize)) -> f64 {
-    let planes = [
-        (0, w, h),
-        (w * h, w / 2, h / 2),
-        (w * h * 5 / 4, w / 2, h / 2),
-    ];
-    let frame = w * h * 3 / 2;
-    let mut most: f64 = 0.0;
-    for (a, b) in a.chunks_exact(frame).zip(b.chunks_exact(frame)) {
-        for (from, wide, high) in planes {
-            for top in (0..high).step_by(16) {
-                for left in (0..wide).step_by(16) {
-                    let rows = top..(top + 16).min(high);
-                    let across = left..(left + 16).min(wide);
-                    let pixels = (rows.len() * across.len()) as f64;
-                    let sum = |of: &[u8]| -> f64 {
-                        let row = |y: usize| &of[from + y * wide..][across.clone()];
-                        rows.clone().flat_map(row).map(|&v| f64::from(v)).sum()
-                    };
-                    most = most.max((sum(a) - sum(b)).abs() / pixels);
-                }
-            }
-        }
-    }
-    most
-}
-
-/// D-247. After its camera a drawn picture gets what `zoompan`'s gets: the
-/// grade, and one vignette. A picture of one colour looks the same wherever the
-/// camera is, so those are all there is to see in it.
-///
-/// Block by block and not byte by byte, because on Intel FFmpeg's scaler leaves
-/// such a picture a level off in a row here and there, and the two paths enlarge
-/// it by different amounts. That the two vignettes are the same bytes is held in
-/// `living.rs`, on one frame given to both.
+/// D-224. A drawn picture has the grade: a little more colour and contrast than
+/// the file, the same as FFmpeg's `eq` gives it. Three flat colours, each read
+/// in the middle, where the vignette takes nothing.
 #[test]
-fn a_drawn_picture_has_the_grade_and_the_vignette_zoompans_has() {
-    let dir = common::out_dir("living-vignette");
-    let depth = depth_map(&dir);
+fn a_drawn_picture_has_the_grade() {
+    let dir = common::out_dir("living-grade");
     let output = OutputSpec::new(Aspect::Landscape16x9, 720, 30).unwrap();
     let (w, h) = (output.width() as usize, output.height() as usize);
-    let frames_of = |segment: &Path| {
-        let raw = segment.with_extension("yuv");
-        let mut c = FfmpegCommand::new(common::tools().ffmpeg());
-        c.args(["-hide_banner", "-loglevel", "error", "-y"])
-            .input(segment)
-            .args(["-map", "0:v", "-f", "rawvideo"])
-            .arg(&raw);
-        common::run(c);
-        let frames = std::fs::read(&raw).expect("the frames");
-        let _ = std::fs::remove_file(&raw);
-        frames
+    let middle = |raw: &Path| {
+        let bytes = std::fs::read(raw).expect("the frames");
+        let half = h / 4 * (w / 2) + w / 4;
+        [
+            bytes[h / 2 * w + w / 2],
+            bytes[w * h + half],
+            bytes[w * h * 5 / 4 + half],
+        ]
     };
     for colour in ["0x8a5f3c", "0x1d3f86", "0xe9e4d8"] {
         let picture = dir.join(format!("{colour}.png"));
@@ -280,49 +181,47 @@ fn a_drawn_picture_has_the_grade_and_the_vignette_zoompans_has() {
             .args(["-frames:v", "1"])
             .arg(&picture);
         common::run(c);
-        let segment = |living: Option<LivingShot>| {
-            let path = if living.is_some() {
-                "drawn"
-            } else {
-                "filtered"
-            };
-            let out = dir.join(format!("{colour}-{path}.mp4"));
-            let mut request =
-                SceneRequest::new(picture.clone(), common::narration(0.5), out.clone(), output);
-            let mut motion =
-                MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap);
-            motion.shot = Some(still_shot());
-            request.motion = Some(motion);
-            request.living = living;
-            request.encode.preset = "veryfast".to_string();
-            render_scene(
-                &common::tools(),
-                &request,
-                &Cancel::new(),
-                &spoonstill_core::diagnostics::Noop,
-                &mut |_| {},
-            )
-            .unwrap_or_else(|e| panic!("{colour} {path}: {e}"));
-            frames_of(&out)
+        let raw = dir.join("one.yuv");
+        let one = |input: &Path, filter: &str| {
+            let mut c = FfmpegCommand::new(common::tools().ffmpeg());
+            c.args(["-hide_banner", "-loglevel", "error", "-y"])
+                .input(input)
+                .args(["-map", "0:v", "-frames:v", "1", "-f", "rawvideo", "-vf"])
+                .arg(filter)
+                .arg(&raw);
+            common::run(c);
+            middle(&raw)
         };
-        let filtered = segment(None);
-        let drawn = segment(Some(LivingShot {
-            depth: depth.clone(),
-            living: flat(0.0),
-        }));
-        assert_eq!(filtered.len(), drawn.len(), "{colour}");
-        assert!(
-            filtered.len() >= 15 * w * h * 3 / 2,
-            "{colour}: half a second"
+        let scaled = format!("scale={w}:{h}:out_range=tv,format=yuv420p");
+        let plain = one(&picture, &scaled);
+        let graded = one(
+            &picture,
+            &format!("{scaled},eq=saturation=1.10:contrast=1.07:brightness=0.008"),
         );
-        let apart = furthest(&filtered, &drawn, (w, h));
-        println!("{colour}: no block's average is further apart than {apart:.2} levels");
-        assert!(apart < 1.0, "{colour}: {apart:.2} levels apart");
-        // The vignette is there to be compared: a corner keeps four fifths of
-        // the light above black that the middle has.
-        let light = |x: usize, y: usize| f64::from(drawn[y * w + x]) - 16.0;
-        let corner = light(2, 2) / light(w / 2, h / 2);
-        assert!((0.75..0.86).contains(&corner), "{colour}: {corner:.2}");
+        let out = dir.join(format!("{colour}.mp4"));
+        let mut request =
+            SceneRequest::new(picture.clone(), common::narration(0.5), out.clone(), output);
+        request.motion = Some(MotionSpec {
+            shot: Some(still_shot()),
+            ..MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(Camera::Recap)
+        });
+        request.encode.preset = "veryfast".to_string();
+        render_scene(
+            &common::tools(),
+            &request,
+            &Cancel::new(),
+            &spoonstill_core::diagnostics::Noop,
+            &mut |_| {},
+        )
+        .unwrap_or_else(|e| panic!("{colour}: {e}"));
+        let drawn = one(&out, "format=yuv420p");
+        for (drawn, graded) in drawn.iter().zip(graded) {
+            assert!(
+                drawn.abs_diff(graded) <= 2,
+                "{colour}: {drawn} is not {graded} (from {plain:?})"
+            );
+        }
+        assert_ne!(plain, graded, "{colour}: a grade that shows");
     }
 }
 
@@ -362,6 +261,7 @@ fn stop_does_not_wait_for_an_ffmpeg_that_cannot_be_asked() {
     request.living = Some(LivingShot {
         depth: depth_map(&dir),
         living: flat(0.5),
+        still: Vec::new(),
     });
 
     let cancel = Cancel::new();
@@ -405,6 +305,7 @@ fn a_scene_that_could_not_be_drawn_living_is_not_kept_as_one_that_was() {
     let living = |depth: PathBuf| LivingShot {
         depth,
         living: flat(0.5),
+        still: Vec::new(),
     };
     let (there, gone) = (depth_map(&dir), dir.join("gone.depth"));
     let made = |own: &Path, before: &Path| {
@@ -427,7 +328,7 @@ fn a_scene_that_could_not_be_drawn_living_is_not_kept_as_one_that_was() {
             previous: Some(PreviousShot {
                 image: still.clone(),
                 geometry: SourceGeometry::new(W, H, 1, 1).unwrap(),
-                motion,
+                shot: still_shot(),
                 living: Some(living(before.to_path_buf())),
             }),
         });
@@ -446,41 +347,4 @@ fn a_scene_that_could_not_be_drawn_living_is_not_kept_as_one_that_was() {
     // Its own picture, and the one it dissolves out of.
     assert_eq!(made(&gone, &there), (flat_one.clone(), false, true));
     assert_eq!(made(&there, &gone), (flat_one.clone(), false, true));
-}
-
-/// How long one 1080p frame takes to draw, single-threaded. Not a gate;
-/// `cargo test --release -- --ignored --nocapture` prints it.
-#[test]
-#[ignore = "a timing, not a check"]
-fn time_one_frame() {
-    use spoonstill_media::living::Drawer;
-    let dir = common::out_dir("living-timing");
-    let depth = depth_map(&dir);
-    let output = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
-    let living = Living {
-        amp: 0.0085,
-        rot: 0.6,
-        breath: 0.0035,
-        ..flat(0.2)
-    };
-    let drawer = Drawer::new(
-        &common::tools(),
-        &common::boxed_still(W, H, BOX_W, BOX_H),
-        SourceGeometry::new(W, H, 1, 1).unwrap(),
-        output,
-        Fit::Crop,
-        pan(),
-        &LivingShot { depth, living },
-        120,
-    )
-    .unwrap();
-    let mut frame = vec![0u8; drawer.frame_len()];
-    let started = std::time::Instant::now();
-    for i in 0..60 {
-        drawer.draw(i, &mut frame);
-    }
-    eprintln!(
-        "{:.1} ms a frame",
-        started.elapsed().as_secs_f64() * 1000.0 / 60.0
-    );
 }

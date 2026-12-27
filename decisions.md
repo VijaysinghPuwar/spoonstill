@@ -11326,6 +11326,9 @@ bundling them is a separate decision about the binary's size.
 > **Amended by D-249:** a shot still goes to a thought bubble, at the gentler
 > speed every shot has now.
 
+> **Amended by D-254:** a bubble is one of the things a shot can go to, in more
+> ways than two, and as the thought is spoken.
+
 **Asked 2026-12-07**, with a picture from the Samir chapter: *"There is one
 scene or effect in which it does to the cloud bubble and it should only happen
 when there is a cloud bubble"* — and, of the picture, *"like this if it happens
@@ -11437,6 +11440,9 @@ twenty upscaled stills through it.
 - **No tilt** of a degree on one shot in four: `zoompan` cannot rotate.
 
 ### D-225 — Living pictures: Recap Forge's depth parallax, drawn in Rust · Accepted
+
+> **Amended by D-254:** every planned Recap shot is drawn this way, with or without
+> depth, and one pass of the model finds the depth, the heads and the bubbles.
 
 **Asked 2026-12-15**: *"i like here how they use motion of the image"* — of
 Recap Forge, the author's own tool. D-224 had ported its camera and named the
@@ -12409,6 +12415,8 @@ Four causes, all in the window:
 
 ### D-234 — With a graphics card, more scenes at once, as many as memory free allows; Media Foundation is never chosen on its own · Accepted
 
+> **Amended by D-254:** 4 GB is kept back beside a model on this computer.
+
 **Asked 2026-12-19 by the author, on Windows (Ryzen 7 7700X, RTX 3060, 15.2
 GB):** *"i have gpu its not using GPU automatically while rendering … which
 ever is fast render it automatically switch to that and it different from
@@ -13216,6 +13224,10 @@ Existing films draw their captioned scenes again once.
 
 ### D-249 — A Recap film cuts · Accepted
 
+> **Superseded 2026-12-26 by D-254:** a scene is filmed by what is in it and what
+> is said, and three cuts in ten are drawn. What stays: no pan that stops at an
+> edge, heads in the frame, writing that can be read, only real strips read down.
+
 **Asked 2026-12-25**: *"Make a clean straight cut its normal result while
 retaining gentle, purposeful camera motion"*, and at most one noticeable accent
 in any ten scenes. This supersedes D-221 (most cuts punch), the size of D-223's
@@ -13481,3 +13493,130 @@ looking only for what could go wrong. Nobody had reported any of it.
 Each has a test that fails without it. For the window that is
 `scripts/ui-render-screen.mjs`, which runs the page's own script: one project
 opened, rendered and failed, then another opened.
+
+### D-254 — A Recap film is directed · Accepted
+
+**Asked 2026-12-26**, of 0.1.39: *"there are only zoom in and zoom out effect …
+which make the entire video like template"*. Wanted back is what the older
+versions had, *"zoom in and then it goes … to the bubble"*, without a few effects
+that keep repeating, and without fast ones. For both kinds of film: wide pictures
+that fill the frame, and manga panels of every shape in a wide film (D-240).
+
+This supersedes D-249's moves and its *"a cut is a cut"*, and D-223's two ways to
+a bubble. What stays of D-249: no pan that stops at a picture's edge, heads in the
+frame, writing that can be read, only real strips read down, and an accent only
+for something the story says. What does not come back is D-221: FFmpeg's effects,
+on held pictures, with hard edges, on every cut.
+
+**Measured first.** On 120 scenes of a recap by the same author, two shots of
+three in 0.1.39 were one zoom to or from one place, and all 119 cuts were bare.
+The film held up as a model has 620 scenes: 22% pushes, 19% that travel from one
+thing in the picture to another, 18% pans, 17% pulls, 8% tilts, 8% reveals, 8%
+drifts, and something on every cut.
+
+**Read first.** What came of it is in the code as numbers, each with its reason:
+
+- A photograph is a wide shot that holds a close one, a face and a hand, and is
+  filmed as such; every move is towards something, and what is a template to a
+  viewer is one length and one move whatever is in the picture and whatever is
+  said (cined.com on Burns, support.google.com/youtube/answer/1311392,
+  news.ycombinator.com/item?id=48812045).
+- The author's own guide says the same: travel first, for a reason that is in the
+  line, and then show the whole picture; do that in three scenes of four, and
+  never the same way twice running; no more than two close ones in a row.
+- A pan slower than a frame's width in seven seconds does not strobe (RED's
+  table), and drawn films look at one framing for 3.5 seconds, 5 to 6 at the most
+  (Watanabe 2015, J-STAGE). An effect tires after five times.
+- A cut inside a picture needs half as large again, or it looks like a mistake.
+- A transition is cut at the peak of its movement, with both pictures going the
+  same way; two flashes are never close (ITU-R BT.1702-3, WCAG 2.3.1).
+
+**A director** (`core::direct`). It is told where the heads are, the thought
+bubble, the speech balloons and whatever is written, the line, its mood and how
+long it takes to say. It thinks of every shot there is room for, of eighteen
+kinds: to a face, and on to what they are thinking as it is said; from the bubble
+back to whoever thinks it; from one person to another; up a figure; along what is
+written; from a detail out to the room; closer where a new sentence begins; a
+hold, for a quiet line. Each is given what it is worth to that picture and that
+line, less what it would cut off, and the best is taken. **An idea wears out**:
+one used nearby counts for little, so the scene gets something else that suits it
+too. Nothing is drawn from a hat. The scene with the most to gain chooses first,
+so a line edited near the start does not have the rest of the film filmed again.
+
+- **It is timed by the line.** The camera leaves a face where the sentence
+  pauses, and arrives as the thought is spoken.
+- **It is not hurried.** A move that lasts a whole shot goes 5% closer in a
+  second or slides 5.5% of a frame; on the way from one thing to another, which
+  takes a second or two, 17% and 27% at the most. A scene too short for a shot
+  does not get it. Position settles before size, and both ends are eased.
+- **How near** hangs on the picture: up to 2.4 times in a narrow panel, 2 in a
+  full one, less when it would go soft (past 2.8 pixels for one of the
+  picture's), and 1.5 where nobody was seen.
+
+**The cuts** (`core::transition`). About seven in ten are plain. The others have a
+reason that is in the story or in the two shots: time has passed, it is another
+place, the camera was already going that way, it had stopped on a thought, a blow
+lands, it is quiet; or there has been no drawn cut for a while. Thirteen kinds, from 0.36 to 1.1 seconds, drawn by spoonstill
+from both scenes' own pictures, which both go on moving, in linear light
+(`media::reel`, `media::cut`). A kind is remembered for 24 cuts, a cut beside a
+drawn one needs a very good reason, and flashes are six scenes apart or more.
+`--transitions off`, or the box under the camera in the window, makes every cut a
+plain one.
+
+**What it sees.**
+
+- *With the kit* a picture is looked at once, not twice: one pass of the depth
+  model, whose own features also find the heads and the thought bubbles that CLIP
+  then names. Forty pictures took 58 s beside the voice, where 0.1.39 took 90, and
+  the depth it finds is the same to the byte. It finds 94 to 98% of the heads and
+  192 of 196 thought bubbles in three sets that were counted by hand, and moves
+  from one person to another are possible because it finds all of them. The voice goes on speaking while the pictures are read. Both together hold
+  up to 3.6 GB, so 4 GB is kept back for them, where it was 3.5 (D-234).
+- *Without it*, speech balloons (`core::balloon`) and writing (`core::lettering`).
+  Writing is now read at three sizes, because round a stroke of a sign's heading
+  there is nothing but the heading: it finds 36 headings more in 381 panels, two
+  of them wrongly. `episode` and `follow` keep clear of those too, with either
+  camera, so such a scene is drawn again once. Nothing else about the classic
+  camera changed: 48 scenes made by both versions were the same byte for byte.
+
+**Planned from how long it will be.** Shots are chosen before anything is spoken.
+A line's length is now taken from its letters, its script and its voice's pace,
+which came to 61.3 minutes for a film of 61.1; a recording's is measured. When the
+real length is there the shot is stretched to it.
+
+Where in the line it pauses is worked out from the letters and the breath after a
+sentence. Over 2,022 pauses in three films half were heard within 0.10 to 0.14 s
+of that; *"Mr."* is not one, and the end of a quoted sentence is.
+
+**A scene that could not be drawn is drawn once more**, alone, after the others,
+when what stopped it may pass: a program that did not start, or a machine short
+of memory. With one scene made to fail, the film was the same byte for byte. A
+scene that fails again is reported once, at the end.
+
+**Found by a second pair of eyes**, each with a case that showed it, and fixed:
+a shot of a minute crept in until it showed a twentieth of the picture (no more
+than 9% closer now, however long); a tilt on a very wide picture began on the
+blur above it; the shot after a blow was hurried in scenes under 3.2 seconds;
+some cuts inside a picture changed next to nothing; a passage of time was lost
+where a blow beside it won.
+
+**On whole films**
+
+| | wide, 620 | wide, 784 | wide, 751 | wide, 720 | panels, 381 |
+|---|---|---|---|---|---|
+| shows the whole picture | 89% | 86% | 86% | 89% | 90% |
+| the same kind of shot twice running | 0 | 0 | 0 | 0 | 0 |
+| kinds in any six scenes | 5.7 | 5.7 | 5.7 | 5.7 | 5.3 |
+| plain cuts | 71% | 73% | 72% | 69% | 72% |
+| a face cut for over two seconds | 3 | 5 | 7 | 16 | 6 |
+
+One line edited draws 1 to 10 scenes again at the median, and 37 of 751 at the most,
+where it was one: the neighbours were chosen to go with it.
+
+**Not done.** A long pull can begin on somebody other than the one the line
+names, because nobody is told apart. Lettering whose strokes touch is not found,
+and a sign with such a heading can lose the top of it on the way to its text. A
+scene of one to three frames beside others drawn by x264 still stops the join,
+as it did in 0.1.39: their time stamps overlap, though every frame is there. No
+measurement says that a film cut like this holds its viewers longer; it is what
+the author asked for, and what their own guide says.

@@ -275,6 +275,23 @@ pub fn row_luma(video: &Path, width: u32, row: u32) -> Vec<Vec<u8>> {
     bytes.chunks(width as usize).map(<[u8]>::to_vec).collect()
 }
 
+/// The luma of every frame of `video`, all of it, in full range: black is 0.
+pub fn luma(video: &Path, width: u32, height: u32) -> Vec<Vec<u8>> {
+    let raw = video.with_extension("luma.gray");
+    let mut c = FfmpegCommand::new(tools().ffmpeg());
+    c.args(["-hide_banner", "-loglevel", "error", "-y"])
+        .input(video)
+        .args(["-vf", "format=gray", "-f", "rawvideo"])
+        .arg(&raw);
+    run(c);
+    let bytes = std::fs::read(&raw).expect("decoded frames readable");
+    let _ = std::fs::remove_file(&raw);
+    bytes
+        .chunks_exact((width * height) as usize)
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
 /// The genuinely odd-dimension still that makes the D-033 test non-vacuous.
 ///
 /// `ffmpeg-findings.md` §8b: FFmpeg rounds to even at three independent points,

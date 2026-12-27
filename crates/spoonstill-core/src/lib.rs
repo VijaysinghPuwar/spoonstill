@@ -18,10 +18,11 @@
 pub const STATE_DIR: &str = ".spoonstill";
 
 pub mod accent;
-pub mod bubble;
+pub mod balloon;
 pub mod captions;
 pub mod chapter;
 pub mod diagnostics;
+pub mod direct;
 pub mod geometry;
 pub mod gutter;
 pub mod hash;
@@ -29,6 +30,7 @@ pub mod hindi;
 pub mod language;
 pub mod lettering;
 pub mod living;
+pub mod look;
 pub mod motion;
 pub mod path_safety;
 pub mod phrase;
@@ -38,6 +40,7 @@ pub mod shot;
 pub mod speech;
 pub mod timing;
 pub mod transition;
+pub mod window;
 
 pub use captions::{Cue, Placement, Rgba, SubtitleSpec, SubtitleTheme, ThemeStyle, Weight};
 pub use diagnostics::{Diagnostics, Event, Severity};

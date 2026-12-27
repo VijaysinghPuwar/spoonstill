@@ -1,34 +1,38 @@
-//! Living pictures: Recap Forge's 3D move of a still (D-225).
+//! Living pictures: a still filmed as if its near and far were apart (D-225,
+//! D-254).
 //!
-//! The author's reference films move a picture's near and far parts apart a
-//! little over every shot — the characters slide against the room behind
-//! them, and the near parts breathe — so a still reads like a camera move on
-//! a real scene. Recap Forge does it with a depth map (Depth Anything V2,
-//! read by the kit) and four numbers per shot. This module is those numbers,
-//! from its `plan_living`, `depth_params` and `_depth_offsets`, and where the
-//! camera they ride on is at each frame; drawing the frames is
-//! `spoonstill-media`'s.
+//! The kit reads how near every part of a picture is (Depth Anything V2), and
+//! while the camera moves the near parts move a little against the far ones, so
+//! a still reads like a shot of a real place. What moves them is what the
+//! camera is doing:
 //!
-//! Also here, because the frames are drawn by spoonstill rather than by
-//! `zoompan` once a shot lives: Recap Forge's tilt — one shot in four turns
-//! by under a degree across its length. Recap Forge lets a turned frame show
-//! its reflected edge in the corners; here the shot is zoomed in by exactly
-//! what the turn needs to keep the corners inside the picture.
+//! - **going closer**, whatever is in front of the person it goes to grows a
+//!   little faster than they do, and the room behind them a little slower;
+//! - **going across**, the near parts go by a little faster than the far ones;
+//! - **staying**, it drifts sideways round whoever is in the picture: they
+//!   stay, and the room behind them slides by.
 //!
-//! Pure. Fractions throughout: a shift is a fraction of the frame's width.
+//! Until D-254 the near parts lagged behind a pan, the wrong way round for a
+//! camera, and between moves they swelled and shrank four times in seventeen
+//! seconds, which is close to the pace that makes people seasick.
+//!
+//! One in four of the shots that make a single move, on a picture that fills
+//! the frame, also turns by under a degree across its length, zoomed in by
+//! exactly what the turn needs to keep the corners inside the picture.
+//!
+//! Drawing the frames is `spoonstill-media`'s. Pure; a shift is a fraction of
+//! the frame's width.
 
-use crate::bubble::SceneEnergy;
 use crate::geometry::Panel;
 use crate::hash::fnv1a_fields;
-use crate::shot::{Ease, Key, Shot, ShotKind};
+use crate::shot::{Shot, ShotKind};
+use crate::window::Window;
 
-/// How far a shot's near parts travel against its far ones, as a fraction of
-/// the frame's width — Recap Forge's 0.0085 for a picture that fills the
-/// frame.
+/// How far a shot's near parts travel against its far ones, to each side of
+/// where they are, as a fraction of the frame's width.
 pub const AMPLITUDE: f64 = 0.0085;
 
-/// The same for a panel on a blurred background (D-240): Recap Forge's 0.006
-/// for a picture that does not fill the frame.
+/// The same for a panel on a blurred background (D-240).
 pub const PANEL_AMPLITUDE: f64 = 0.006;
 
 /// How far in from a panel's edge its depth travel is at full strength, as a
@@ -47,13 +51,17 @@ pub const SHORT_SECONDS: f64 = 1.4;
 /// See [`SHORT_SECONDS`].
 pub const SHORT_FACTOR: f64 = 0.6;
 
-/// What is left of the travel in a picture with words to read (D-249): the
-/// words and what is behind them come apart by a pixel or two, not by sixteen.
+/// What is left of it in a picture with words to read (D-249): the words and
+/// what is behind them come apart by a pixel or two, not by sixteen.
 pub const READING_FACTOR: f64 = 0.3;
 
-/// The near parts' breathing, as Recap Forge sets it for every line but an
-/// impact.
-pub const BREATH: f64 = 0.0035;
+/// How much faster than the person it goes to the nearest things grow as the
+/// camera gets closer, as a share of the logarithm of the zoom: a tenth of what
+/// a real room would do, because there is nothing drawn behind them to show.
+const DOLLY: f64 = 0.10;
+
+/// The most of that there ever is, either way.
+const DOLLY_MOST: f64 = 0.020;
 
 /// How far from the subject's own depth a part must be before it moves the
 /// most: depth differences are clipped here.
@@ -64,34 +72,35 @@ pub const DEPTH_CLIP: f64 = 0.55;
 pub struct Living {
     /// Peak travel, a fraction of the frame's width.
     pub amp: f64,
-    /// Which way the travel goes across: the pan's way, or a seeded side.
+    /// Which way the near parts go across.
     pub dx: f64,
     /// How much of it goes down (or up, when negative).
     pub dy: f64,
     /// The depth that stays still: a little behind the subject, so the
     /// subject comes forward and the room goes back.
     pub focus: f64,
-    /// Where the slow sway starts.
-    pub phase: f64,
-    /// How much the near parts grow and shrink about the middle.
-    pub breath: f64,
+    /// How much faster the near parts grow as the camera gets closer.
+    pub dolly: f64,
+    /// The zoom at which everything is where the picture has it: the middle of
+    /// the shot's.
+    pub level: f64,
     /// The turn across the shot, in degrees: `rot·(p−½)` at progress `p`.
     pub rot: f64,
 }
 
-/// What [`Living::at`] answers: this frame's depth travel.
+/// What [`Living::at`] answers: where this frame's near parts are.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Depth {
     /// Travel across, in output pixels.
     pub sx: f64,
     /// Travel down, in output pixels.
     pub sy: f64,
-    /// The breath, a fraction.
-    pub breath: f64,
+    /// How much larger the nearest parts are than they would be, as a fraction.
+    pub grow: f64,
 }
 
-/// Uniform draws from a seed, apart from the shot planner's so that turning
-/// living pictures on changes no move.
+/// Uniform draws from a seed, apart from the director's so that turning living
+/// pictures on changes no move.
 struct Draws {
     seed: u64,
     n: u64,
@@ -101,7 +110,7 @@ impl Draws {
     fn next(&mut self) -> f64 {
         self.n += 1;
         let v = fnv1a_fields(&[
-            b"living-v1",
+            b"living-v2",
             &self.seed.to_le_bytes(),
             &self.n.to_le_bytes(),
         ]);
@@ -112,63 +121,72 @@ impl Draws {
 }
 
 impl Living {
-    /// Recap Forge's `plan_living` for one shot, plus its tilt from
-    /// `plan_camera`.
+    /// A picture whose near and far stay together: one whose depth nobody read.
+    pub const FLAT: Living = Living {
+        amp: 0.0,
+        dx: 0.0,
+        dy: 0.0,
+        focus: 0.0,
+        dolly: 0.0,
+        level: 1.0,
+        rot: 0.0,
+    };
+
+    /// How the depth of one shot moves.
     ///
-    /// `subject` is the unprocessed depth at the picture's first point of
-    /// interest (0 far, 1 near); `seconds` is the shot's estimated length.
+    /// `subject` is the unprocessed depth of whoever the shot is about (0 far,
+    /// 1 near); `seconds` is the shot's estimated length.
     #[must_use]
     pub fn plan(seed: u64, shot: &Shot, subject: f64, seconds: f64) -> Living {
-        Self::plan_with_energy(seed, shot, subject, seconds, SceneEnergy::Normal)
-    }
-
-    /// [`Living::plan`], suppressing the floaty foreground breath on an
-    /// [`SceneEnergy::Impact`] shot just as Recap Forge's `plan_living` does.
-    #[must_use]
-    pub fn plan_with_energy(
-        seed: u64,
-        shot: &Shot,
-        subject: f64,
-        seconds: f64,
-        energy: SceneEnergy,
-    ) -> Living {
         let mut rng = Draws { seed, n: 0 };
         let keys = shot.keys();
-        let pan = keys[keys.len() - 1].cx - keys[0].cx;
-        let side = rng.next();
-        let dx = if pan.abs() > 0.02 {
-            pan.signum()
-        } else if side < 0.5 {
-            -1.0
+        let (first, last) = (keys[0].at, keys[keys.len() - 1].at);
+        let side = if rng.next() < 0.5 { -1.0 } else { 1.0 };
+        let lean = -0.35 + 0.7 * rng.next();
+        // The camera goes right, and what is near goes left past what is far.
+        let (across, down) = (last.x - first.x, last.y - first.y);
+        let (dx, dy) = match shot.kind {
+            ShotKind::Tilt | ShotKind::Scroll => (0.3 * side, -down.signum()),
+            _ if across.abs() > 0.02 => (-across.signum(), lean),
+            _ => (side, lean),
+        };
+        // Whatever is all sideways may have all of it; a shot that goes closer
+        // moves its near parts by that, and the two together stay as small.
+        let much = match shot.kind {
+            ShotKind::Orbit => 1.2,
+            ShotKind::Slide
+            | ShotKind::Between
+            | ShotKind::Drift
+            | ShotKind::Hold
+            | ShotKind::Close => 1.0,
+            ShotKind::Tilt | ShotKind::Scroll => 0.7,
+            _ => 0.6,
+        };
+        let short = if seconds < SHORT_SECONDS {
+            SHORT_FACTOR
         } else {
             1.0
         };
-        let mut amp = AMPLITUDE;
-        if seconds < SHORT_SECONDS {
-            amp *= SHORT_FACTOR;
-        }
-        let dy = round_to(-0.35 + 0.7 * rng.next(), 3);
-        // Recap Forge's own 6.28, not TAU: the phase is its number.
-        #[allow(clippy::approx_constant)]
-        let phase = round_to(6.28 * rng.next(), 3);
-        // Recap Forge: one shot in four turns, by 0.3 to 0.9 degrees.
+        let zooms = || keys.iter().map(|k| k.at.zoom());
+        let level = (zooms().fold(f64::INFINITY, f64::min) * zooms().fold(1.0, f64::max)).sqrt();
         let turns = rng.next() < 0.25;
         let way = if rng.next() < 0.5 { -1.0 } else { 1.0 };
-        let by = 0.3 + 0.6 * rng.next();
+        let by = 0.3 + 0.5 * rng.next();
+        // A shot that goes to a place and stops there, or cuts, is not also
+        // turned: that is one thing happening, and stays one (D-249).
+        let may_turn = matches!(
+            shot.kind,
+            ShotKind::Push | ShotKind::Pull | ShotKind::Drift | ShotKind::Orbit | ShotKind::Hold
+        );
         Living {
-            amp: round_to(amp, 5),
-            dx,
-            dy,
+            amp: round_to(AMPLITUDE * much * short, 5),
+            dx: round_to(dx, 3),
+            dy: round_to(dy, 3),
             focus: round_to((subject - 0.12).max(0.0), 3),
-            phase,
-            breath: if energy == SceneEnergy::Impact {
-                0.0
-            } else {
-                BREATH
-            },
-            // A blow landing is one thing happening, and stays one (D-249).
-            rot: if turns && shot.kind != ShotKind::Settle {
-                way * by
+            dolly: round_to(DOLLY * short, 4),
+            level: round_to(level, 4),
+            rot: if turns && may_turn {
+                round_to(way * by, 3)
             } else {
                 0.0
             },
@@ -176,12 +194,12 @@ impl Living {
     }
 
     /// The same move for a picture with words in it (D-249): hardly any
-    /// travel, no breath and no turn, so that they can be read.
+    /// travel and no turn, so that they can be read.
     #[must_use]
     pub fn to_be_read(self) -> Living {
         Living {
             amp: round_to(self.amp * READING_FACTOR, 5),
-            breath: 0.0,
+            dolly: round_to(self.dolly * READING_FACTOR, 4),
             rot: 0.0,
             ..self
         }
@@ -192,48 +210,52 @@ impl Living {
     #[must_use]
     pub fn on_a_panel(self, panel: Panel) -> Living {
         let room = (panel.width.min(panel.height) / PANEL_NARROW).min(1.0);
+        let less = PANEL_AMPLITUDE / AMPLITUDE * room;
         Living {
-            amp: round_to(self.amp * PANEL_AMPLITUDE / AMPLITUDE * room, 5),
+            amp: round_to(self.amp * less, 5),
+            dolly: round_to(self.dolly * less, 4),
             rot: 0.0,
             ..self
         }
     }
 
-    /// This frame's depth travel: `depth_params` — an eased sweep from one
-    /// side to the other over the shot, a slow sway on top, and the breath.
-    /// The last frame is the same whatever the shot's length.
+    /// Where the near parts are at `share` of the shot, with the camera at a
+    /// window, in a frame `width` pixels wide.
+    ///
+    /// At the end of the shot they are at one place whatever its length, and
+    /// after it they go on as they were going for another quarter of it, which
+    /// is longer than a transition: the next scene draws both.
     #[must_use]
-    pub fn at(&self, frame: u32, frames: u32, fps: u32, width: u32) -> Depth {
-        let p = progress(frame, frames);
-        let t = f64::from(frame) / f64::from(fps.max(1));
-        let travel = 2.0 * ease(Ease::Soft, p) - 1.0;
-        let amp = self.amp * f64::from(width);
-        let tau = std::f64::consts::TAU;
-        // Recap Forge's sway and breath run on the shot's clock, so its last
-        // frame depends on how long the shot is — which the next scene, drawing
-        // its cut from that frame, does not know (it may not be spoken yet).
-        // Here they swell in and out over the shot instead: the same motion
-        // in the middle, and every shot ends exactly on its sweep.
-        let swell = (std::f64::consts::PI * p).sin();
+    pub fn at(&self, window: &Window, share: f64, width: f64) -> Depth {
+        let travel = 2.0 * share.clamp(0.0, 1.25) - 1.0;
+        let amp = self.amp * width;
+        let closer = self.dolly * (window.zoom() / self.level).ln();
         Depth {
-            sx: amp * (self.dx * travel + swell * 0.18 * (tau * 0.13 * t + self.phase).sin()),
-            sy: amp * (self.dy * travel + swell * 0.12 * (tau * 0.11 * t + 1.7 * self.phase).sin()),
-            breath: swell * self.breath * (tau * 0.23 * t + self.phase).sin(),
+            sx: amp * self.dx * travel,
+            sy: amp * self.dy * travel,
+            grow: DOLLY_MOST * (closer / DOLLY_MOST).tanh(),
         }
     }
 
-    /// The turn at this frame, in degrees.
+    /// The turn at `share` of the shot, in degrees.
     #[must_use]
-    pub fn angle(&self, frame: u32, frames: u32) -> f64 {
-        self.rot * (progress(frame, frames) - 0.5)
+    pub fn angle(&self, share: f64) -> f64 {
+        self.rot * (share.clamp(0.0, 1.25) - 0.5)
+    }
+
+    /// The most it is ever turned, in degrees: a little past the end, for the
+    /// scene after it to draw.
+    #[must_use]
+    pub fn most_turned(&self) -> f64 {
+        0.75 * self.rot.abs()
     }
 
     /// A stable description, for the segment key and the log.
     #[must_use]
     pub fn descriptor(&self) -> String {
         format!(
-            "living:{:.5}/{:+.0}/{:.3}/{:.3}/{:.3}/{:.4}/{:.3}",
-            self.amp, self.dx, self.dy, self.focus, self.phase, self.breath, self.rot
+            "living:{:.5}/{:+.3}/{:+.3}/{:.3}/{:.4}/{:.4}/{:.3}",
+            self.amp, self.dx, self.dy, self.focus, self.dolly, self.level, self.rot
         )
     }
 }
@@ -248,56 +270,6 @@ pub fn turn_cover(degrees: f64, aspect: f64) -> f64 {
     (c + s / aspect).max(c + s * aspect)
 }
 
-/// Where the camera looks at progress `p`, before any clamp: the planned
-/// shot's zoom and window middle, eased between its keys — exactly what
-/// `motion::shot_exprs` hands `zoompan`.
-#[must_use]
-pub fn camera(shot: &Shot, p: f64) -> (f64, f64, f64) {
-    let keys = shot.keys();
-    let between = |leg: usize| {
-        let (a, b): (Key, Key) = (keys[leg], keys[leg + 1]);
-        let q = ((p - a.t) / (b.t - a.t).max(1e-6)).clamp(0.0, 1.0);
-        let e = ease(shot.eases[leg], q);
-        (
-            a.z + (b.z - a.z) * e,
-            a.cx + (b.cx - a.cx) * e,
-            a.cy + (b.cy - a.cy) * e,
-        )
-    };
-    between(usize::from(keys.len() == 3 && p >= keys[1].t))
-}
-
-/// The window's middle kept inside the picture at zoom `z`: Recap Forge's
-/// `_clamp` for a picture that fills the frame, and `zoompan`'s `clip`.
-#[must_use]
-pub fn clamp(z: f64, cx: f64, cy: f64) -> (f64, f64) {
-    let half = 0.5 / z.max(1.0);
-    (cx.clamp(half, 1.0 - half), cy.clamp(half, 1.0 - half))
-}
-
-/// Progress through a shot of `frames` at `frame`, 0 to 1 inclusive.
-#[must_use]
-pub fn progress(frame: u32, frames: u32) -> f64 {
-    if frames <= 1 {
-        0.0
-    } else {
-        (f64::from(frame) / f64::from(frames - 1)).min(1.0)
-    }
-}
-
-/// How far along a move is at `q` of its way: what
-/// `motion::shot_exprs` writes for FFmpeg.
-#[must_use]
-pub fn ease(kind: Ease, q: f64) -> f64 {
-    let q = q.clamp(0.0, 1.0);
-    let soft = (1.0 - (std::f64::consts::PI * q).cos()) / 2.0;
-    match kind {
-        Ease::Even => 0.6 * q + 0.4 * soft,
-        Ease::Soft => soft,
-        Ease::Settle => 1.0 - (1.0 - q).powi(3),
-    }
-}
-
 fn round_to(v: f64, places: i32) -> f64 {
     let k = 10f64.powi(places);
     (v * k).round() / k
@@ -306,100 +278,103 @@ fn round_to(v: f64, places: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shot::ShotKind;
+    use crate::shot::Key;
 
-    fn shot(kind: ShotKind, from: (f64, f64), to: (f64, f64)) -> Shot {
-        let a = Key {
-            t: 0.0,
-            z: 1.12,
-            cx: from.0,
-            cy: from.1,
-        };
-        let b = Key {
-            t: 1.0,
-            z: 1.14,
-            cx: to.0,
-            cy: to.1,
-        };
-        Shot {
-            kind,
-            keys: [a, b, b],
-            count: 2,
-            eases: [Ease::Even; 2],
-            bubble: false,
-        }
+    fn shot(kind: ShotKind, from: (f64, f64, f64), to: (f64, f64, f64)) -> Shot {
+        let at = |(zoom, x, y)| Window::close(zoom, (x, y));
+        let keys = [
+            Key {
+                t: 0.0,
+                at: at(from),
+            },
+            Key { t: 4.0, at: at(to) },
+        ];
+        Shot::new(kind, &keys, 0.6)
     }
 
-    /// Recap Forge: a shot that pans carries its depth the pan's way; one
-    /// that does not, either way by its seed.
+    /// What is near goes by faster than what is far: the camera goes right, and
+    /// they go left. The depth of a push goes either way, by its seed.
     #[test]
-    fn the_depth_travels_the_pans_way() {
+    fn what_is_near_goes_by_faster() {
         for seed in 0..50 {
-            let right = Living::plan(seed, &shot(ShotKind::Pan, (0.2, 0.5), (0.8, 0.5)), 0.6, 4.0);
-            let left = Living::plan(seed, &shot(ShotKind::Pan, (0.8, 0.5), (0.2, 0.5)), 0.6, 4.0);
-            assert_eq!(right.dx, 1.0);
-            assert_eq!(left.dx, -1.0);
+            let slide = |a, b| shot(ShotKind::Slide, (1.4, a, 0.5), (1.4, b, 0.5));
+            let right = Living::plan(seed, &slide(0.4, 0.6), 0.6, 4.0);
+            let left = Living::plan(seed, &slide(0.6, 0.4), 0.6, 4.0);
+            assert_eq!((right.dx, left.dx), (-1.0, 1.0));
+            let at = Window::WHOLE;
+            assert!(right.at(&at, 0.0, 1920.0).sx > right.at(&at, 1.0, 1920.0).sx);
+            let up = shot(ShotKind::Tilt, (1.4, 0.5, 0.6), (1.4, 0.5, 0.4));
+            assert_eq!(Living::plan(seed, &up, 0.6, 4.0).dy, 1.0);
         }
-        let still = shot(ShotKind::Push, (0.5, 0.5), (0.51, 0.5));
-        let sides: Vec<f64> = (0..50)
-            .map(|s| Living::plan(s, &still, 0.6, 4.0).dx)
+        let push = shot(ShotKind::Push, (1.0, 0.5, 0.5), (1.3, 0.5, 0.5));
+        let ways: Vec<f64> = (0..50)
+            .map(|s| Living::plan(s, &push, 0.6, 4.0).dx)
             .collect();
-        assert!(sides.contains(&1.0) && sides.contains(&-1.0));
+        assert!(ways.contains(&1.0) && ways.contains(&-1.0));
     }
 
-    /// Its numbers: amplitude 0.0085, less on a short shot; the focus 0.12
-    /// behind the subject and never below 0; dy within ±0.35; about one shot
-    /// in four turned, by 0.3–0.9 degrees.
+    /// Going closer, what is near grows more than the picture does, and going
+    /// back out less; in the middle of the shot everything is in its place.
     #[test]
-    fn the_numbers_are_recap_forges() {
-        let s = shot(ShotKind::Drift, (0.45, 0.5), (0.55, 0.5));
+    fn what_is_near_grows_faster_on_the_way_in() {
+        let push = shot(ShotKind::Push, (1.0, 0.5, 0.5), (1.44, 0.5, 0.45));
+        let living = Living::plan(3, &push, 0.6, 4.0);
+        assert!((living.level - 1.2).abs() < 1e-4);
+        let grown = |zoom| {
+            living
+                .at(&Window::close(zoom, (0.5, 0.5)), 0.5, 1920.0)
+                .grow
+        };
+        assert!(grown(1.0) < -0.01 && grown(1.44) > 0.01);
+        assert!(grown(living.level).abs() < 1e-9);
+        // However close it goes, never so much that the picture folds.
+        assert!(grown(20.0) < DOLLY_MOST);
+    }
+
+    /// Its numbers: small, smaller on a short shot; the focus 0.12 behind the
+    /// subject and never below 0; about one shot in four turned, by under a
+    /// degree, and none that goes somewhere and stops.
+    #[test]
+    fn its_numbers_stay_small() {
+        let drift = shot(ShotKind::Drift, (1.2, 0.45, 0.5), (1.2, 0.55, 0.5));
+        let thought = shot(ShotKind::Bubble, (1.0, 0.5, 0.5), (1.4, 0.6, 0.4));
         let mut turned = 0;
         for seed in 0..1000 {
-            let l = Living::plan(seed, &s, 0.7, 4.0);
+            let l = Living::plan(seed, &drift, 0.7, 4.0);
             assert!((l.amp - 0.0085).abs() < 1e-12);
             assert!((l.focus - 0.58).abs() < 1e-9);
             assert!((-0.35..=0.35).contains(&l.dy));
-            #[allow(clippy::approx_constant)]
-            let most = 6.28;
-            assert!((0.0..=most).contains(&l.phase));
             if l.rot != 0.0 {
                 turned += 1;
-                assert!((0.3..=0.9).contains(&l.rot.abs()), "{l:?}");
+                assert!((0.3..=0.8).contains(&l.rot.abs()), "{l:?}");
             }
+            assert_eq!(Living::plan(seed, &thought, 0.7, 4.0).rot, 0.0);
         }
         assert!((180..=320).contains(&turned), "{turned} of 1000 turned");
-        assert!((Living::plan(1, &s, 0.7, 1.0).amp - 0.0051).abs() < 1e-12);
-        assert_eq!(Living::plan(1, &s, 0.05, 4.0).focus, 0.0);
+        assert!((Living::plan(1, &drift, 0.7, 1.0).amp - 0.0051).abs() < 1e-12);
+        assert_eq!(Living::plan(1, &drift, 0.05, 4.0).focus, 0.0);
     }
 
-    /// The sweep runs from one side to the other and is centred on the
-    /// shot's middle; at 1080p the largest travel stays within Recap Forge's
-    /// 16 pixels and a little sway.
+    /// At the end of the shot everything is where the next scene will draw it,
+    /// and it is still going there.
     #[test]
-    fn the_sweep_crosses_once_and_stays_small() {
+    fn it_crosses_once_at_one_pace() {
         let l = Living {
             amp: AMPLITUDE,
             dx: 1.0,
             dy: 0.2,
             focus: 0.4,
-            phase: 0.0,
-            breath: BREATH,
-            rot: 0.0,
+            dolly: DOLLY,
+            level: 1.0,
+            rot: 0.6,
         };
-        let first = l.at(0, 121, 30, 1920);
-        let last = l.at(120, 121, 30, 1920);
-        assert!(first.sx < -14.0 && last.sx > 14.0, "{first:?} {last:?}");
-        // The end of the sweep is the same however long the shot.
-        for (frames, fps) in [(31, 30), (121, 30), (400, 30), (97, 24), (301, 60)] {
-            let end = l.at(frames - 1, frames, fps, 1920);
-            assert!((end.sx - 1920.0 * AMPLITUDE).abs() < 1e-9, "{end:?}");
-            assert!((end.sy - 1920.0 * AMPLITUDE * 0.2).abs() < 1e-9 && end.breath.abs() < 1e-12);
-        }
-        for i in 0..121 {
-            let d = l.at(i, 121, 30, 1920);
-            assert!(d.sx.abs() <= 1920.0 * AMPLITUDE * 1.18 + 1e-9);
-            assert!(d.breath.abs() <= BREATH + 1e-12);
-        }
+        let at = |share| l.at(&Window::WHOLE, share, 1920.0);
+        assert!((at(0.0).sx + 16.32).abs() < 1e-9 && (at(1.0).sx - 16.32).abs() < 1e-9);
+        assert!((at(1.0).sy - 3.264).abs() < 1e-9 && at(0.5).sx.abs() < 1e-9);
+        assert!(at(1.1).sx > at(1.0).sx && at(1.0).grow == 0.0);
+        assert!((l.angle(1.0) - 0.3).abs() < 1e-12 && (l.angle(0.0) + 0.3).abs() < 1e-12);
+        assert!(l.angle(9.0).abs() <= l.most_turned() + 1e-12);
+        assert_eq!(Living::FLAT.at(&Window::WHOLE, 0.9, 1920.0).sx, 0.0);
     }
 
     /// A turned frame enlarged by `turn_cover` keeps its corners inside: the
@@ -420,85 +395,21 @@ mod tests {
         assert!((turn_cover(0.45, aspect) - 1.0139).abs() < 1e-3);
     }
 
-    /// The camera is `shot_exprs`'s: the ends of a shot are its keys, and a
-    /// three-key shot passes its middle key.
-    #[test]
-    fn the_camera_lands_on_its_keys() {
-        let s = shot(ShotKind::Pan, (0.2, 0.4), (0.8, 0.4));
-        assert_eq!(camera(&s, 0.0), (1.12, 0.2, 0.4));
-        let (z, cx, _) = camera(&s, 1.0);
-        assert!((z - 1.14).abs() < 1e-12 && (cx - 0.8).abs() < 1e-12);
-        let mid = Key {
-            t: 0.3,
-            z: 1.3,
-            cx: 0.6,
-            cy: 0.6,
-        };
-        let end = Key {
-            t: 1.0,
-            z: 1.01,
-            cx: 0.5,
-            cy: 0.5,
-        };
-        let three = Shot {
-            kind: ShotKind::Reveal,
-            keys: [
-                Key {
-                    t: 0.0,
-                    z: 1.28,
-                    cx: 0.6,
-                    cy: 0.6,
-                },
-                mid,
-                end,
-            ],
-            count: 3,
-            eases: [Ease::Soft; 2],
-            bubble: false,
-        };
-        let (z, ..) = camera(&three, 0.3);
-        assert!((z - 1.3).abs() < 1e-12);
-        assert_eq!(clamp(1.1, 0.99, 0.0), (1.0 - 0.5 / 1.1, 0.5 / 1.1));
-    }
-
-    #[test]
-    fn impact_suppresses_breathing_without_altering_the_seeded_sweep() {
-        let s = shot(ShotKind::Push, (0.5, 0.5), (0.62, 0.44));
-        let normal = Living::plan_with_energy(42, &s, 0.65, 4.0, SceneEnergy::Normal);
-        let impact = Living::plan_with_energy(42, &s, 0.65, 4.0, SceneEnergy::Impact);
-        assert_eq!(normal.breath, BREATH);
-        assert_eq!(impact.breath, 0.0);
-        assert_eq!(normal.dx, impact.dx);
-        assert_eq!(normal.dy, impact.dy);
-        assert_eq!(normal.rot, impact.rot);
-    }
-
-    /// D-240. A panel moves its depth less and never leans; which way it goes,
-    /// what stays still and when it sways are the shot's own.
+    /// D-240. A panel moves its depth less and never leans; which way it goes
+    /// and what stays still are the shot's own.
     #[test]
     fn a_panel_moves_its_depth_less_and_never_turns() {
-        let s = shot(ShotKind::Pan, (0.2, 0.5), (0.8, 0.5));
+        let s = shot(ShotKind::Drift, (1.2, 0.45, 0.5), (1.2, 0.55, 0.5));
         let of_width = |width| Panel { width, height: 1.0 };
         let mut turned = 0;
         for seed in 0..100 {
             let full = Living::plan(seed, &s, 0.6, 4.0);
             let panel = full.on_a_panel(of_width(0.314));
-            assert_eq!(panel.amp, PANEL_AMPLITUDE);
-            assert_eq!(panel.rot, 0.0);
-            assert_eq!(
-                Living {
-                    amp: full.amp,
-                    rot: full.rot,
-                    ..panel
-                },
-                full
-            );
+            assert_eq!((panel.amp, panel.rot), (PANEL_AMPLITUDE, 0.0));
+            assert_eq!((panel.dx, panel.focus), (full.dx, full.focus));
             turned += u32::from(full.rot != 0.0);
         }
         assert!(turned > 0, "a test where nothing turned shows nothing");
-        // A short shot's is shortened from there, not set back to full.
-        let short = Living::plan(1, &s, 0.6, 1.0).on_a_panel(of_width(0.314));
-        assert!((short.amp - 0.0036).abs() < 1e-9, "{}", short.amp);
         // A webtoon strip of 800x12000 is 72 pixels wide in a 1080p film. The
         // steepest part of the fade is 1.5 over PANEL_HOLD, and depth is at
         // most 0.55 from what stays still: under 1, nothing folds.
@@ -508,5 +419,7 @@ mod tests {
             let fold = 0.55 * amp * 1.5 / (PANEL_HOLD * width);
             assert!(fold < 0.6, "{width}: {fold}");
         }
+        let read = full.to_be_read();
+        assert!(read.amp < 0.31 * full.amp && read.dolly < 0.31 * full.dolly && read.rot == 0.0);
     }
 }

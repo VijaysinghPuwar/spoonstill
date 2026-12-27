@@ -1,15 +1,17 @@
-//! Looking at a picture for writing in it, and for panels (D-249).
+//! Looking at a picture for writing in it, for speech balloons, and for panels
+//! (D-249, D-254).
 //!
 //! FFmpeg makes the picture small and grey, turned the way it will be drawn;
 //! what is lettering and what is not is [`spoonstill_core::lettering`]'s to
-//! say, and what is a gutter [`spoonstill_core::gutter`]'s.
+//! say, what is a balloon [`spoonstill_core::balloon`]'s, and what is a gutter
+//! [`spoonstill_core::gutter`]'s.
 
 use std::path::Path;
 use std::time::Duration;
 
 use spoonstill_core::geometry::SourceGeometry;
-use spoonstill_core::gutter;
-use spoonstill_core::lettering::{self, Grey, LONG_EDGE, Row};
+use spoonstill_core::lettering::{self, Area, Grey, LONG_EDGE, Row};
+use spoonstill_core::{balloon, gutter};
 
 use crate::command::FfmpegCommand;
 use crate::error::MediaError;
@@ -25,6 +27,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Seen {
     /// Its rows of lettering.
     pub rows: Vec<Row>,
+    /// Its speech balloons, the largest first.
+    pub balloons: Vec<Area>,
     /// Whether it is panels one above another.
     pub stacked: bool,
 }
@@ -72,6 +76,7 @@ pub fn read(
     };
     Ok(Seen {
         rows: lettering::rows(picture),
+        balloons: balloon::balloons(picture),
         stacked: gutter::runs_across(picture),
     })
 }

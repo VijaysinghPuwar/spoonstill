@@ -158,8 +158,14 @@ fn film_made_twice() {
     a_sign(&work, &project.join("001.png"));
     let tone = "sine=frequency=440:duration=4";
     made(tone, &project.join("001.wav"), &["-ar", "48000"]);
-    let line = "The baker's youngest son carried twenty loaves up the hill.";
-    std::fs::write(project.join("001.txt"), line).expect("its caption");
+    // The move is said, or it hangs on the picture's bytes, which are this
+    // FFmpeg's own: one of the moves takes the sign out of the captions' way.
+    std::fs::write(
+        project.join("scenes.csv"),
+        "image,audio_file,zoom_direction,zoom_anchor,caption\n\
+         001.png,001.wav,zoom-in,center,The baker's youngest son carried twenty loaves up the hill.\n",
+    )
+    .expect("its one scene");
     let options = RenderProjectOptions {
         out: Some(work.join("film.mp4")),
         short_edge: Some(360),

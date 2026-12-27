@@ -862,24 +862,66 @@ gate_subtitle_file() {
 check "a caption changes on its narration's pause, and --srt saves it re-encoding nothing" \
   gate_subtitle_file
 
-# --- gate 4i: a Recap film cuts (D-249) -------------------------------------
-# An effect on every cut is what this camera used to do, and what the author
-# asked to be rid of. So the claim is made of a finished film and read off its
-# frames: fourteen scenes, each a picture of one box — light on dark, then dark
-# on light, by turns — and one line that opens three weeks later. How light a
-# frame is says how large its box is, so it says all three things that matter:
-# whether a cut is one frame, whether anything pushes, slides or fades after
-# it, and whether the one dissolve is really there. A film with no accent at
-# all would pass the first two.
+# --- gate 4i: what a Recap film does at its cuts (D-249, D-254) -------------
+# The claim is made of a finished film and read off its frames. Fourteen
+# scenes, each picture one hue from edge to edge, blue and orange by turns,
+# with a lighter box on it. The camera is free to go in, to slide and to cut
+# inside a picture, because none of that changes the hue: a frame that is not
+# its own scene's hue has something else in it — the picture before, or black.
 #
-# The box is what makes this a check. On plain grey pictures a punch changes no
-# pixel, and v0.1.38, which punched on nearly every one of these cuts, passed.
+# With `--transitions off` no such frame may follow the opening fade. With them
+# on, they must be at the head of exactly the scenes the journal names, with
+# "Three weeks later" among them and for its own reason, and every other cut
+# must still be one frame. A film with none fails, and so does a film with one
+# on every cut, which is what the author asked to be rid of (D-221, D-249).
 #
-# Drawn twice, with one worker and with four: which scene gets the accent, and
-# every shot, is decided before anything is rendered (D-077).
+# The first version of this read how light a frame was, which was enough while
+# nothing moved but a slow zoom.
+#
+# Each lasts three seconds: a slow dissolve is not given to a scene too short to
+# be looked at after it.
+#
+# Two more things only a whole film can show: that the scenes without a
+# transition are the same files either way, and that no two scenes running are
+# filmed alike. And it is drawn with one worker and with four, because every
+# choice in it is made before anything is rendered (D-077).
+#
+# Without the kit that looks at pictures, whichever machine this is.
+recap_film() { # film, then the options
+  local film="$1"; shift
+  local out
+  out=$(SPOONSTILL_KOKORO_ROOT="$WORK/no-kit" \
+    "$STILL" render "$WORK/recap-cuts" --out "$film" --no-subtitles "$@" 2>&1) || {
+    echo "$out" >&2; return 1; }
+  printf '%s\n' "$out"
+}
+
+# Which scenes begin with frames that are not their own, one number a line —
+# and an error when such a frame is anywhere but at a scene's head, or when the
+# film is not as long as it should be.
+mixed_scenes() { # film
+  "$FFMPEG" -v error -i "$1" \
+    -vf "signalstats,metadata=print:key=lavfi.signalstats.UAVG:file=-" -an -f null - \
+    | sed -n 's/.*UAVG=//p' | tr -d '\r' | awk '
+    { scene = int((NR - 1) / 90); at = (NR - 1) % 90
+      own[scene, at] = (scene % 2 ? -1 : 1) * ($1 - 128)
+      if (own[scene, at] > most[scene]) most[scene] = own[scene, at] }
+    END {
+      if (NR != 1260) { print NR " frames, not 1260"; exit 1 }
+      for (scene = 1; scene < 14; scene++) {
+        if (most[scene] < 30) { print "scene " scene + 1 " never shows its own picture"; exit 1 }
+        mixed = 0
+        for (at = 0; at < 90; at++)
+          if (own[scene, at] < 0.75 * most[scene]) {
+            if (at != mixed) { print "scene " scene + 1 " is not itself at frame " at; exit 1 }
+            mixed++ }
+        if (mixed > 0 && mixed < 5) { print "scene " scene + 1 ": " mixed " frames"; exit 1 }
+        if (mixed) print scene + 1 }
+    }'
+}
+
 gate_recap_cuts() {
   local proj="$WORK/recap-cuts"
-  local film="$WORK/recap-cuts.mp4"
   mkdir -p "$proj"
   local lines=(
     "The mill stood at the end of a long lane."
@@ -900,59 +942,62 @@ gate_recap_cuts() {
   local i n field box
   for i in "${!lines[@]}"; do
     n=$(printf '%03d' $((i + 1)))
-    field=0x101010; box=0xf0f0f0
-    if ((i % 2)); then field=0xf0f0f0; box=0x101010; fi
-    "$FFMPEG" -y -loglevel error -f lavfi \
-      -i "color=c=$field:s=640x360,drawbox=x=160:y=90:w=320:h=180:color=$box:t=fill" \
+    # The box is the field with as much added to red, green and blue alike,
+    # which is lighter and the same hue.
+    field=0x1e3c8c; box=0x7896e6
+    if ((i % 2)); then field=0x965a0a; box=0xf0b464; fi
+    "$FFMPEG" -y -loglevel error -f lavfi -i "color=c=$field:s=640x360,format=rgb24,\
+drawbox=x=$((120 + i * 8)):y=90:w=240:h=180:color=$box:t=fill" \
       -frames:v 1 "$proj/$n.png" || return 1
-    "$FFMPEG" -y -loglevel error -f lavfi -i "sine=frequency=$((300 + i * 20)):duration=1.2" \
+    "$FFMPEG" -y -loglevel error -f lavfi -i "sine=frequency=$((300 + i * 20)):duration=3" \
       -ar 48000 -ac 1 "$proj/$n.wav" || return 1
     echo "${lines[$i]}" > "$proj/$n.txt"
   done
   printf 'short_edge: 360\nfps: 30\ncamera: recap\n' > "$proj/project.yaml"
 
-  # Without the kit that reads pictures, whichever machine this is.
-  local out
-  out=$(SPOONSTILL_KOKORO_ROOT="$WORK/no-kit" \
-    "$STILL" render "$proj" --out "$film" --no-subtitles --jobs 4 2>&1) || { echo "$out"; return 1; }
+  # Without them, every cut is one frame.
+  local out mixed
+  recap_film "$WORK/recap-plain.mp4" --jobs 4 --transitions off >/dev/null || return 1
+  mixed=$(mixed_scenes "$WORK/recap-plain.mp4") || { echo "$mixed"; return 1; }
+  [ -z "$mixed" ] || { echo "--transitions off, and not a plain cut into scenes" $mixed; return 1; }
 
-  # The light on every frame, thirty-six to a scene.
-  "$FFMPEG" -v error -i "$film" \
-    -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -an -f null - \
-    | sed -n 's/.*YAVG=//p' > "$WORK/recap-light.txt"
-  awk '
-    { scene = int((NR - 1) / 36) + 1; at = (NR - 1) % 36
-      step = $1 - before; if (step < 0) step = -step; before = $1
-      if (scene == 1) next            # the opening fade
-      # 0.4 s is twelve frames, and the thirteenth is the first without it.
-      if (scene == 12 && at <= 12) { if (step > 1) dissolving++; next }
-      if (at == 0) { if (step < 40) soft = soft " " scene; next }
-      if (step > worst) { worst = step; worst_at = scene "+" at }
-      if (step > 1) moved[scene] = 1 }
-    END {
-      if (NR != 504) { print NR " frames, not 504"; exit 1 }
-      for (scene in moved) list = list " " scene
-      if (list != "") {
-        print "something happens after the cut in scenes" list " (most at " worst_at ": " worst ")"
-        exit 1 }
-      if (soft != "") { print "the cut is not one frame into scenes" soft; exit 1 }
-      if (dissolving < 9) { print "scene 12 does not dissolve"; exit 1 }
-    }' "$WORK/recap-light.txt" || return 1
+  # No two scenes running are filmed alike.
+  grep -h '"scene resolved"' "$proj/$STATE"/logs/*.jsonl \
+    | sed -n 's/.*"scene_index":"\([0-9]*\)".*+shot:\([a-z-]*\):.*/\1 \2/p' | sort -n \
+    | awk '
+    $2 == before { print "scenes " $1 " and " $1 + 1 " are both a " $2; bad = 1 }
+    { before = $2; if (!($2 in seen)) kinds++; seen[$2] = 1 }
+    END { if (NR != 14) { print NR " shots in the journal, not 14"; exit 1 }
+          if (kinds < 5) { print "only " kinds " kinds of shot in 14 scenes"; exit 1 }
+          exit bad }' || return 1
+  rm -rf "${proj:?}/$STATE/logs"
 
-  # And the run says which it chose, and that it chose nothing else.
-  grep -h '"accents planned"' "$proj/$STATE"/logs/*.jsonl \
-    | grep -q '"dissolves":"1","settles":"0"' || {
-    echo "not one dissolve and nothing else:"
-    grep -h '"accent' "$proj/$STATE"/logs/*.jsonl; return 1; }
+  # With them, some are drawn: those the journal names, and no others.
+  out=$(recap_film "$WORK/recap-cuts.mp4" --jobs 4) || return 1
+  mixed=$(mixed_scenes "$WORK/recap-cuts.mp4") || { echo "$mixed"; return 1; }
+  local journal named count
+  journal=$(cat "$proj/$STATE"/logs/*.jsonl)
+  named=$(grep '"transition planned"' <<<"$journal" \
+    | sed -n 's/.*"scene":"0*\([0-9]*\)".*/\1/p' | sort -n)
+  [ "$mixed" = "$named" ] || {
+    echo "the film mixes pictures in scenes" $mixed "and the journal says" $named; return 1; }
+  count=$(wc -l <<<"$named" | tr -d ' ')
+  if [ -z "$named" ] || [ "$count" -lt 2 ] || [ "$count" -gt 7 ]; then
+    echo "$count of 13 cuts are drawn:" $named; return 1
+  fi
+  grep '"transition planned"' <<<"$journal" | grep '"scene":"012"' \
+    | grep -q '"because":"time has passed' || {
+    echo "scene 12 says three weeks have passed, and the cut into it does not:"
+    grep '"transition planned"' <<<"$journal"; return 1; }
+  grep -q "$((14 - count)) segments reused" <<<"$out" || {
+    echo "$count cuts are drawn, so $((14 - count)) scenes are what they were:"; echo "$out"; return 1; }
 
   rm -rf "${proj:?}/$STATE"
-  SPOONSTILL_KOKORO_ROOT="$WORK/no-kit" \
-    "$STILL" render "$proj" --out "$WORK/recap-serial.mp4" --no-subtitles --jobs 1 \
-    >/dev/null 2>&1 || return 1
-  cmp "$film" "$WORK/recap-serial.mp4" || {
+  recap_film "$WORK/recap-serial.mp4" --jobs 1 >/dev/null || return 1
+  cmp "$WORK/recap-cuts.mp4" "$WORK/recap-serial.mp4" || {
     echo "one worker and four drew different films"; return 1; }
 }
-check "a Recap film cuts, dissolves where time passes, and is the same at any --jobs" \
+check "a Recap film is drawn into where there is a reason, cuts elsewhere, and is the same at any --jobs" \
   gate_recap_cuts
 
 # --- gate 5: two renders of one project do not interleave -------------------

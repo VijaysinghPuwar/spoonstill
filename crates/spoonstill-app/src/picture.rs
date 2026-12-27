@@ -889,7 +889,7 @@ mod tests {
             &self,
             path: &Path,
             _role: Role,
-        ) -> Result<Option<spoonstill_core::SourceGeometry>, String> {
+        ) -> Result<Option<crate::import::Measured>, String> {
             match fs::read_to_string(path) {
                 Ok(text) if text.contains("BROKEN") => Err("not an image".to_owned()),
                 _ => Ok(None),

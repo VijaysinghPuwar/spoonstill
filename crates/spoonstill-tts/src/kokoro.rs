@@ -33,8 +33,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-use spoonstill_core::bubble::Reading;
 use spoonstill_core::captions::SpokenWord;
+use spoonstill_core::look::Look;
 use spoonstill_media::command::{Cancel, FfmpegCommand};
 use spoonstill_media::tools::describe_failure;
 use spoonstill_media::{Finished, MediaError};
@@ -86,14 +86,14 @@ const MODEL_FILES: &[(&str, u64)] = &[
     ("voices-v1.0.bin", 28_214_398),
 ];
 
-/// The image model the thought-bubble finder reads with, and its size
-/// (D-223). Not in [`MODEL_FILES`]: a kit installed before it existed still
-/// speaks, and finds no bubbles until it is installed again.
+/// The image model that tells what a picture's mood is, and its size (D-223).
+/// Not in [`MODEL_FILES`]: a kit installed before it existed still speaks, and
+/// does not look at pictures until it is installed again.
 const VISION_FILE: (&str, u64) = ("vision_model_quantized.onnx", 89_117_001);
 
-/// The depth model the living pictures read with, and its size (D-225). Like
-/// [`VISION_FILE`], not needed to speak: a kit installed before it existed
-/// renders still pictures until it is installed again.
+/// The depth model the living pictures read with (D-225), and whoever is in a
+/// picture and what they think is found with (D-254), and its size. Like
+/// [`VISION_FILE`], not needed to speak.
 const DEPTH_FILE: (&str, u64) = ("depth_anything_v2_vits.onnx", 99_373_606);
 
 /// Where the helper puts the word-timing model, inside the models folder.
@@ -197,6 +197,42 @@ pub const VOICES: &[(&str, &str, &str, &str)] = &[
         "Hindi. Soft and calm, for emotional stories.",
     ),
 ];
+
+/// How long a line takes in each voice, as a share of what
+/// [`spoonstill_core::shot::estimated_seconds`] makes of it (D-254). What the
+/// camera does in a scene is planned before its line is spoken, and Kai is
+/// through one in four fifths of the time that Rex needs.
+///
+/// Measured on 2026-12-26 over thirty lines of a story, and over twelve in
+/// Hindi for the voices that read it. A test checks that no voice is missing.
+const TAKES: &[(&str, f64)] = &[
+    ("Atlas", 0.90),
+    ("Kai", 0.80),
+    ("Nova", 0.84),
+    ("Rex", 0.96),
+    ("Leo", 0.80),
+    ("Arthur", 0.95),
+    ("Luna", 1.02),
+    ("Aria", 0.82),
+    ("Elena", 0.87),
+    ("Arjun", 0.88),
+    ("Vikram", 0.91),
+    ("Meera", 0.85),
+    ("Kabir", 0.80),
+    ("Anaya", 0.75),
+    ("Kavya", 0.93),
+];
+
+/// How long this line takes in the voice it is asked for in, as a share of what
+/// any voice is taken to need for it.
+#[must_use]
+pub fn takes(voice: &str, text: &str) -> f64 {
+    let Ok(voice) = voice_for(voice, text) else {
+        return 1.0;
+    };
+    let own = TAKES.iter().find(|(name, _)| *name == voice);
+    own.map_or(1.0, |(_, share)| *share)
+}
 
 /// This application's own voice kit: a Python environment, the helper, and
 /// the models.
@@ -494,340 +530,135 @@ impl Kit {
         }
     }
 
-    /// Whether thought bubbles can be looked for (D-223): the kit is
-    /// installed and holds the image model.
+    /// Whether pictures can be looked at: the kit is installed and holds both
+    /// of the models that are for it.
     #[must_use]
-    pub fn sees_bubbles(&self) -> bool {
-        self.is_ready()
-            && std::fs::metadata(self.models().join(VISION_FILE.0))
-                .is_ok_and(|meta| meta.len() == VISION_FILE.1)
+    pub fn sees(&self) -> bool {
+        let has = |(name, size): (&str, u64)| {
+            std::fs::metadata(self.models().join(name)).is_ok_and(|meta| meta.len() == size)
+        };
+        self.is_ready() && has(VISION_FILE) && has(DEPTH_FILE)
     }
 
-    /// Read every picture for a thought bubble, in one call that loads the
-    /// image model once (D-223). `pictures` are paths with their measured
-    /// width and height; the answer is one [`Reading`] each, in order. A
-    /// picture the helper cannot read answers a negative presence.
+    /// Look at every picture once: its mood, where there is something to see
+    /// (D-224), the thought bubble and the heads in it, and how far away each
+    /// part of it is (D-225, D-254).
+    ///
+    /// The work is shared out over the machine's helper slots, and `on_look` is
+    /// called for each picture as soon as it is done, with its place in
+    /// `pictures`: so a run that is stopped half-way has kept what it saw
+    /// (D-237). It is given `None` for a picture that cannot be read, which has
+    /// no map either.
     ///
     /// # Errors
     ///
-    /// The kit is missing its image model, the helper failed, or it answered
-    /// in a form this build cannot read.
-    pub fn bubbles(
+    /// The kit is missing a model, the helper failed, or it answered in a form
+    /// this build cannot read. What `on_look` was given before that holds.
+    pub fn look(
         &self,
         ffmpeg: &Path,
-        pictures: &[(PathBuf, u32, u32)],
+        pictures: &[Unseen],
         cancel: &Cancel,
-    ) -> Result<Vec<Reading>, TtsError> {
-        self.bubbles_with_progress(ffmpeg, pictures, cancel, &|_, _| {}, &|_, _| {})
-    }
-
-    /// [`Kit::bubbles`], sharded across the machine's helper slots and
-    /// calling `on_progress(done, total)` as each picture finishes, and
-    /// `on_read` with that picture's place in `pictures` and its reading — so
-    /// a run stopped half-way has kept what it read (D-237).
-    ///
-    /// # Errors
-    ///
-    /// As [`Kit::bubbles`].
-    pub fn bubbles_with_progress(
-        &self,
-        ffmpeg: &Path,
-        pictures: &[(PathBuf, u32, u32)],
-        cancel: &Cancel,
-        on_progress: &(dyn Fn(usize, usize) + Sync),
-        on_read: &(dyn Fn(usize, &Reading) + Sync),
-    ) -> Result<Vec<Reading>, TtsError> {
-        if pictures.is_empty() {
-            return Ok(Vec::new());
+        on_look: &(dyn Fn(usize, Option<&Look>) + Sync),
+    ) -> Result<(), TtsError> {
+        let cannot = |detail: &str| TtsError::Unavailable {
+            provider: ID.to_owned(),
+            detail: detail.to_owned(),
+        };
+        // A path is one field of one line.
+        let sendable = |path: &Path| !path.to_string_lossy().contains(['\t', '\n', '\r']);
+        let (sent, unsendable): (Vec<_>, Vec<_>) = (pictures.iter().enumerate())
+            .partition(|(_, unseen)| sendable(&unseen.picture) && sendable(&unseen.map));
+        for (at, _) in unsendable {
+            on_look(at, None);
         }
-        if !self.sees_bubbles() {
-            return Err(TtsError::Unavailable {
-                provider: ID.to_owned(),
-                detail: "the thought-bubble finder's image model is not installed; install the \
-                         voices on this computer again to add it"
-                    .to_owned(),
-            });
+        if sent.is_empty() {
+            return Ok(());
+        }
+        if !self.sees() {
+            return Err(cannot(
+                "the models that look at pictures are not installed; install the voices on this \
+                 computer again to add them",
+            ));
         }
         let _ = self.helper()?;
-        let total = pictures.len();
-        let workers = (total / 8).clamp(1, Slots::count());
-        let chunk_size = total.div_ceil(workers);
+        let workers = (sent.len() / 8).clamp(1, Slots::count());
         let threads = (Slots::cores() / workers).clamp(1, 8).to_string();
-        let done = std::sync::atomic::AtomicUsize::new(0);
-        let sendable = |path: &Path| {
-            let text = path.to_string_lossy();
-            !text.contains('\t') && !text.contains('\n')
-        };
-
-        let shard_results: Vec<Result<std::collections::HashMap<String, Reading>, TtsError>> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for (shard, chunk) in pictures.chunks(chunk_size).enumerate() {
-                    let threads = threads.as_str();
-                    let done = &done;
-                    handles.push(scope.spawn(move || {
-                        let stem = std::env::temp_dir().join(format!(
-                            "spoonstill-bubbles-{}-{}",
-                            std::process::id(),
-                            sequence()
-                        ));
-                        let list = stem.with_extension("txt");
-                        let answer = stem.with_extension("tsv");
-                        let cleanup = || {
-                            let _ = std::fs::remove_file(&list);
-                            let _ = std::fs::remove_file(&answer);
-                            // What a stopped reader was still writing.
-                            let _ = std::fs::remove_file(stem.with_extension("tsv.partial"));
-                        };
-                        let lines: String = chunk
-                            .iter()
-                            .filter(|(path, _, _)| sendable(path))
-                            .map(|(path, w, h)| format!("{}\t{w}\t{h}\n", path.display()))
-                            .collect();
-                        std::fs::write(&list, lines).map_err(|source| TtsError::Io {
-                            path: list.clone(),
-                            source,
-                        })?;
-                        let models = self.models();
-                        let limit = Duration::from_secs(120)
-                            + Duration::from_secs(3)
-                                * u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                        let result = self.run_streaming(
-                            &[
-                                "bubbles".as_ref(),
-                                models.as_os_str(),
-                                threads.as_ref(),
-                                ffmpeg.as_os_str(),
-                                list.as_os_str(),
-                                answer.as_os_str(),
-                            ],
-                            limit,
-                            cancel,
-                            &|line| {
-                                let told = line.split_once('\t').and_then(|(_, row)| {
-                                    let (path, reading) = parse_reading(row)?;
-                                    let at =
-                                        chunk.iter().position(|(p, _, _)| p.as_os_str() == path)?;
-                                    Some((shard * chunk_size + at, reading))
-                                });
-                                if let Some((at, reading)) = told {
-                                    on_read(at, &reading);
-                                }
-                                let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                                on_progress(n.min(total), total);
-                            },
-                        );
-                        let finished = match result {
-                            Ok(finished) => finished,
-                            Err(error) => {
-                                cleanup();
-                                return Err(error);
-                            }
-                        };
-                        if !finished.status.success() {
-                            cleanup();
-                            return Err(TtsError::Unavailable {
-                                provider: ID.to_owned(),
-                                detail: format!(
-                                    "the thought-bubble finder failed: {}",
-                                    last_line(&finished.stderr)
-                                ),
-                            });
-                        }
-                        let read = std::fs::read_to_string(&answer);
-                        cleanup();
-                        let tsv = read.map_err(|source| TtsError::Io {
-                            path: answer.clone(),
-                            source,
-                        })?;
-                        let mut found = std::collections::HashMap::new();
-                        for line in tsv.lines().filter(|l| !l.trim().is_empty()) {
-                            let Some((path, reading)) = parse_reading(line) else {
-                                return Err(TtsError::Unavailable {
-                                    provider: ID.to_owned(),
-                                    detail: "the thought-bubble finder answered in a form this \
-                                             build cannot read"
-                                        .to_owned(),
-                                });
-                            };
-                            found.insert(path.to_owned(), reading);
-                        }
-                        Ok(found)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(TtsError::Unavailable {
-                                provider: ID.to_owned(),
-                                detail: "a picture-reading thread panicked".to_owned(),
-                            })
-                        })
-                    })
-                    .collect()
-            });
-
-        let mut found: std::collections::HashMap<String, Reading> =
-            std::collections::HashMap::new();
-        for res in shard_results {
-            found.extend(res?);
-        }
-        let unread = Reading {
-            presence: -1.0,
-            x: 0.5,
-            y: 0.5,
-            apart: f64::INFINITY,
-            points: [(0.5, 0.5), (0.5, 0.5)],
-            mood: spoonstill_core::bubble::VisualMood::Normal,
-        };
-        Ok(pictures
-            .iter()
-            .map(|(path, _, _)| {
-                found
-                    .get(path.display().to_string().as_str())
-                    .copied()
-                    .unwrap_or(unread)
-            })
-            .collect())
-    }
-
-    /// Whether the living pictures can be made (D-225): the kit is installed
-    /// and holds the depth model.
-    #[must_use]
-    pub fn sees_depth(&self) -> bool {
-        self.is_ready()
-            && std::fs::metadata(self.models().join(DEPTH_FILE.0))
-                .is_ok_and(|meta| meta.len() == DEPTH_FILE.1)
-    }
-
-    /// Read how far away each part of each picture is, in one call that loads
-    /// the depth model once (D-225). Each picture is given with the file its
-    /// map goes to and its measured width and height. Returns how many maps
-    /// were written; a picture the helper could not read gets no file, and
-    /// the caller sees that by its absence.
-    ///
-    /// # Errors
-    ///
-    /// The kit lacks its depth model, or the helper failed.
-    pub fn depth(
-        &self,
-        ffmpeg: &Path,
-        pictures: &[(PathBuf, PathBuf, u32, u32)],
-        cancel: &Cancel,
-    ) -> Result<usize, TtsError> {
-        self.depth_with_progress(ffmpeg, pictures, cancel, &|_, _| {})
-    }
-
-    /// [`Kit::depth`], sharded across the machine's helper slots and calling
-    /// `on_progress(done, total)` as each depth map finishes.
-    ///
-    /// # Errors
-    ///
-    /// As [`Kit::depth`].
-    pub fn depth_with_progress(
-        &self,
-        ffmpeg: &Path,
-        pictures: &[(PathBuf, PathBuf, u32, u32)],
-        cancel: &Cancel,
-        on_progress: &(dyn Fn(usize, usize) + Sync),
-    ) -> Result<usize, TtsError> {
-        if pictures.is_empty() {
-            return Ok(0);
-        }
-        if !self.sees_depth() {
-            return Err(TtsError::Unavailable {
-                provider: ID.to_owned(),
-                detail: "the depth model for living pictures is not installed; install the \
-                         voices on this computer again to add it"
-                    .to_owned(),
-            });
-        }
-        let _ = self.helper()?;
-        let total = pictures.len();
-        let workers = (total / 8).clamp(1, Slots::count());
-        let chunk_size = total.div_ceil(workers);
-        let threads = (Slots::cores() / workers).clamp(1, 8).to_string();
-        let done = std::sync::atomic::AtomicUsize::new(0);
-        let sendable = |path: &Path| {
-            let text = path.to_string_lossy();
-            !text.contains('\t') && !text.contains('\n')
-        };
-
-        let shard_results: Vec<Result<(), TtsError>> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in pictures.chunks(chunk_size) {
-                let threads = threads.as_str();
-                let done = &done;
-                handles.push(scope.spawn(move || {
-                    let list = std::env::temp_dir().join(format!(
-                        "spoonstill-depth-{}-{}.txt",
-                        std::process::id(),
-                        sequence()
-                    ));
-                    let lines: String = chunk
-                        .iter()
-                        .filter(|(path, out, _, _)| sendable(path) && sendable(out))
-                        .map(|(path, out, w, h)| {
-                            format!("{}\t{}\t{w}\t{h}\n", path.display(), out.display())
-                        })
-                        .collect();
-                    std::fs::write(&list, lines).map_err(|source| TtsError::Io {
-                        path: list.clone(),
-                        source,
-                    })?;
-                    let models = self.models();
-                    let limit = Duration::from_secs(120)
-                        + Duration::from_secs(3) * u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                    let result = self.run_streaming(
-                        &[
-                            "depth".as_ref(),
-                            models.as_os_str(),
-                            threads.as_ref(),
-                            ffmpeg.as_os_str(),
-                            list.as_os_str(),
-                        ],
-                        limit,
-                        cancel,
-                        &|_| {
-                            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                            on_progress(n.min(total), total);
-                        },
-                    );
-                    let _ = std::fs::remove_file(&list);
-                    let finished = result?;
-                    if !finished.status.success() {
-                        return Err(TtsError::Unavailable {
-                            provider: ID.to_owned(),
-                            detail: format!(
-                                "the depth reader failed: {}",
-                                last_line(&finished.stderr)
-                            ),
-                        });
-                    }
-                    Ok(())
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        Err(TtsError::Unavailable {
-                            provider: ID.to_owned(),
-                            detail: "a depth-reading thread panicked".to_owned(),
-                        })
-                    })
+        std::thread::scope(|scope| {
+            let shares: Vec<_> = (sent.chunks(sent.len().div_ceil(workers)))
+                .map(|share| scope.spawn(|| self.look_at(ffmpeg, share, &threads, cancel, on_look)))
+                .collect();
+            // Every one is waited for, whatever became of the others.
+            let done: Vec<Result<(), TtsError>> = (shares.into_iter())
+                .map(|share| {
+                    share
+                        .join()
+                        .unwrap_or_else(|_| Err(cannot("a picture-reading thread panicked")))
                 })
-                .collect()
-        });
+                .collect();
+            done.into_iter().collect()
+        })
+    }
 
-        for res in shard_results {
-            res?;
-        }
-        Ok(pictures
-            .iter()
-            .filter(|(_, out, _, _)| out.is_file())
-            .count())
+    /// One call of the helper, for a share of the pictures.
+    fn look_at(
+        &self,
+        ffmpeg: &Path,
+        share: &[(usize, &Unseen)],
+        threads: &str,
+        cancel: &Cancel,
+        on_look: &(dyn Fn(usize, Option<&Look>) + Sync),
+    ) -> Result<(), TtsError> {
+        let list = std::env::temp_dir().join(format!(
+            "spoonstill-look-{}-{}.txt",
+            std::process::id(),
+            sequence()
+        ));
+        let lines: String = (share.iter())
+            .map(|(_, unseen)| {
+                let (picture, map) = (unseen.picture.display(), unseen.map.display());
+                format!("{picture}\t{map}\t{}\t{}\n", unseen.width, unseen.height)
+            })
+            .collect();
+        std::fs::write(&list, lines).map_err(|source| TtsError::Io {
+            path: list.clone(),
+            source,
+        })?;
+        let models = self.models();
+        let limit = Duration::from_secs(120)
+            + Duration::from_secs(3) * u32::try_from(share.len()).unwrap_or(u32::MAX);
+        let strange = std::sync::atomic::AtomicBool::new(false);
+        let result = self.run_streaming(
+            &[
+                "look".as_ref(),
+                models.as_os_str(),
+                threads.as_ref(),
+                ffmpeg.as_os_str(),
+                list.as_os_str(),
+            ],
+            limit,
+            cancel,
+            &|line| match parse_look(line) {
+                Some((k, look)) if k < share.len() => on_look(share[k].0, look.as_ref()),
+                _ => strange.store(true, std::sync::atomic::Ordering::Relaxed),
+            },
+        );
+        let _ = std::fs::remove_file(&list);
+        let finished = result?;
+        let detail = if !finished.status.success() {
+            format!(
+                "looking at the pictures failed: {}",
+                last_line(&finished.stderr)
+            )
+        } else if strange.into_inner() {
+            "what was seen in the pictures came in a form this build cannot read".to_owned()
+        } else {
+            return Ok(());
+        };
+        Err(TtsError::Unavailable {
+            provider: ID.to_owned(),
+            detail,
+        })
     }
 
     /// When each word of `text` is said in `audio`, a PCM WAV (D-220).
@@ -1087,11 +918,28 @@ pub fn format_words(words: &[SpokenWord]) -> String {
     out
 }
 
-/// One picture's row as the helper writes it: its path, then its reading.
-fn parse_reading(row: &str) -> Option<(&str, Reading)> {
-    let (path, rest) = row.split_once('\t')?;
-    let fields: Vec<&str> = rest.split('\t').collect();
-    Some((path, Reading::parse(&fields)?))
+/// A picture for [`Kit::look`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unseen {
+    /// Where it is.
+    pub picture: PathBuf,
+    /// The file its depth map goes to.
+    pub map: PathBuf,
+    /// Its width in pixels, as it is drawn.
+    pub width: u32,
+    /// Its height.
+    pub height: u32,
+}
+
+/// A line the helper prints as it finishes a picture: that this is a step, the
+/// picture's number, and what is in it, or nothing when it cannot be read.
+/// `None` for a line in any other form.
+fn parse_look(line: &str) -> Option<(usize, Option<Look>)> {
+    let (_, told) = line.split_once('\t')?;
+    let Some((at, look)) = told.split_once('\t') else {
+        return Some((told.trim().parse().ok()?, None));
+    };
+    Some((at.parse().ok()?, Some(Look::parse(look)?)))
 }
 
 /// Read back what [`format_words`] or the helper wrote; `None` for anything
@@ -1729,6 +1577,20 @@ mod tests {
     fn a_line_with_no_voice_named_gets_one_for_its_script() {
         assert_eq!(voice_for("", "He opens his eyes."), Ok("Atlas"));
         assert_eq!(voice_for("default", "He opens his eyes."), Ok("Atlas"));
+        // Every one of them has been timed, and so has whoever reads a line
+        // that nobody was named for.
+        for (id, ..) in VOICES {
+            assert!(TAKES.iter().any(|(name, _)| name == id), "{id}");
+        }
+        assert_eq!(TAKES.len(), VOICES.len());
+        for (voice, line, share) in [
+            ("", "He opens his eyes.", 0.90),
+            ("kai", "He opens his eyes.", 0.80),
+            ("", "\u{935}\u{939} \u{0909}\u{0920}\u{093E}\u{0964}", 0.88),
+            ("nobody", "He opens his eyes.", 1.0),
+        ] {
+            assert!((takes(voice, line) - share).abs() < 1e-9, "{voice}: {line}");
+        }
         assert_eq!(voice_for("", "वह अपनी आँखें खोलता है।"), Ok("Arjun"));
         assert!(
             voice_for("", "Он открывает глаза.")
@@ -1795,6 +1657,30 @@ mod tests {
     /// that steps aside rather than failing the render.
     /// The helper is written once per build and replaces the ones earlier
     /// builds left, so an update does not leave a script behind for good.
+    /// What was seen comes as one line a picture, in any order.
+    #[test]
+    fn a_line_says_which_picture_it_is_about_and_what_is_in_it() {
+        let place = "7f".repeat(16) + &"81".repeat(16);
+        let line = format!(
+            "{{\"step\": 1}}\t7\timpact\t0.1\t0.2\t0.3\t0.4\t-\t0.9/0.1/0.2/0.3/0.5\t{place}"
+        );
+        let (at, look) = parse_look(&line).expect("a line of the helper's");
+        let look = look.expect("a picture that was read");
+        assert_eq!((at, look.heads.len()), (7, 1));
+        assert_eq!(look.mood, spoonstill_core::look::VisualMood::Impact);
+        assert_eq!(look.points, [(0.1, 0.2), (0.3, 0.4)]);
+        assert!(look.bubble.is_none() && look.place.is_some());
+
+        assert_eq!(parse_look("{\"step\": 1}\t12"), Some((12, None)));
+        for not_one in [
+            "{\"step\": 1}",
+            "{\"step\": 1}\tx",
+            "{\"step\": 1}\t3\timpact",
+        ] {
+            assert_eq!(parse_look(not_one), None, "{not_one}");
+        }
+    }
+
     #[test]
     fn writing_the_helper_takes_the_old_ones_away() {
         let root =

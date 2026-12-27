@@ -663,6 +663,32 @@ impl SourceGeometry {
         )
     }
 
+    /// Which point of this picture is at a point of `out`'s frame:
+    /// [`SourceGeometry::on_frame`] the other way round. Beside a panel it is
+    /// the point of its edge that is nearest.
+    #[must_use]
+    pub fn on_picture(&self, out: &OutputSpec, fit: Fit, (x, y): (f64, f64)) -> (f64, f64) {
+        let (left, top) = self.on_frame(out, fit, (0.0, 0.0));
+        let (right, bottom) = self.on_frame(out, fit, (1.0, 1.0));
+        (
+            ((x - left) / (right - left)).clamp(0.0, 1.0),
+            ((y - top) / (bottom - top)).clamp(0.0, 1.0),
+        )
+    }
+
+    /// How many pixels of `out`'s frame one pixel of this picture becomes, each
+    /// way, while the whole canvas is shown.
+    #[must_use]
+    pub fn enlarged(&self, out: &OutputSpec, fit: Fit) -> f64 {
+        let wide = f64::from(out.width()) / f64::from(self.display_width().max(1));
+        let tall = f64::from(out.height()) / f64::from(self.display_height().max(1));
+        if self.panel(out, fit).is_some() {
+            wide.min(tall)
+        } else {
+            wide.max(tall)
+        }
+    }
+
     /// How much wider for its height this picture is than `out`'s frame.
     fn shape_on(&self, out: &OutputSpec) -> f64 {
         // From the ratio itself: `display_width` rounds, and a narrow
@@ -1243,6 +1269,45 @@ mod tests {
         // And one whose pixels make it 16:9 fills the frame.
         let wide = SourceGeometry::new(1440, 1080, 4, 3).unwrap();
         assert_eq!(wide.panel(&out, Fit::Blur), None);
+    }
+
+    /// What is on the frame is found in the picture again, whatever the shapes,
+    /// and beside a panel there is none of it.
+    #[test]
+    fn a_point_of_the_frame_is_found_in_the_picture() {
+        let out = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
+        for (w, h) in [(1920, 1080), (900, 1600), (1000, 1000), (3000, 1000)] {
+            let source = SourceGeometry::new(w, h, 1, 1).unwrap();
+            for fit in [Fit::Blur, Fit::Crop] {
+                for point in [(0.5, 0.5), (0.45, 0.4), (0.6, 0.62)] {
+                    let there = source.on_frame(&out, fit, point);
+                    let back = source.on_picture(&out, fit, there);
+                    let off = f64::hypot(back.0 - point.0, back.1 - point.1);
+                    assert!(
+                        off < 1e-9,
+                        "{w}x{h} {fit:?}: {point:?} came back as {back:?}"
+                    );
+                }
+            }
+        }
+        let tall = SourceGeometry::new(900, 1600, 1, 1).unwrap();
+        assert_eq!(tall.on_picture(&out, Fit::Blur, (0.02, 0.5)).0, 0.0);
+    }
+
+    /// The picture's own pixels against the frame's: covered, as large as it
+    /// takes to leave no edge; whole, as large as there is room for.
+    #[test]
+    fn a_picture_is_enlarged_by_as_much_as_it_takes_to_fill_the_frame() {
+        let out = OutputSpec::new(Aspect::Landscape16x9, 1080, 30).unwrap();
+        let of = |w, h, fit| {
+            let source = SourceGeometry::new(w, h, 1, 1).unwrap();
+            source.enlarged(&out, fit)
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(of(960, 540, Fit::Blur), 2.0));
+        assert!(near(of(3840, 2160, Fit::Crop), 0.5));
+        assert!(near(of(540, 1080, Fit::Blur), 1.0));
+        assert!(near(of(540, 1080, Fit::Crop), 1920.0 / 540.0));
     }
 
     #[test]

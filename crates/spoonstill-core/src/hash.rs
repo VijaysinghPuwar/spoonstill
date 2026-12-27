@@ -71,6 +71,28 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
+/// A number from 0 up to 1 that these fields always give, and any change to
+/// them changes entirely: a lot, for a choice that has to come out the same
+/// every time.
+///
+/// [`fnv1a_fields`] on its own is not one. It tells things apart, but it
+/// multiplies its last byte once, which leaves the high bits nearly as they
+/// were: `("push", 1)` and `("push", 2)` drew numbers a millionth apart, and
+/// five ways of doing something were one way with five names. So it is mixed
+/// here, with the last step of `MurmurHash3`.
+#[must_use]
+pub fn lot(fields: &[&[u8]]) -> f64 {
+    let mut h = fnv1a_fields(fields);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    #[allow(clippy::cast_precision_loss)]
+    let share = (h >> 11) as f64 / (1_u64 << 53) as f64;
+    share
+}
+
 /// Hash several fields as one value, separated by `0x1f`.
 ///
 /// The separator matters. Without it `("ab", "c")` and `("a", "bc")` hash
@@ -129,6 +151,22 @@ pub fn fnv1a_prefixed(fields: &[&[u8]]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What tells two lots apart may be their last byte, and is all of it then.
+    #[test]
+    fn a_lot_is_another_one_for_another_last_byte() {
+        let of = |seed: u64, how: u8| lot(&[b"tag", &seed.to_le_bytes(), &[how]]);
+        let (mut apart, mut sum) = (0.0, 0.0);
+        for seed in 0..500 {
+            let (a, b) = (of(seed, 1), of(seed, 2));
+            assert!((0.0..1.0).contains(&a) && a == of(seed, 1));
+            apart += (a - b).abs();
+            sum += a;
+        }
+        // Two lots that have nothing to do with each other are a third apart.
+        assert!((apart / 500.0 - 1.0 / 3.0).abs() < 0.03, "{apart}");
+        assert!((sum / 500.0 - 0.5).abs() < 0.04, "{sum}");
+    }
 
     /// Published FNV-1a 64 test vectors. If these ever change, every cache key
     /// and every seeded motion choice in every existing project has changed

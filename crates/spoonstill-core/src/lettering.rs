@@ -59,6 +59,32 @@ pub struct Area {
 }
 
 impl Area {
+    /// Its middle, across and down.
+    #[must_use]
+    pub fn middle(&self) -> (f64, f64) {
+        (
+            f64::midpoint(self.left, self.right),
+            f64::midpoint(self.top, self.bottom),
+        )
+    }
+
+    /// Its height.
+    #[must_use]
+    pub fn height(&self) -> f64 {
+        self.bottom - self.top
+    }
+
+    /// The smallest that holds them all, or `None` when there are none.
+    #[must_use]
+    pub fn around(areas: &[Area]) -> Option<Area> {
+        areas.iter().copied().reduce(|one, other| Area {
+            left: one.left.min(other.left),
+            top: one.top.min(other.top),
+            right: one.right.max(other.right),
+            bottom: one.bottom.max(other.bottom),
+        })
+    }
+
     /// Whether the two share any of the frame.
     #[must_use]
     pub fn touches(&self, other: &Area) -> bool {
@@ -121,17 +147,163 @@ pub fn is_lettered(rows: &[Row]) -> bool {
     letters(rows) >= LETTERED
 }
 
+/// Something written in a picture that is read in one go: what is in one
+/// balloon, or a caption of a few rows (D-254).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Words {
+    /// Where it is, with the balloon round it or a little room.
+    pub area: Area,
+    /// About how many letters it has.
+    pub letters: usize,
+}
+
+/// The fewest letters that are something said. A shorter word beside a sign is a
+/// part of it, and in a balloon it is said however short it is.
+pub const SAID: usize = 6;
+
+/// How many letters fill a whole picture, at the size balloons are lettered in.
+/// For a balloon whose rows were not all found.
+const LETTERS_A_PICTURE: f64 = 600.0;
+
+/// What is written in a picture, balloon by balloon and caption by caption, in
+/// the order it is read: from the top down, and from the left.
+///
+/// Rows of lettering in no balloon are put together by what is under what, and
+/// count only when there are enough of them to be writing at all.
+#[must_use]
+pub fn words(rows: &[Row], balloons: &[Area]) -> Vec<Words> {
+    let holds = |balloon: &Area, row: &Row| {
+        let (x, y) = row.area.middle();
+        (balloon.left..=balloon.right).contains(&x) && (balloon.top..=balloon.bottom).contains(&y)
+    };
+    let mut all: Vec<Words> = (balloons.iter())
+        .map(|balloon| {
+            let found: usize = (rows.iter().filter(|row| holds(balloon, row)))
+                .map(|row| row.letters)
+                .sum();
+            let size = (balloon.right - balloon.left) * balloon.height();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let likely = (LETTERS_A_PICTURE * size.max(0.0)).round() as usize;
+            Words {
+                area: *balloon,
+                letters: found.max(likely).max(SAID),
+            }
+        })
+        .collect();
+    let outside: Vec<Row> = (rows.iter().copied())
+        .filter(|row| !balloons.iter().any(|balloon| holds(balloon, row)))
+        .collect();
+    if is_lettered(&outside) {
+        all.extend(captions(outside));
+    }
+    let when = |words: &Words| words.area.top + 0.35 * words.area.left;
+    all.sort_by(|a, b| when(a).total_cmp(&when(b)));
+    all
+}
+
+/// Rows put together where one is right under another.
+fn captions(rows: Vec<Row>) -> Vec<Words> {
+    let together = |a: &Row, b: &Row| {
+        let high = a.area.height().max(b.area.height());
+        let between = (a.area.top.max(b.area.top)) - (a.area.bottom.min(b.area.bottom));
+        let wide = |row: &Row| row.area.right - row.area.left;
+        let shared = a.area.right.min(b.area.right) - a.area.left.max(b.area.left);
+        between < 1.6 * high && shared > 0.2 * wide(a).min(wide(b))
+    };
+    let mut groups: Vec<Vec<Row>> = Vec::new();
+    for row in rows {
+        // It joins every group it touches, and they are then one.
+        let (mut own, rest): (Vec<_>, Vec<_>) = (groups.into_iter())
+            .partition(|group: &Vec<Row>| group.iter().any(|other| together(other, &row)));
+        own.push(vec![row]);
+        groups = rest;
+        groups.push(own.concat());
+    }
+    (groups.into_iter())
+        .filter_map(|group| {
+            let areas: Vec<Area> = group.iter().map(|row| row.area).collect();
+            let all = Area::around(&areas)?;
+            // As much room round it as a row is high.
+            let high = areas.iter().map(Area::height).fold(0.0, f64::max);
+            let area = Area {
+                left: (all.left - 0.6 * high).max(0.0),
+                top: (all.top - high).max(0.0),
+                right: (all.right + 0.6 * high).min(1.0),
+                bottom: (all.bottom + high).min(1.0),
+            };
+            Some(Words {
+                area,
+                letters: letters(&group),
+            })
+        })
+        .collect()
+}
+
 /// The rows of lettering in a picture, light on dark and dark on light.
+///
+/// It is read three times, the second time at half the size and the third at a
+/// quarter. A letter is told from what is round it, and round a stroke of the
+/// heading on a sign there is nothing but the heading (D-254).
 ///
 /// Empty when `luma` is not `width * height` bytes.
 #[must_use]
 pub fn rows(picture: Grey) -> Vec<Row> {
+    if picture.luma.len() != picture.width * picture.height {
+        return Vec::new();
+    }
+    let mut found = rows_at(picture);
+    let mut smaller = halved(picture);
+    for _ in 0..2 {
+        let (width, height, luma) = &smaller;
+        let picture = Grey {
+            width: *width,
+            height: *height,
+            luma,
+        };
+        for row in rows_at(picture) {
+            if !found.iter().any(|other| are_one(&other.area, &row.area)) {
+                found.push(row);
+            }
+        }
+        smaller = halved(picture);
+    }
+    found
+}
+
+/// Whether two rows found at two sizes are the same letters.
+fn are_one(a: &Area, b: &Area) -> bool {
+    let size = |wide: f64, high: f64| wide.max(0.0) * high.max(0.0);
+    let of = |area: &Area| size(area.right - area.left, area.height());
+    let shared = size(
+        a.right.min(b.right) - a.left.max(b.left),
+        a.bottom.min(b.bottom) - a.top.max(b.top),
+    );
+    shared > 0.3 * of(a).min(of(b))
+}
+
+/// The picture at half the size, four pixels to one.
+fn halved(picture: Grey) -> (usize, usize, Vec<u8>) {
+    let (width, height) = (picture.width / 2, picture.height / 2);
+    let mut luma = Vec::with_capacity(width * height);
+    for pair in picture.luma.chunks_exact(2 * picture.width.max(1)) {
+        let (above, below) = pair.split_at(picture.width);
+        for (one, other) in above.chunks_exact(2).zip(below.chunks_exact(2)) {
+            let sum: u16 = one.iter().chain(other).map(|level| u16::from(*level)).sum();
+            #[allow(clippy::cast_possible_truncation)]
+            luma.push(((sum + 2) / 4) as u8);
+        }
+    }
+    (width, height, luma)
+}
+
+/// The rows of letters that are 6 to 70 pixels high.
+fn rows_at(picture: Grey) -> Vec<Row> {
     let Grey {
         width,
         height,
         luma,
     } = picture;
-    if width == 0 || height == 0 || luma.len() != width * height {
+    if width == 0 || height == 0 {
         return Vec::new();
     }
     let round = surroundings(picture);
@@ -566,9 +738,10 @@ fn is_as_even_as(row: &[Mark], (heights_off, off_line, strokes_off): (f64, f64, 
         && strokes <= strokes_off
 }
 
+/// A page to draw and write on, for the tests here and in [`crate::balloon`].
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod made {
+    use super::Grey;
 
     /// Eleven capitals, five dots by seven.
     const FONT: &str = "\
@@ -584,14 +757,14 @@ R ####. #...# #...# ####. #.#.. #..#. #...#
 S .#### #.... #.... .###. ....# ....# ####.
 T ##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#..";
 
-    struct Page {
-        width: usize,
-        height: usize,
-        luma: Vec<u8>,
+    pub(crate) struct Page {
+        pub(crate) width: usize,
+        pub(crate) height: usize,
+        pub(crate) luma: Vec<u8>,
     }
 
     impl Page {
-        fn new(width: usize, height: usize, level: u8) -> Page {
+        pub(crate) fn new(width: usize, height: usize, level: u8) -> Page {
             Page {
                 width,
                 height,
@@ -599,7 +772,7 @@ T ##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#..";
             }
         }
 
-        fn grey(&self) -> Grey<'_> {
+        pub(crate) fn grey(&self) -> Grey<'_> {
             Grey {
                 width: self.width,
                 height: self.height,
@@ -607,7 +780,7 @@ T ##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#..";
             }
         }
 
-        fn fill(&mut self, (x, y): (usize, usize), (w, h): (usize, usize), level: u8) {
+        pub(crate) fn fill(&mut self, (x, y): (usize, usize), (w, h): (usize, usize), level: u8) {
             for row in y..(y + h).min(self.height) {
                 self.luma[row * self.width + x..row * self.width + (x + w).min(self.width)]
                     .fill(level);
@@ -615,7 +788,7 @@ T ##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#..";
         }
 
         /// Write a line with dots `dot` pixels across.
-        fn write(&mut self, text: &str, (x, y): (usize, usize), dot: usize, level: u8) {
+        pub(crate) fn write(&mut self, text: &str, (x, y): (usize, usize), dot: usize, level: u8) {
             for (at, letter) in text.chars().enumerate() {
                 let Some(shape) = FONT.lines().find(|line| line.starts_with(letter)) else {
                     continue;
@@ -628,10 +801,68 @@ T ##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#..";
                 }
             }
         }
+    }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::made::Page;
+    use super::*;
+
+    impl Page {
         fn is_lettered(&self) -> bool {
             is_lettered(&rows(self.grey()))
         }
+    }
+
+    fn row(letters: usize, left: f64, top: f64, right: f64, bottom: f64) -> Row {
+        Row {
+            letters,
+            area: Area {
+                left,
+                top,
+                right,
+                bottom,
+            },
+        }
+    }
+
+    /// Two rows of one caption, a balloon with a row nobody could read in it,
+    /// and a caption at the foot: three things to read, from the top.
+    #[test]
+    fn what_is_written_is_put_together_as_it_is_read() {
+        let balloon = Area {
+            left: 0.55,
+            top: 0.30,
+            right: 0.95,
+            bottom: 0.50,
+        };
+        let rows = [
+            row(12, 0.2, 0.86, 0.7, 0.89),
+            row(14, 0.1, 0.05, 0.5, 0.08),
+            row(9, 0.15, 0.10, 0.45, 0.13),
+            row(11, 0.62, 0.38, 0.88, 0.41),
+        ];
+        let found = words(&rows, &[balloon]);
+        let letters: Vec<usize> = found.iter().map(|words| words.letters).collect();
+        // The balloon holds more than the one row that was found in it.
+        assert_eq!(letters, [23, 48, 12], "{found:?}");
+        assert_eq!(found[1].area, balloon);
+        for (words, rows) in [(found[0], &rows[1..3]), (found[2], &rows[0..1])] {
+            for row in rows {
+                assert!(words.area.left < row.area.left && words.area.right > row.area.right);
+                assert!(words.area.top < row.area.top && words.area.bottom > row.area.bottom);
+            }
+        }
+        // Whatever order they were found in.
+        let mut turned = rows;
+        turned.reverse();
+        assert_eq!(words(&turned, &[balloon]), found);
+        // Side by side is two things, and a few marks are nothing.
+        let beside = [row(8, 0.1, 0.1, 0.3, 0.13), row(8, 0.6, 0.1, 0.8, 0.13)];
+        assert_eq!(words(&beside, &[]).len(), 2);
+        assert_eq!(words(&[row(7, 0.1, 0.1, 0.3, 0.13)], &[]), []);
+        assert_eq!(words(&[], &[]), []);
     }
 
     #[test]
@@ -662,6 +893,35 @@ T ##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#..";
             near(right, 200 + (10 * 6 + 5) * dot, 720);
             near(top, 300, 480);
             near(bottom, 300 + 7 * dot, 480);
+        }
+    }
+
+    /// The heading of a sign is lettered larger than the rest of it, and a
+    /// stroke of it is wider than the ground it is told from.
+    #[test]
+    fn a_heading_is_found_however_large_it_is() {
+        for dot in [2, 4, 7, 11, 14] {
+            let mut page = Page::new(720, 540, 40);
+            page.write("LANTERNS", (30, 60), dot, 220);
+            page.write("NO ROAD ON LAND", (60, 400), 3, 220);
+            let found = rows(page.grey());
+            let heading = Area {
+                left: 30.0 / 720.0,
+                top: 60.0 / 540.0,
+                right: real(30 + 47 * dot) / 720.0,
+                bottom: real(60 + 7 * dot) / 540.0,
+            };
+            let near = |a: f64, b: f64| (a - b).abs() < 0.02;
+            let is_it = |row: &Row| {
+                row.letters >= 6
+                    && near(row.area.left, heading.left)
+                    && near(row.area.top, heading.top)
+                    && near(row.area.right, heading.right)
+                    && near(row.area.bottom, heading.bottom)
+            };
+            // Once, though it can be made out at more than one size.
+            let seen = found.iter().filter(|row| is_it(row)).count();
+            assert_eq!(seen, 1, "{dot}: {found:?}");
         }
     }
 

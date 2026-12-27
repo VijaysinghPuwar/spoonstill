@@ -36,7 +36,7 @@ pub use film::{
 };
 pub use formats::{AspectChoice, SizeChoice};
 pub use import::{
-    ImportError, MediaCheck, Mode, ProbeCheck, Project, ResolvedScene, Role, SkipProbe,
+    ImportError, Measured, MediaCheck, Mode, ProbeCheck, Project, ResolvedScene, Role, SkipProbe,
 };
 pub use ingest::{IngestError, Ingested, Nearby, add_media, create_project, nearby_media};
 pub use render::{RenderError, RenderSceneOptions, render_scene};

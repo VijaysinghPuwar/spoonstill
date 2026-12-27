@@ -10,7 +10,7 @@ Turn a folder of pictures and narration into one finished MP4.
 [![release](https://img.shields.io/github/v/release/VijaysinghPuwar/spoonstill?include_prereleases&label=release)](https://github.com/VijaysinghPuwar/spoonstill/releases/latest)
 [![platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)](#install)
 
-<img src="assets/demo/render.avif" width="720" alt="Six illustrated scenes of a boy building a raft and sailing into a storm, each with a slow camera move and a cut on the narration, the spoken word highlighted in the subtitle">
+<img src="assets/demo/render.avif" width="720" alt="Six illustrated scenes of a boy building a raft and sailing into a storm, the camera going to a face, to a thought and out to the whole picture, some scenes flowing into the next, the spoken word highlighted in the subtitle">
 
 <sub>A real render of the six scenes in <a href="assets/demo/scenes"><code>assets/demo/scenes</code></a>: recap camera, a Kokoro voice,
 <code>follow</code> subtitles. Shown here without sound. Rebuilt with <code>make demo</code>.</sub>
@@ -27,8 +27,9 @@ command-line tool, `still`. Both run the same engine.
 
 - **Narration**: your own recordings, text read by a neural voice (online or
   offline), or silence. Mix them in one film.
-- **Camera**: classic Ken Burns, or a recap camera that cuts cleanly, moves
-  slowly toward what matters in each picture, and adds depth parallax.
+- **Camera**: classic Ken Burns, or a recap camera that films each picture as a
+  scene: from a face to what they are thinking, from one person to another, out
+  to the whole room, with depth.
 - **Subtitles**: 22 styles, 9 of them timed word by word, and an optional
   `.srt`.
 - **Output**: H.264 and AAC in MP4, at 16:9, 9:16 or 1:1, from 720p to 4K.
@@ -263,24 +264,24 @@ corners). The move is derived from the scene itself, so it varies across the
 film and stays the same on every re-render. To choose one yourself, set
 `zoom_direction` and `zoom_anchor` in `scenes.csv`.
 
-**`recap`** (`--camera recap`) is for story recaps: slow pushes, pulls and
-drifts, with a grade and a vignette, and cuts that are only cuts. Some pictures
-are held until the line turns and then approached, and after a blow the camera
-eases out to show what it did. However close it goes, it takes next to nothing
-off the top of a picture, because that is where the faces are. A picture with
-writing in it, such as a sign or a status window, is held almost still so that
-it can be read.
+**`recap`** (`--camera recap`) is for story recaps. It films each picture as a
+scene: it goes to a face and on to what they are thinking, from one person to
+another, up a figure, along what is written, or from a detail out to the whole
+picture. It leaves and arrives where the line pauses, it is never in a hurry,
+and it holds still on a picture that is mostly writing. The same kind of shot hardly
+ever comes twice in a row, faces stay in the frame, and nearly nine scenes in
+ten also show the whole picture, so that a viewer knows where they are.
 
-Now and then a cut is more than a cut: a short dissolve where the story jumps
-in time or place, or a small push that settles where something really strikes. No
-ten scenes in a row ever hold two of them, a quiet stretch may have none, and the
-log says which scenes were chosen and why.
+About seven cuts in ten are plain. The others have a reason: a slow dissolve
+where time passes, two pictures going by as one where the camera was already
+moving that way, the next scene opening out of a thought. The log says which
+scenes and why, and `--transitions off` makes every cut a plain one.
 
-With the Kokoro install it also reads the pictures: moves aim at points of
-interest and at thought bubbles, and a depth model lets near and far parts
-slide against each other (`--living off` turns that off). In a wide film a tall
-picture is shown whole. One that is a strip of panels may be read down, top to
-bottom, the way a webtoon is.
+With the Kokoro install it also reads the pictures: it finds the people and
+their thought bubbles, and a depth model lets near and far parts slide against
+each other (`--living off` turns that off). Speech balloons, signs and status
+windows are found without it. In a wide film a tall picture is shown whole. One
+that is a strip of panels may be read down, top to bottom, the way a webtoon is.
 
 ## Size and shape
 
@@ -316,7 +317,8 @@ so and suggest a `--short-edge` that avoids upscaling.
   files.
 - Every narration and every finished scene is cached under a hash of its
   inputs. An unchanged project encodes nothing, a stopped render resumes, and
-  changing one line in a 500-scene film re-encodes one scene. The cache also
+  changing one line in a 500-scene film re-encodes one scene, and with the recap
+  camera also a few near it, whose shots were chosen to go with it. The cache also
   keeps the scenes of your last two different renders, so switching a style or
   voice and back is free (`--keep-cache` keeps everything).
 - A damaged cached scene is found when the film is joined, and drawn again in the
@@ -368,7 +370,8 @@ Every command takes `--help`.
 | `--subtitles [STYLE]` · `--no-subtitles` | Burn subtitles in, or not. |
 | `--subtitle-position top\|bottom` | Which edge they sit on. |
 | `--srt` · `--no-srt` | Write a `.srt` beside the film, or not. |
-| `--camera classic\|recap` · `--living on\|off` | Camera, and depth parallax under `recap`. |
+| `--camera classic\|recap` | Camera. |
+| `--living on\|off` · `--transitions on\|off` | Depth parallax, and cuts that are more than a cut, under `recap`. |
 | `--aspect RATIO` | `16:9`, `9:16`, `1:1`, or a name such as `shorts`. |
 | `--resolution SIZE` · `--short-edge PIXELS` | Output size, one or the other. |
 | `--fit blur\|crop` | A picture of another shape: whole on a blurred background, or cropped. |
@@ -490,9 +493,9 @@ flowchart TD
     E --> F["check the film's length and profile"]
 ```
 
-Each scene renders to its own segment, and a recap dissolve is drawn at the
-start of the scene it opens, from the last frame of the one before. That is what
-lets scenes render in parallel, be cached one by one, and be joined without
+Each scene renders to its own segment, and a recap transition is drawn at the
+start of the scene it opens, from both pictures, which both go on moving. That is
+what lets scenes render in parallel, be cached one by one, and be joined without
 encoding a picture twice. The narrations become one continuous track, so the
 sound does not drift from the picture over a long film.
 
@@ -549,13 +552,13 @@ scripts; the app updating itself on both systems; and, on macOS, the
 
 | | |
 |---|---|
-| Rust | **~89,500 lines** across 6 crates and the Tauri app |
+| Rust | **~96,500 lines** across 6 crates and the Tauri app |
 | UI | ~6,300 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1221 `#[test]` functions** and 27 integration suites |
+| Tests | **1295 `#[test]` functions** and 27 integration suites |
 
 | Document | |
 |---|---|
-| [`decisions.md`](decisions.md) | 220 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 221 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones and their exit gates. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks, with commands to reproduce them. |
 | [`PROCESS.md`](PROCESS.md) | How changes are made and proven. |
