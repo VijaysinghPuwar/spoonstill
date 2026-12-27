@@ -29,7 +29,8 @@ command-line tool, `still`. Both run the same engine.
   offline), or silence. Mix them in one film.
 - **Camera**: classic Ken Burns, or a recap camera that films each picture as a
   scene: from a face to what they are thinking, from one person to another, out
-  to the whole room, with depth.
+  to the whole room, with depth. A page of comic panels is read panel by panel,
+  and a small picture set into a corner of a drawing is gone into.
 - **Subtitles**: 22 styles, 9 of them timed word by word, and an optional
   `.srt`.
 - **Output**: H.264 and AAC in MP4, at 16:9, 9:16 or 1:1, from 720p to 4K.
@@ -280,8 +281,35 @@ scenes and why, and `--transitions off` makes every cut a plain one.
 With the Kokoro install it also reads the pictures: it finds the people and
 their thought bubbles, and a depth model lets near and far parts slide against
 each other (`--living off` turns that off). Speech balloons, signs and status
-windows are found without it. In a wide film a tall picture is shown whole. One
-that is a strip of panels may be read down, top to bottom, the way a webtoon is.
+windows are found without it. In a wide film a tall picture is shown whole.
+
+### Comic pages
+
+A picture that is a page of panels is told panel by panel. The camera is at the
+next one as its words begin, the panel being told is lit and the others go dim,
+and it cuts to the next row instead of sliding across the page. A line too short
+for every panel gets the rows, or the whole page. Faces, balloons and pictures
+laid over a panel are not cut off, and the gaps between panels stay out of the
+captions' way.
+
+A drawing with one smaller picture in a corner of it, such as a hand, a face or
+the thing being talked about, is shown whole first. Then the camera goes into the
+small picture where the line pauses, and after a long line comes out again.
+
+Say what your pictures are with `--artwork`, with `artwork:` in `project.yaml`, or
+under Output in the window:
+
+| `--artwork` | For | What it does |
+|---|---|---|
+| `auto` (default) | a mix, or when in doubt | pages it is certain of are read left to right; every other picture is one scene |
+| `landscape` | illustrations, photos | every picture is one scene, and nothing in a corner is gone into |
+| `manhwa` | manhwa, webtoons, western comics | pages are read left to right, also where the gap between two panels is hard to see |
+| `manga` | Japanese manga | the same, read right to left |
+
+Nothing in a picture says which way a page is read, so `auto` never guesses
+right to left: say `manga` for manga. The log lists the panels of every page and
+the second the camera is at each one. When two panels say the same thing in one
+breath, it cannot know which words belong to which.
 
 ## Size and shape
 
@@ -304,7 +332,9 @@ the maximum.
 A picture within 2% of the frame's shape fills it. Any other picture, such as a
 tall manga panel in a 16:9 film, is shown whole on a blurred, darker copy of
 itself. `--fit crop` fills the frame with those too, and cuts off what does not
-fit. If your pictures are smaller than the frame, `validate` and `render` say
+fit; under `--camera recap`, what stays is the part with the people in it. A
+comic page needs `blur`, which is the default: cropped, it can lose a panel. If
+your pictures are smaller than the frame, `validate` and `render` say
 so and suggest a `--short-edge` that avoids upscaling.
 
 ## Speed and caching
@@ -371,6 +401,7 @@ Every command takes `--help`.
 | `--subtitle-position top\|bottom` | Which edge they sit on. |
 | `--srt` · `--no-srt` | Write a `.srt` beside the film, or not. |
 | `--camera classic\|recap` | Camera. |
+| `--artwork auto\|landscape\|manhwa\|manga` | What the pictures are, under `recap`: [comic pages](#comic-pages) are shown panel by panel. |
 | `--living on\|off` · `--transitions on\|off` | Depth parallax, and cuts that are more than a cut, under `recap`. |
 | `--aspect RATIO` | `16:9`, `9:16`, `1:1`, or a name such as `shorts`. |
 | `--resolution SIZE` · `--short-edge PIXELS` | Output size, one or the other. |
@@ -394,6 +425,7 @@ resolution: 1080p       # 720p · 1080p · 1440p · 2160p  (or short_edge: 1080)
 fps: 30
 fit: blur               # or crop: how a picture of another shape is shown
 camera: classic         # or recap
+artwork: auto           # under recap: auto · landscape · manhwa · manga
 # manifest: shots.csv   # a scene list under another name; scenes.csv is found without this
 motion_seed: v2         # v2 ties each move to its picture, so reordering re-encodes nothing
 
@@ -542,23 +574,23 @@ make demo       # rebuild the animation at the top of this page
 ```
 
 `make gates` renders real media and checks properties of the result.
-It runs 41 checks and prints pass or fail for each. Before pushing a change,
+It runs 42 checks and prints pass or fail for each. Before pushing a change,
 run `make lint && make test && make gates`.
 
 CI runs on every push to `master` and on pull requests: a dependency audit;
 format, clippy and the full test suite on macOS and on Windows; both install
 scripts; the app updating itself on both systems; and, on macOS, the
-41 `make gates` checks.
+42 `make gates` checks.
 
 | | |
 |---|---|
-| Rust | **~96,500 lines** across 6 crates and the Tauri app |
-| UI | ~6,300 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1295 `#[test]` functions** and 27 integration suites |
+| Rust | **~101,200 lines** across 6 crates and the Tauri app |
+| UI | ~6,400 lines of hand-written HTML, CSS and JS; no framework, no build step |
+| Tests | **1347 `#[test]` functions** and 28 integration suites |
 
 | Document | |
 |---|---|
-| [`decisions.md`](decisions.md) | 221 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 223 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones and their exit gates. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks, with commands to reproduce them. |
 | [`PROCESS.md`](PROCESS.md) | How changes are made and proven. |

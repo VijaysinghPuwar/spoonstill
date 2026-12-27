@@ -1623,6 +1623,37 @@ fn whatever_offers_the_recap_camera_says_what_it_does_now() {
     assert!(read("index.html").contains("id=\"out-transitions\""));
 }
 
+/// D-255. Everything a project's pictures can be is offered by name in the
+/// window's menu, in `still render --help` and in the README, and the page asks
+/// for the list and draws it.
+#[test]
+fn every_kind_of_picture_is_offered_everywhere() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let of = |path: &str| {
+        std::fs::read_to_string(root.join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .replace("\r\n", "\n")
+    };
+    let page = read("app.js");
+    let (_, menu) = page
+        .split_once("const ARTWORK = {")
+        .expect("the menu's names");
+    let menu = &menu[..menu.find("};").expect("its end")];
+    let help = of("crates/spoonstill-cli/src/main.rs");
+    let (help, _) = help
+        .split_once("artwork: Option<Artwork>")
+        .expect("--artwork");
+    let help = &help[help.rfind("/// What the pictures are").expect("its help")..];
+    let readme = of("README.md");
+    let (_, readme) = readme.split_once("\n### Comic pages\n").expect("a chapter");
+    for artwork in spoonstill_core::Artwork::ALL {
+        let name = artwork.as_str();
+        assert!(menu.contains(&format!("\n  {name}: ")), "the menu: {name}");
+        assert!(help.contains(&format!("`{name}`")), "--help: {name}");
+        assert!(readme.contains(&format!("| `{name}`")), "README.md: {name}");
+    }
+}
+
 #[test]
 fn the_subtitle_preview_canvas_is_not_pinned_to_landscape_in_css() {
     let css = css_code_only(&read("styles.css"));
@@ -1738,6 +1769,36 @@ fn no_mac_only_words_reach_a_windows_window() {
         assert!(
             line.contains("ON_MAC"),
             "a ⌘ shortcut is shown on every platform: {line}"
+        );
+    }
+}
+
+/// D-255. A menu on the Output screen says a whole sentence, so none of them is
+/// held to the 260 points a menu has everywhere else. The rule names each one,
+/// and the first menu that was added to the page without being added to it was
+/// cut off in the middle of a word.
+#[test]
+fn every_menu_on_the_output_screen_has_room_for_what_it_says() {
+    let css = css_code_only(&read("styles.css"));
+    let wide = css
+        .split('}')
+        .filter_map(|rule| rule.split_once('{'))
+        .find(|(who, what)| who.contains("#out-camera") && what.contains("max-width: 100%"))
+        .map(|(who, _)| who.split(',').map(str::trim).collect::<Vec<_>>())
+        .expect("the rule that gives the Output menus their width");
+
+    let page = read("index.html");
+    let menus: Vec<&str> = page
+        .split("<select id=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|id| id.starts_with("out-"))
+        .collect();
+    assert!(menus.len() >= 5, "only found {menus:?}");
+    for id in menus {
+        assert!(
+            wide.contains(&format!("#{id}").as_str()),
+            "#{id} is held to 260 points and cuts its own words: {wide:?}"
         );
     }
 }

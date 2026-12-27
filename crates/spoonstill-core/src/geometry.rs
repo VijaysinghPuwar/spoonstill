@@ -527,7 +527,13 @@ pub struct SourceGeometry {
     sar_num: u32,
     sar_den: u32,
     turned: bool,
+    /// Which part of it a film that crops keeps (D-255): how much of what is cut
+    /// off comes off the left and off the top, in thousandths.
+    kept: (u16, u16),
 }
+
+/// The middle of it, which is what every film kept before D-255.
+const MIDDLE: (u16, u16) = (500, 500);
 
 impl SourceGeometry {
     /// Build source geometry from probed values.
@@ -556,6 +562,7 @@ impl SourceGeometry {
             sar_num,
             sar_den,
             turned: false,
+            kept: MIDDLE,
         })
     }
 
@@ -569,7 +576,43 @@ impl SourceGeometry {
             sar_num: self.sar_den,
             sar_den: self.sar_num,
             turned: !self.turned,
+            kept: MIDDLE,
         }
+    }
+
+    /// The same picture with another part of it kept where a film crops: how
+    /// much of what is cut off comes off the left and off the top, from none (0)
+    /// to all of it (1).
+    #[must_use]
+    pub fn kept_at(self, (left, top): (f64, f64)) -> Self {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let thousandths = |share: f64| (share.clamp(0.0, 1.0) * 1000.0).round() as u16;
+        Self {
+            kept: (thousandths(left), thousandths(top)),
+            ..self
+        }
+    }
+
+    /// Which part a film that crops keeps: how much of what is cut off comes off
+    /// the left and off the top, in thousandths. `(500, 500)` is the middle.
+    #[must_use]
+    pub const fn kept(&self) -> (u16, u16) {
+        self.kept
+    }
+
+    /// Whether that is something other than the middle, as shares.
+    #[must_use]
+    pub fn off_the_middle(&self) -> Option<(f64, f64)> {
+        let share = |thousandths: u16| f64::from(thousandths) / 1000.0;
+        (self.kept != MIDDLE).then(|| (share(self.kept.0), share(self.kept.1)))
+    }
+
+    /// How much of this picture's width and height is on `out`'s frame in a film
+    /// that crops. One of the two is always 1.
+    #[must_use]
+    pub fn shares_kept(&self, out: &OutputSpec) -> (f64, f64) {
+        let shape = self.shape_on(out);
+        ((1.0 / shape).min(1.0), shape.min(1.0))
     }
 
     /// Whether the file holds this still on its side. Everything saved about
@@ -657,9 +700,11 @@ impl SourceGeometry {
             return panel.on_canvas((x, y));
         }
         let shape = self.shape_on(out);
+        let (wide, high) = (shape.max(1.0), (1.0 / shape).max(1.0));
+        let (left, top) = self.off_the_middle().unwrap_or((0.5, 0.5));
         (
-            0.5 + (x - 0.5) * shape.max(1.0),
-            0.5 + (y - 0.5) * (1.0 / shape).max(1.0),
+            0.5 + (x - 0.5) * wide + (wide - 1.0) * (0.5 - left),
+            0.5 + (y - 0.5) * high + (high - 1.0) * (0.5 - top),
         )
     }
 

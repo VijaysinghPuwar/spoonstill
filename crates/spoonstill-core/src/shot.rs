@@ -15,12 +15,13 @@
 //!
 //! Which shot a scene gets is [`crate::direct`]'s to say. Pure.
 
-use crate::phrase::inside_a_number;
+use crate::phrase::{Script, inside_a_number, run_together};
 use crate::window::Window;
 use crate::{chapter, language};
 
-/// The most places one shot goes to.
-pub const MOST_KEYS: usize = 8;
+/// The most places one shot goes to: twice each panel of a page (D-255), and all
+/// of it.
+pub const MOST_KEYS: usize = 16;
 
 /// The share of a line that may come before it turns, for the camera to wait
 /// for the turn: enough to have looked, and not so much that going closer is
@@ -36,6 +37,10 @@ const LAST_LEG: f64 = 1.3;
 /// How much faster than it was planned a shot is made at the most, when its
 /// line turns out to be shorter.
 const QUICKER: f64 = 1.4;
+
+/// How long a page takes to go from one of its panels being lit to the next, in
+/// seconds (D-255).
+const LIT: f64 = 0.45;
 
 /// In how many steps a change of pace is worked out.
 const SOFT_STEPS: u32 = 16;
@@ -94,6 +99,10 @@ pub enum ShotKind {
     Steady,
     /// Down a tall strip of panels, close enough to read it (D-246).
     Scroll,
+    /// From panel to panel of a page ([`crate::tour`], D-255).
+    Page,
+    /// Into the smaller picture laid over a drawing ([`crate::inset`], D-256).
+    Inset,
 }
 
 impl ShotKind {
@@ -119,6 +128,8 @@ impl ShotKind {
             ShotKind::Context => "context",
             ShotKind::Steady => "steady",
             ShotKind::Scroll => "scroll",
+            ShotKind::Page => "page",
+            ShotKind::Inset => "inset",
         }
     }
 }
@@ -134,6 +145,17 @@ pub struct Travel {
     pub z: f64,
 }
 
+/// Which part of a page is being told at some moment: from one to another, or
+/// the same one twice. 0 is all of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Light {
+    /// The one that was, and the one that is.
+    pub from: usize,
+    pub to: usize,
+    /// How much of the way it is from the one to the other, 0 to 1.
+    pub share: f64,
+}
+
 /// A whole shot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shot {
@@ -147,6 +169,10 @@ pub struct Shot {
     soft: f64,
     /// The middle of whom, or what, it is about, on the canvas.
     subject: (f64, f64),
+    /// Into how many parts it takes a page, and which of them it is on at every
+    /// place, counted from 1, or 0 for all of it (D-255).
+    parts: u8,
+    looks: [u8; MOST_KEYS],
 }
 
 impl Shot {
@@ -177,6 +203,8 @@ impl Shot {
             count,
             soft: 0.0,
             subject: (end.at.x, end.at.y),
+            parts: 0,
+            looks: [0; MOST_KEYS],
         };
         // A long last leg is passed through on the way to its end, and so is
         // the only one of a shot that is a single move.
@@ -203,6 +231,45 @@ impl Shot {
     pub fn of(mut self, subject: (f64, f64)) -> Shot {
         self.subject = subject;
         self
+    }
+
+    /// The same shot, over a page in so many parts: which of them it is on at
+    /// every place that it was made from, counted from 1, or 0 for all of it.
+    #[must_use]
+    pub fn through(mut self, parts: usize, looks: &[usize]) -> Shot {
+        #[allow(clippy::cast_possible_truncation)]
+        let look = |at: usize| looks.get(at).or(looks.last()).map_or(0, |look| *look as u8);
+        self.parts = u8::try_from(parts).unwrap_or(0);
+        self.looks = std::array::from_fn(look);
+        self
+    }
+
+    /// Into how many parts it takes a page: 0 for a picture that is one drawing.
+    #[must_use]
+    pub const fn parts(&self) -> usize {
+        self.parts as usize
+    }
+
+    /// Which part of the page is being told, `seconds` from the first frame.
+    /// The next one is lit on the way to it, by when the camera is there, and at
+    /// once on a cut.
+    #[must_use]
+    pub fn light(&self, seconds: f64) -> Light {
+        let keys = self.keys();
+        let now = keys.iter().rposition(|key| key.t <= seconds).unwrap_or(0);
+        let look = |at: usize| usize::from(self.looks[at]);
+        let (from, to) = (look(now), look((now + 1).min(self.count - 1)));
+        let share = if from == to {
+            1.0
+        } else {
+            let way = keys[now + 1].t - keys[now].t;
+            let lit = LIT.min(way);
+            // Three quarters of the way along what is left of it.
+            let from = keys[now].t + 0.75 * (way - lit);
+            let share = ((seconds - from) / lit).clamp(0.0, 1.0);
+            share * share * (3.0 - 2.0 * share)
+        };
+        Light { from, to, share }
     }
 
     /// The middle of whom, or what, it is about, on the canvas.
@@ -257,12 +324,21 @@ impl Shot {
     /// as fast as it was going to; what comes before is stretched or squeezed
     /// into the rest. A line too short for that, by more than [`QUICKER`],
     /// leaves the beginning out: the shot is on its way when the scene begins.
+    /// But never the first panel of a page: all of them are told (D-255), so
+    /// that goes through every one of them, quicker.
     #[must_use]
     pub fn lasting(self, seconds: f64) -> Shot {
         let seconds = seconds.max(0.1);
+        if self.parts > 0 && self.last_leg() > 0.4 * seconds {
+            let mut shot = self;
+            for key in &mut shot.keys[..shot.count] {
+                key.t *= seconds / self.seconds();
+            }
+            return shot;
+        }
         let before = |shot: &Shot| shot.seconds() - shot.last_leg();
         let left = seconds - self.last_leg();
-        let mut shot = if QUICKER * left < before(&self) {
+        let mut shot = if self.parts == 0 && QUICKER * left < before(&self) {
             // Under the last leg, that is all there is, and not all of it.
             let some = if left > 0.0 { QUICKER * left } else { left };
             self.after(before(&self) - some)
@@ -289,6 +365,7 @@ impl Shot {
         // Its first place is one of those that are gone, and its last is not.
         let gone = gone.clamp(1, self.count - 1);
         self.keys.copy_within(gone - 1..self.count, 0);
+        self.looks.copy_within(gone - 1..self.count, 0);
         self.count -= gone - 1;
         for key in &mut self.keys[..self.count] {
             key.t = (key.t - from).max(0.0);
@@ -359,8 +436,14 @@ impl Shot {
             .map(|k| format!("{:.3}/{:.4}/{:.4}/{:.4}", k.t, k.at.w, k.at.x, k.at.y))
             .collect();
         let (x, y) = self.subject;
+        let looks: String = if self.parts == 0 {
+            String::new()
+        } else {
+            let looks = self.looks[..self.count].iter().map(u8::to_string);
+            format!(":{}/{}", self.parts, looks.collect::<Vec<_>>().join("-"))
+        };
         format!(
-            "{}:{}:{:.3}:{x:.4}/{y:.4}",
+            "{}:{}:{:.3}:{x:.4}/{y:.4}{looks}",
             self.kind.as_str(),
             keys.join(","),
             self.soft
@@ -426,15 +509,21 @@ fn said(line: &str) -> (Vec<Piece>, f64) {
         _ => 18.5,
     };
     let (mut texts, mut spaced) = (Vec::new(), Vec::new());
-    for mut word in line.split_whitespace() {
-        while let Some(at) = parted(word) {
-            let (one, rest) = word.split_at(at);
-            texts.push(one);
+    let mut quoting = false;
+    for token in line.split_whitespace() {
+        for mut word in run_together(token, &mut quoting) {
+            while let Some(at) = parted(word) {
+                let (one, rest) = word.split_at(at);
+                texts.push(one);
+                spaced.push(false);
+                word = rest;
+            }
+            texts.push(word);
             spaced.push(false);
-            word = rest;
         }
-        texts.push(word);
-        spaced.push(true);
+        if let Some(last) = spaced.last_mut() {
+            *last = true;
+        }
     }
     let says = |text: &&str| text.contains(char::is_alphanumeric);
     let first = texts.iter().position(says).unwrap_or(usize::MAX);
@@ -549,6 +638,34 @@ pub fn turn(narration: &str) -> Option<f64> {
         Some(if word { piece.pause() } else { piece.begins } / seconds)
     };
     (turns.into_iter().filter_map(when)).find(|share| TURN.contains(share))
+}
+
+/// Everywhere a line could be parted between two of its words, as a share of its
+/// length, and what that costs: nothing at the end of a sentence, a little where
+/// a phrase ends, and more inside one ([`crate::phrase`]).
+///
+/// Two sentences typed without a space between them are two sentences here.
+#[must_use]
+pub fn partings(narration: &str) -> Vec<(f64, f64)> {
+    let script = Script::new(narration);
+    let (pieces, seconds) = said(script.text());
+    let mut parted: Vec<(f64, f64)> = (script.costs().iter().enumerate())
+        .filter_map(|(word, cost)| {
+            let ends = script.ends(word);
+            let piece = &pieces[pieces.partition_point(|p| p.from < ends).checked_sub(1)?];
+            Some((piece.pause() / seconds, *cost))
+        })
+        .collect();
+    // The line ends with its last word, and is not parted there.
+    parted.pop();
+    parted.dedup_by(|b, a| {
+        let same = (b.0 - a.0).abs() < 1e-9;
+        if same {
+            a.1 = a.1.min(b.1);
+        }
+        same
+    });
+    parted
 }
 
 /// Where a line pauses, as shares of its length: the ends of its sentences, and
@@ -787,6 +904,36 @@ mod tests {
         assert_eq!(pauses("वह रुका। फिर चला।"), [9.0]);
     }
 
+    /// Two sentences with no space between them, as text pasted from a page has
+    /// them, are paused between all the same, and a full stop inside a word is
+    /// no pause.
+    #[test]
+    fn a_missing_space_does_not_hide_a_pause() {
+        let apart = pauses("He looked up. And there it was.");
+        assert_eq!(pauses("He looked up.And there it was."), apart);
+        assert_eq!(pauses("\"He looked up.\"And there it was.").len(), 1);
+        assert_eq!(pauses("\"He looked up?\"\"There it was.\"").len(), 1);
+        assert!(pauses("The file e.g.Notes was empty").is_empty());
+        assert!(pauses("It was version 2.5 of the map").is_empty());
+    }
+
+    /// The cheapest place to part a line is between its sentences, then at a
+    /// comma, and then before the *and*; and never after its last word.
+    #[test]
+    fn a_line_can_be_parted_at_any_word_for_a_price() {
+        let line = "He looked up, and the lamp went out and fell. It was dark.";
+        let partings = partings(line);
+        assert_eq!(partings.len(), line.split_whitespace().count() - 1);
+        assert!(partings.windows(2).all(|two| two[0].0 < two[1].0));
+        assert!(partings.iter().all(|(at, _)| (0.0..1.0).contains(at)));
+        let after = |word: usize| partings[word].1;
+        assert_eq!(after(9), 0.0, "fell.");
+        assert!(after(9) < after(2) && after(2) < after(7) && after(7) < after(4));
+        assert!((partings[9].0 - breaks(line)[0]).abs() < 1e-9);
+        assert!(super::partings("").is_empty());
+        assert!(super::partings("No.").is_empty());
+    }
+
     /// What somebody says ends as a sentence does, whatever closes it, and a
     /// title ends nothing.
     #[test]
@@ -840,5 +987,95 @@ mod tests {
         for nothing in [None, Some("  "), Some("\u{2014} \u{2026} !")] {
             assert!((estimated_seconds(nothing) - 4.0).abs() < 1e-12);
         }
+    }
+
+    /// Two panels, and the page first.
+    fn a_page() -> Shot {
+        let on = |t, w, x, y| Key {
+            t,
+            at: Window { w, x, y },
+        };
+        let keys = [
+            on(0.0, 1.0, 0.5, 0.5),
+            on(1.0, 0.99, 0.5, 0.5),
+            on(1.8, 0.6, 0.35, 0.5),
+            on(3.5, 0.59, 0.35, 0.5),
+            on(4.4, 0.6, 0.65, 0.5),
+            on(6.0, 0.59, 0.65, 0.5),
+        ];
+        Shot::new(ShotKind::Page, &keys, 0.55).through(2, &[0, 0, 1, 1, 2, 2])
+    }
+
+    /// All of it, then the first panel, then the second: the light gets there
+    /// with the camera, takes less than half a second, and is out of nothing it
+    /// is not on its way from.
+    #[test]
+    fn the_light_gets_there_with_the_camera() {
+        let page = a_page();
+        let light = |t: f64| {
+            let Light { from, to, share } = page.light(t);
+            (from, to, (share * 100.0).round() / 100.0)
+        };
+        assert_eq!(light(0.5), (0, 0, 1.0));
+        assert_eq!((light(1.02).0, light(1.02).1), (0, 1));
+        assert_eq!(light(1.2).2, 0.0);
+        assert!(light(1.7).2 > 0.98);
+        assert_eq!(light(1.8), (1, 1, 1.0));
+        assert_eq!(light(3.8), (1, 2, 0.0));
+        assert_eq!(light(4.4), (2, 2, 1.0));
+        assert_eq!(light(6.0).1, 2);
+        assert_eq!(light(60.0).2, 1.0);
+        let mut last = page.light(0.0);
+        for t in (1..700).map(|t| f64::from(t) / 100.0) {
+            let now = page.light(t);
+            let on = |light: &Light| {
+                if light.share < 0.5 {
+                    light.from
+                } else {
+                    light.to
+                }
+            };
+            assert!(on(&now) >= on(&last), "{t}");
+            last = now;
+        }
+    }
+
+    /// A line said faster than it was planned for loses none of its panels, and
+    /// one said slower stays on the last.
+    #[test]
+    fn a_page_keeps_every_panel_however_long_the_line_is() {
+        for seconds in [2.5, 3.0, 4.0, 5.5, 6.0, 7.5, 12.0] {
+            let page = a_page().lasting(seconds);
+            assert!((page.seconds() - seconds).abs() < 1e-9);
+            let mut lit = [0.0; 3];
+            for t in 0..1000 {
+                lit[page.light(f64::from(t) / 1000.0 * seconds).to] += seconds / 1000.0;
+            }
+            let least = lit.iter().copied().fold(f64::MAX, f64::min);
+            assert!(least > 0.12 * seconds.min(6.0), "{seconds}: {lit:?}");
+        }
+    }
+
+    /// Which panel is lit when is part of what a page's shot is; and a shot of
+    /// one drawing says what it always has.
+    #[test]
+    fn a_page_is_told_apart_and_a_drawing_is_as_it_was() {
+        let page = a_page();
+        let plain = Shot::new(ShotKind::Page, page.keys(), 0.55);
+        // It comes to rest over a place of its own, which is on the last panel too.
+        assert_eq!(
+            page.descriptor(),
+            format!("{}:2/0-0-1-1-2-2-2", plain.descriptor())
+        );
+        let other = Shot::new(ShotKind::Page, page.keys(), 0.55).through(2, &[0, 0, 1, 1, 1, 2]);
+        assert_ne!(page.descriptor(), other.descriptor());
+        assert_eq!(
+            plain.light(3.0),
+            Light {
+                from: 0,
+                to: 0,
+                share: 1.0
+            }
+        );
     }
 }

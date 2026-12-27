@@ -609,6 +609,11 @@ fn still_on_canvas(
             "scale={width}:{height}:force_original_aspect_ratio=increase:out_range=tv{scaler},\
              crop={width}:{height}"
         ));
+        // Where it lies is said only when it is not the middle, which is what
+        // `crop` does when it is not told (D-255).
+        if let Some((left, top)) = source.off_the_middle() {
+            chain.push_str(&format!(":(iw-ow)*{left:.3}:(ih-oh)*{top:.3}"));
+        }
         return chain;
     };
 

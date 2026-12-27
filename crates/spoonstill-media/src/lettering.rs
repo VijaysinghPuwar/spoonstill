@@ -4,14 +4,15 @@
 //! FFmpeg makes the picture small and grey, turned the way it will be drawn;
 //! what is lettering and what is not is [`spoonstill_core::lettering`]'s to
 //! say, what is a balloon [`spoonstill_core::balloon`]'s, and what is a gutter
-//! [`spoonstill_core::gutter`]'s.
+//! [`spoonstill_core::gutter`]'s and [`spoonstill_core::panels`]'s.
 
 use std::path::Path;
 use std::time::Duration;
 
 use spoonstill_core::geometry::SourceGeometry;
 use spoonstill_core::lettering::{self, Area, Grey, LONG_EDGE, Row};
-use spoonstill_core::{balloon, gutter};
+use spoonstill_core::panels::Page;
+use spoonstill_core::{balloon, gutter, inset};
 
 use crate::command::FfmpegCommand;
 use crate::error::MediaError;
@@ -31,6 +32,13 @@ pub struct Seen {
     pub balloons: Vec<Area>,
     /// Whether it is panels one above another.
     pub stacked: bool,
+    /// Its panels, and whether that is sure without being told that it is a
+    /// page (D-255).
+    pub page: Page,
+    /// See [`Seen::page`].
+    pub sure: bool,
+    /// The smaller pictures laid over it.
+    pub insets: Vec<Area>,
 }
 
 /// Look at `image`, a still that measured `geometry`.
@@ -74,10 +82,14 @@ pub fn read(
         height,
         luma: &finished.stdout,
     };
+    let (page, sure) = Page::of(picture);
     Ok(Seen {
         rows: lettering::rows(picture),
         balloons: balloon::balloons(picture),
         stacked: gutter::runs_across(picture),
+        page,
+        sure,
+        insets: inset::insets(picture),
     })
 }
 

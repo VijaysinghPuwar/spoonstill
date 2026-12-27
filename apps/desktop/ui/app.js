@@ -108,6 +108,8 @@ let chosenFit = null;
 // (D-220). Null means "whatever `project.yaml` says", like everything above.
 let chosenProvider = null;
 let chosenCamera = null;
+// D-255: what the pictures are, for the Recap camera. Null is the project's own.
+let chosenArtwork = null;
 // D-225, D-226: living pictures (on unless turned off) and how fast the lines
 // are read (1 is the voice's own pace). Overrides for the next render.
 let chosenLiving = true;
@@ -116,6 +118,8 @@ let chosenSpeed = 1;
 let chosenTransitions = true;
 // The cameras, fetched once, for the Output screen's chooser.
 let cameras = null;
+// And what pictures can be, for the one beside it.
+let artworks = null;
 // The two lists the choosers are drawn from, fetched once. Every pixel
 // dimension in them was computed by Rust, because 4K portrait is 2160x3840 and
 // a page that worked that out itself would be a second OutputSpec (D-010).
@@ -2215,6 +2219,7 @@ function resetOutput() {
   chosenSize = null;
   chosenFit = null;
   chosenCamera = null;
+  chosenArtwork = null;
   drawFormats();
   drawRows();
   drawCamera();
@@ -2225,17 +2230,27 @@ function resetOutput() {
 // ------------------------------------------------------ camera (D-220)
 
 async function loadCameras() {
-  if (cameras) return;
+  if (cameras && artworks) return;
   try {
     cameras = await invoke("cameras");
+    artworks = await invoke("artworks");
   } catch (error) {
     note(String(error), true);
   }
 }
 
+// What each kind of picture is called in the menu. "Auto" alone says nothing
+// until it has been chosen and its sentence appears below.
+const ARTWORK = {
+  auto: "Automatic — comic pages and other pictures, told apart",
+  landscape: "Illustrations or photos — each one is one scene",
+  manhwa: "Manhwa or webtoon pages — read left to right",
+  manga: "Manga pages — read right to left",
+};
+
 // The project's own camera, or this run's, and what it does in a sentence.
 function drawCamera() {
-  if (!cameras || !project) return;
+  if (!cameras || !artworks || !project) return;
   const select = el("out-camera");
   select.innerHTML = "";
   for (const choice of cameras) {
@@ -2253,12 +2268,37 @@ function drawCamera() {
   select.value = current;
   el("out-camera-note").textContent =
     cameras.find((choice) => choice.id === current)?.description ?? "";
+  // Only the Recap camera goes from panel to panel (D-255).
+  el("out-artwork-row").hidden = current !== "recap";
+  const pictures = el("out-artwork");
+  pictures.innerHTML = "";
+  for (const choice of artworks) {
+    const option = document.createElement("option");
+    option.value = choice.id;
+    const what = ARTWORK[choice.id] ?? choice.id;
+    option.textContent = choice.id === project.artwork ? `${what} (the project's own)` : what;
+    pictures.appendChild(option);
+  }
+  pictures.value = effectiveArtwork();
+  el("out-artwork-note").textContent =
+    artworks.find((choice) => choice.id === effectiveArtwork())?.description ?? "";
   // Living pictures belong to the Recap camera (D-225).
   el("out-living-row").hidden = current !== "recap";
   el("out-living").checked = chosenLiving;
   // And so do transitions (D-254).
   el("out-transitions-row").hidden = current !== "recap";
   el("out-transitions").checked = chosenTransitions;
+}
+
+function effectiveArtwork() {
+  return chosenArtwork ?? project.artwork;
+}
+
+function chooseArtwork() {
+  if (!project) return;
+  chosenArtwork = el("out-artwork").value;
+  drawCamera();
+  rememberChoices();
 }
 
 function chooseCamera() {
@@ -2421,8 +2461,11 @@ function lookText() {
   if (!project) return "\u2014";
   // Short enough for the rail: the look's own name says it is subtitles.
   const subtitles = subtitlesOn() ? effectiveTheme() : "no subtitles";
-  const camera = (chosenCamera ?? project.camera) === "recap" ? "Recap camera" : "Classic camera";
-  return `${subtitles} \u00b7 ${camera}`;
+  const recap = (chosenCamera ?? project.camera) === "recap";
+  // Which way pages are read is said wherever it was chosen: it is the one
+  // answer that makes a film wrong rather than plain (D-255).
+  const kind = recap && effectiveArtwork() !== "auto" ? ` \u00b7 ${effectiveArtwork()}` : "";
+  return `${subtitles} \u00b7 ${recap ? "Recap camera" : "Classic camera"}${kind}`;
 }
 
 function drawLook() {
@@ -2450,7 +2493,8 @@ function rememberChoices() {
       "choices:" + project.root,
       JSON.stringify({
         chosenVoice, outDir, outName, chosenSubtitles, chosenTheme,
-        chosenAspect, chosenSize, chosenFit, chosenProvider, chosenCamera, chosenLiving,
+        chosenAspect, chosenSize, chosenFit, chosenProvider, chosenCamera, chosenArtwork,
+        chosenLiving,
         chosenTransitions, chosenSpeed,
         subtitlePosition: el("subs-position").value,
         subtitleFile: el("subs-file").value === "srt",
@@ -2463,6 +2507,7 @@ function restoreChoices() {
   chosenVoice = null;
   chosenProvider = null;
   chosenCamera = null;
+  chosenArtwork = null;
   chosenLiving = true;
   chosenTransitions = true;
   chosenSpeed = 1;
@@ -2498,6 +2543,9 @@ function restoreChoices() {
     // D-226. A project that never chose opens on the Recap camera — the
     // reference's look — rather than the plain one it was made under.
     else if (project.camera !== "recap") chosenCamera = "recap";
+    if (typeof saved.chosenArtwork === "string" && saved.chosenArtwork in ARTWORK) {
+      chosenArtwork = saved.chosenArtwork;
+    }
     if (typeof saved.chosenLiving === "boolean") chosenLiving = saved.chosenLiving;
     if (typeof saved.chosenTransitions === "boolean") chosenTransitions = saved.chosenTransitions;
     if (typeof saved.chosenSpeed === "number" && saved.chosenSpeed >= 0.5 && saved.chosenSpeed <= 2) {
@@ -2794,6 +2842,8 @@ async function render() {
         // D-220, the same override rule: null is "what project.yaml says".
         provider: chosenProvider,
         camera: chosenCamera,
+        // D-255, and again: null is "what project.yaml says".
+        artwork: chosenArtwork,
         // D-225, D-226, D-254.
         living: chosenLiving,
         transitions: chosenTransitions,
@@ -3806,6 +3856,7 @@ el("out-aspect").addEventListener("change", chooseFormat);
 el("out-size").addEventListener("change", chooseFormat);
 el("out-fit").addEventListener("change", chooseFormat);
 el("out-camera").addEventListener("change", chooseCamera);
+el("out-artwork").addEventListener("change", chooseArtwork);
 
 // One step to the next, in the rail's order: the screens are a sequence as
 // well as a set (D-220), and the last thing on each says where to go next.

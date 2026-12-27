@@ -13620,3 +13620,199 @@ scene of one to three frames beside others drawn by x264 still stops the join,
 as it did in 0.1.39: their time stamps overlap, though every frame is there. No
 measurement says that a film cut like this holds its viewers longer; it is what
 the author asked for, and what their own guide says.
+
+### D-255 — A comic page is told panel by panel · Accepted
+
+**Asked 2026-12-27**: films from wide pictures, from manhwa and manga pages, and
+from both together, each directed the way an editor who knows that kind of picture
+would do it.
+
+**Measured first.** All 756 pictures of one long story were looked
+at and written down before there was a finder: 645 are one drawing, 111 are a page,
+nearly all of two or three panels. 0.1.40 knew only that there was a level gutter
+somewhere, and only in a narrow picture. On a page it went to one face, or to the
+middle, which is a gutter, and a line about three people showed one of them.
+
+**The panels** (`core::panels`). A page is cut by straight lines, each from one
+side of what it cuts to the other: rows, columns, a slant, and again inside what is
+left. The lines are looked for and not the boxes, because windows, signs and status
+screens are boxes too. A line is a gutter when it is one shade and one thickness
+all the way and has another drawing on its other side; a dark one has to be without
+a break, because every door and shelf is a dark line. What is not sure is one
+picture, as before. It works on the grey picture that is read for lettering anyway,
+in sums, products and square roots, so it is the same on every machine and needs no
+kit.
+
+Tuned on 286 of the pictures and then run once on the other 470:
+
+| | one drawing, left whole | a page, cut exactly right |
+|---|---|---|
+| tuned on | 263 of 263 | 22 of 23 |
+| not seen before | 382 of 382 | 82 of 88 |
+| not seen before, after more work | 382 of 382 | 86 of 88 |
+
+The last row is no longer unseen. One label was wrong and the finder right: two
+panels with a hairline between them. A page that is missed is filmed as one picture.
+
+**The way through a page** (`core::tour`). From one panel to the next in the order
+they are read, each shown whole, or closer when nobody's head and nothing written
+is cut by that.
+
+- **It is there as the next thing is said**, near where the panel before has had
+  its share of the line; a panel with a lot to read has a larger share. (It set off
+  then, until D-256.)
+  Which words name which panel nobody knows. On 65 of the pages the line goes
+  through them in their order, and it was worked out by hand where: on the 44 of
+  those that nothing was tuned on, the panel that is told is lit 86% of the time.
+  On the other 46 the line names them in another order or all at once, and no
+  timing would be right.
+- **It slides along a row and down a column, and cuts to the next row.** A slide
+  from corner to corner passes over panels that are not next.
+- **A line too short for every panel** gets the rows, or the page. A page is told by
+  its panels when there are 1.1 seconds for each; in the finished films the shortest
+  had 0.9.
+- **The voice decides.** The way is planned from an estimate; when the real length
+  is there, every panel keeps its place in it and none is dropped.
+- It may begin with the whole page. It does not end with it, though a published
+  system does (Cao et al., TMM 2016): here that takes the light off the last panel
+  while it is told.
+
+**The panel being told is lit** (`media::light`), and the others are at 45%, along
+their own edges. The blurred copy beside a page stays as dark all the time: there
+are faces in it. No depth in a page, and none across the edge of a picture that is
+laid over a drawing (`core::inset`): a gutter that bends is seen at once.
+
+**What the pictures are is asked** (`artwork: auto | landscape | manhwa | manga`,
+`--artwork`, and under the camera in the window). `auto` looks at every picture and
+takes a page for one only where there is no doubt. `manhwa` and `manga` say that
+they are pages, which lets a fainter gutter count, and which way they are read:
+nothing in a picture says that, so it is never guessed. `landscape` shows every
+picture as one scene. Only the Recap camera; it is not the shape of the film, which
+is `aspect`.
+
+**Captions keep off writing and then off faces.** 0.1.40 moved them away from a sign
+wherever that put them, which could be a face. Where they go is now worked out along
+the whole shot: clear of what is written first, then where they cover least of
+anybody's face, and never away from a face alone, because a caption that jumps for a
+chin is worse than one on it. No gutter
+goes through them while a panel is told, and what is written in that panel is not
+under them. With `episode` and `follow` some scenes are captioned elsewhere than
+before, with either camera.
+
+**Glued sentences.** 43 of the scripts have *"he said.Then"*. The voice and the
+captions were right about them already; the camera took such a pair for one
+sentence, and does not now. A quotation that ends on a dash keeps its closing mark.
+
+**On whole films**, all four made from nothing with the Kokoro voice, at 1080p, by
+0.1.40 and by this:
+
+| | 6 wide | 6 mixed | 184 of the story | the other 572 |
+|---|---|---|---|---|
+| length | 0:29 | 0:33 | 15:05 | 47:32 |
+| pages in it, as written down by hand | 0 | 1 | 28 | 83 |
+| told part by part, by 0.1.40 | 0 | 0 | 0 | 0 |
+| told part by part | 0 | 1 | 24 | 80 |
+| shown whole, for a short line | 0 | 0 | 2 | 1 |
+| filmed as one picture | 0 | 0 | 2 | 2 |
+| one drawing taken for a page | 0 | 0 | 0 | 0 |
+| made from nothing, seconds, before and now | 22, 20 | 21, 21 | 365, 364 | 1320, 1085 |
+| peak memory, MB, before and now | 2701, 3033 | 2885, 4119 | 4250, 4494 | 4583, 4613 |
+
+The times are of one run each on a machine that was doing other things, before
+D-256, and say only that it is not slower. A second run draws nothing and is the same film, byte
+for byte.
+
+Every page was looked at as a strip of frames, all 107 of them: none is told in
+the wrong order.
+
+**Found by a second pair of eyes**, each with a case that showed it, and fixed: a
+line that had time for three panels but not for the ways between them showed the
+whole page and not its rows; a panel at the edge of the frame had a faint dark line
+along that edge; and the log had the times that were planned, not the film's.
+
+**A film that crops keeps the people** (`core::keep`). With `fit: crop` the same was
+cut from both sides, and a picture as wide as an old television lost the top eighth
+of it, with the heads: 8 scenes of 48 in a test of wide pictures. Under Recap, where
+the kit saw somebody, the part that stays is the one with the heads in it, then the
+writing, and no further from the middle than that takes. Classic, and every film
+that does not crop, is drawn as it was, and keyed as it was.
+
+**Captions over writing did not get better on these films.** A text reader that is
+not ours, run on the pictures behind every caption of the two long ones, found
+writing under 20 of 1345 where 0.1.40 had 18 of 1349: labels and signs too small, or too
+odd, for the finder to see.
+
+**Checked by** `media/tests/page.rs` on decoded frames, by gate 4j, which renders
+one page the four ways, and by the window's own script.
+
+**Not done.** The order is always the page's, never the line's. A single large figure
+on a glowing ball is not found as writing, and a caption can lie on it. Lettering
+that is found where there is none lifts a caption for nothing. A page whose panels
+overlap, or have no gutter and no line between them, is one picture. Pages with
+more than twelve panels are one picture, and with more than six are told by rows.
+Real manga was not at hand: right to left was checked on made pages, and on these
+read from the other side. In a picture with writing at the top and at the foot a
+caption still lies on some of it. No model that finds panels was taken: the good ones
+may not be shipped, and four pages of 111 are all the others could add here.
+
+### D-256 — The camera is there as the words begin, and goes into a small picture laid over a drawing · Accepted
+
+**Asked 2026-12-27**, with a recap film as the example: how does that one move over
+its pictures?
+
+**Measured**, on twenty minutes of it, frame by frame: 319 shots of 3.7 seconds in
+the middle, nearly all plain cuts. 117 of them have a quick move inside, of 0.57
+seconds in the middle, and between those the picture creeps closer by about 1.5% a
+second. Two things it does were not done here.
+
+**It arrives on the word.** Its quick moves *end* 0.07 seconds before a new caption
+in the middle, and more than half of them end within 0.15 seconds of one; one in
+five begins that close to one. A camera that sets off when a phrase ends gets to the
+next panel while that is already being told. Ours did: on 50 panels of the pages
+that nothing was tuned on, whose first word was found by hand, it was there 0.56
+seconds after that word in the middle, and more than half a second late at 27.
+
+So the way to a panel is now over the last words of the one before (`Tour::meets`),
+and somewhat quicker. On the same 50 it is there 0.17 seconds *before* the word in
+the middle, and more than half a second late at 12. What is left is mostly not
+knowing which words name which panel: at 14 it is more than half a second early,
+where it was at 4. The light goes over on the way and is there with the camera, so
+the panel that is told is lit for as much of the time as before, 86%.
+
+**It goes into the small picture.** A comic shows a hand, a face or the thing that is
+being talked about in a small picture laid over the drawing. The example shows all
+of it, and half-way through the line goes into the small one. Here they were only
+kept from being cut (`core::inset`), and the line spoke of what nobody could make
+out. Of 28 lines over such pictures, 20 speak of it in their second half.
+
+Now a drawing with one of them is shown whole, and the camera is at the small one as
+the line goes on after a pause (`ShotKind::Inset`): all of it, up to 2.6 times as
+close, from a little further back when that keeps the face beside it whole. From
+seven seconds on it may come out again. It does not wear out as other shots do,
+because it is the picture's own, like a page.
+
+**Which one is gone to** is decided by where it is: the only one, in a corner, and
+between 0.18 and 0.6 of the picture both ways. Over the 756 pictures that has 21 of
+the 51 that have one, 10 of 24 in the half it was made on and 11 of 27 in the other,
+and four others: three signs and a calendar, which their lines are about. The rest
+are filmed as before. In the two long films 22 scenes got one, and all of them were
+looked at. Not in a line under three seconds, not when somebody outside it thinks or
+says something in the drawing, and not with `artwork: landscape`, or in a panel of a
+page.
+
+**Pictures that are one drawing did not change**: the film of six wide ones used
+every scene it had already drawn.
+
+**Not taken from it.** Its pictures creep closer all the time; ours by 0.7% to 1.2% a
+second, and less over something to read, which is as it was decided (D-254). It
+leaves the panels beside the told one as bright as that, and the blurred copy beside
+a picture too. It moves a second time in six shots of 319, so a second look at a
+drawing is not missing here.
+
+**Checked by** tests of where the camera is when a sentence begins, that a small
+picture is whole for as long as the camera is there, and of what it does not come
+before; and on the pictures.
+
+**Not done.** 30 of the 51 are not found, or not alone in a corner, or too small. When
+the line speaks of the small picture first, the camera is there late. In a corner at
+the foot a caption can lie on the edge of it.

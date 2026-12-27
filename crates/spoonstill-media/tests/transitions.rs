@@ -97,6 +97,7 @@ fn request(kind: Option<Transition>, seconds: f64, name: &str) -> (SceneRequest,
             geometry: SourceGeometry::new(1600, 900, 1, 1).expect("geometry"),
             shot: held(),
             living: None,
+            panels: Vec::new(),
         }),
     });
     (request, frames)
@@ -302,6 +303,7 @@ fn a_transition_begins_where_the_scene_before_stopped() {
                 geometry: SourceGeometry::new(1600, 900, 1, 1).expect("geometry"),
                 shot: push,
                 living: Some(living(&one_depth, &push)),
+                panels: Vec::new(),
             }),
         });
         let after = make(&next);

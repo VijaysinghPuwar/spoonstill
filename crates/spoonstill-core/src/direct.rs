@@ -39,6 +39,7 @@ use crate::hash::lot;
 use crate::lettering::{Area, SAID, Words};
 use crate::look::SceneEnergy;
 use crate::shot::{self, Key, Shot, ShotKind, Travel};
+use crate::tour::{self, Tour};
 use crate::window::Window;
 
 /// What the director knows of a scene before it is rendered. Places are shares
@@ -67,6 +68,14 @@ pub struct Scene<'a> {
     pub to_read: bool,
     /// Whether the picture is panels one above another ([`crate::gutter`]).
     pub stacked: bool,
+    /// Its panels, when it is a page of several, in the order they are read in;
+    /// and then the same page in fewer, larger parts (D-255).
+    pub page: Vec<Vec<Area>>,
+    /// The smaller pictures laid over it ([`crate::inset`]).
+    pub insets: Vec<Area>,
+    /// The one of them the camera goes into, and the closest that one can be
+    /// shown before it goes soft (D-256).
+    pub aside: Option<(Area, f64)>,
     /// Whether a blow lands on the cut into it ([`crate::accent`]).
     pub blow: bool,
     /// The closest the picture can be shown before it goes soft, as a zoom.
@@ -274,6 +283,10 @@ impl Shows {
 fn offered(scene: &Scene, after_a_blow: bool) -> Vec<Idea> {
     let mut all = Vec::new();
     for look in 0..LOOKS {
+        // A page is gone through one way, whoever is in it.
+        if look > 0 && !scene.page.is_empty() {
+            break;
+        }
         let Some(set) = Set::of(scene, look, after_a_blow) else {
             continue;
         };
@@ -332,6 +345,8 @@ const fn family(kind: ShotKind) -> u8 {
         ShotKind::Bubble => 5,
         ShotKind::CutIn | ShotKind::Close => 6,
         ShotKind::Speaker => 7,
+        ShotKind::Page => 8,
+        ShotKind::Inset => 9,
     }
 }
 
@@ -538,7 +553,9 @@ impl<'a> Set<'a> {
     /// side the shots around are on.
     fn of(scene: &'a Scene<'a>, look: usize, after_a_blow: bool) -> Option<Set<'a>> {
         let written = scene.words.iter().map(|words| words.area);
-        let others: Vec<Area> = scene.bubble.into_iter().chain(written).collect();
+        let others: Vec<Area> = (scene.bubble.into_iter().chain(written))
+            .chain(scene.insets.iter().copied())
+            .collect();
         let heads = &scene.heads;
         let main = heads.first().copied();
         // Not a face on a screen or a card, with somebody else in the room.
@@ -666,22 +683,7 @@ impl<'a> Set<'a> {
 
     /// The same window with as little as can be of the blur beside a panel.
     fn clear_of_the_blur(&self, window: Window) -> Window {
-        let Some(panel) = self.scene.panel else {
-            return window;
-        };
-        let hold = |at: f64, share: f64| {
-            let room = (share - window.w) / 2.0;
-            if room <= 0.0 {
-                0.5
-            } else {
-                at.clamp(0.5 - room, 0.5 + room)
-            }
-        };
-        Window {
-            x: hold(window.x, panel.width),
-            y: hold(window.y, panel.height),
-            ..window
-        }
+        tour::clear_of_the_blur(window, self.scene.panel)
     }
 
     /// A window on something written, close enough to read it, with as much of
@@ -745,6 +747,71 @@ impl<'a> Set<'a> {
         best.1
     }
 
+    /// Whether something is in the picture laid over the drawing.
+    fn is_in_the_aside(&self, thing: &Area) -> bool {
+        let (x, y) = thing.middle();
+        self.scene.aside.is_some_and(|(aside, _)| {
+            (aside.left..=aside.right).contains(&x) && (aside.top..=aside.bottom).contains(&y)
+        })
+    }
+
+    /// A window on a picture laid over the drawing: all of it, as large as it
+    /// may be, over where the captions are when there is room for that; and from
+    /// a little further back when that is what it takes not to cut through
+    /// somebody's face beside it.
+    fn into(&self, aside: &Area, most: f64) -> Window {
+        const FILLS: (f64, f64) = (0.92, 0.74);
+        let (wide, high) = (aside.right - aside.left, aside.height());
+        let w = (wide / FILLS.0)
+            .max(high / FILLS.1)
+            .clamp(1.0 / most.max(1.0), 1.0);
+        let (x, y) = aside.middle();
+        let mut best = (f64::INFINITY, Window::WHOLE);
+        for wider in [1.0, 1.08, 1.16, 1.25] {
+            let w = (w * wider).min(1.0);
+            for across in [0.0, -0.08, 0.08, -0.16, 0.16, -0.24, 0.24] {
+                for down in [0.09, 0.0, 0.18] {
+                    let window = Window {
+                        w,
+                        x: x + across * w,
+                        y: y + down * w,
+                    };
+                    let window = self.clear_of_the_blur(window.inside());
+                    let heads = &self.scene.heads;
+                    let cost = window.cuts(heads)
+                        + window.beheads(heads)
+                        + 20.0 * (0.999 - window.shows(aside)).max(0.0)
+                        + 0.8 * f64::abs(across)
+                        + 1.5 * f64::abs(down - 0.09)
+                        + 2.0 * f64::ln(wider);
+                    if cost < best.0 - 1e-9 {
+                        best = (cost, window);
+                    }
+                }
+            }
+        }
+        best.1
+    }
+
+    /// The same window as it is after some seconds there: closer, and with the
+    /// corner of it that the small picture is nearest to where it was, so that
+    /// no edge of that goes out of the frame.
+    fn crept_into(aside: &Area, window: Window, seconds: f64) -> Window {
+        let w = crept(window, seconds).w;
+        let (x, y) = aside.middle();
+        let hold = |at: f64, of: f64| at + 0.5 * (window.w - w) * (of - at).signum();
+        let near = Window {
+            w,
+            x: hold(window.x, x),
+            y: hold(window.y, y),
+        };
+        if near.shows(aside) > 0.999 {
+            near
+        } else {
+            window
+        }
+    }
+
     /// The pause in the line nearest to a share of the scene, or that moment
     /// itself when there is none within reach.
     fn when(&self, share: f64, least: f64, most: f64) -> f64 {
@@ -773,6 +840,10 @@ impl<'a> Set<'a> {
         let bubble = self.said.filter(|_| kind == ShotKind::Bubble);
         let about = bubble.map_or(self.who, |said| said.area);
         let shot = Shot::new(kind, keys, soft).of(about.middle());
+        self.of_shot(shot, how, suits)
+    }
+
+    fn of_shot(&self, shot: Shot, how: u8, suits: f64) -> Idea {
         let (start, end) = (shot.at(0.0), shot.at(shot.seconds()));
         Idea {
             shot,
@@ -935,6 +1006,18 @@ const fn stop(at: Window, least: f64, more: f64) -> Stop {
 /// Every shot that a scene has room for, and how well each one suits it.
 fn ideas(set: &Set) -> Vec<Idea> {
     let scene = set.scene;
+    if !scene.page.is_empty() {
+        return page(set);
+    }
+    // The same goes for a picture laid over another: it is this picture's own,
+    // so it does not wear out, and there is nothing else to go to first unless
+    // somebody in the drawing thinks or says something.
+    if !scene.blow && set.said.is_none_or(|said| set.is_in_the_aside(&said.area)) {
+        let asides = asides(set);
+        if !asides.is_empty() {
+            return asides;
+        }
+    }
     if scene.to_read || scene.energy == SceneEnergy::System {
         let mut ideas = vec![steady(set)];
         bubbles(set, &mut ideas);
@@ -965,6 +1048,95 @@ fn ideas(set: &Set) -> Vec<Idea> {
     // After a blow the camera comes back out, once, to show what it did.
     if set.after_a_blow && scene.energy != SceneEnergy::Impact {
         ideas.extend(what_it_did(set));
+    }
+    ideas
+}
+
+/// A page of several panels, from one to the next; or all of it, when there is
+/// no time for that: nothing else that goes closer knows where a panel ends.
+fn page(set: &Set) -> Vec<Idea> {
+    let scene = set.scene;
+    let partings = shot::partings(scene.text);
+    let tour = Tour {
+        parts: &scene.page,
+        heads: &scene.heads,
+        others: &set.others,
+        words: &scene.words,
+        panel: scene.panel,
+        most: scene.most,
+        seconds: set.d,
+        partings: &partings,
+    };
+    let mut ideas: Vec<Idea> = (tour.ways().into_iter())
+        .map(|way| set.of_shot(way.shot, way.how, way.suits))
+        .collect();
+    if ideas.is_empty() {
+        // More panels than there is time for: a long strip is read down, and
+        // any other page is shown whole.
+        ideas.push(read_down(set).unwrap_or_else(|| set.still(1.0)));
+    }
+    ideas
+}
+
+/// All of the drawing, and then into the smaller picture laid over it, as the
+/// line goes on to what is in that; and with the time for it out again (D-256).
+///
+/// It is where a comic shows a hand, a face or what is being talked about, and
+/// it is small: a camera that stays outside tells of what nobody can see.
+fn asides(set: &Set) -> Vec<Idea> {
+    /// How fast the way in is, as the logarithm of the zoom in a second and in
+    /// frames; and the least of it. It is one quick look closer, not a journey.
+    const IN: (f64, f64) = (0.95, 0.75);
+    const LEAST_IN: f64 = 0.6;
+    /// How long the drawing is there first, and the picture in it after.
+    const FIRST: f64 = 0.8;
+    const THERE: f64 = 1.1;
+    /// From how long a line on the camera comes out again, and how much longer
+    /// than the way in that takes.
+    const OUT: f64 = 7.0;
+    const SLOWER: f64 = 1.8;
+    let Some((aside, most)) = set.scene.aside else {
+        return Vec::new();
+    };
+    let d = set.d;
+    let whole = Window::WHOLE;
+    let there = set.into(&aside, most);
+    let way = ((whole.w / there.w).ln() / IN.0)
+        .max(whole.apart(&there) / IN.1)
+        .max(LEAST_IN);
+    if d < FIRST + way + THERE {
+        return Vec::new();
+    }
+    // It is there as the next thing is said, like at a panel of a page.
+    let arrive = |share: f64| {
+        let least = FIRST + way;
+        set.when(share, 0.3, 0.68).clamp(least, d - THERE)
+    };
+    let at = arrive(0.5);
+    let keys = [
+        key(0.0, whole),
+        key(at - way, crept(whole, at - way)),
+        key(at, there),
+        key(d, Set::crept_into(&aside, there, d - at)),
+    ];
+    let shot = |keys: &[Key]| Shot::new(ShotKind::Inset, keys, 0.5).of(aside.middle());
+    let mut ideas = vec![set.of_shot(shot(&keys), 0, 1.0)];
+    if d >= OUT {
+        let at = arrive(0.4);
+        let out = set.nearly_all(&there);
+        let back = SLOWER * way;
+        let leave = set.when(0.74, 0.6, 0.85).min(d - back - 0.3);
+        if leave - at >= THERE {
+            let keys = [
+                key(0.0, whole),
+                key(at - way, crept(whole, at - way)),
+                key(at, there),
+                key(leave, Set::crept_into(&aside, there, leave - at)),
+                key(leave + back, out),
+                key(d, out.toward(&Window::WHOLE, 0.5)),
+            ];
+            ideas.push(set.of_shot(shot(&keys), 1, 1.3));
+        }
     }
     ideas
 }
@@ -1695,6 +1867,9 @@ mod tests {
             panel: None,
             to_read: false,
             stacked: false,
+            page: Vec::new(),
+            insets: Vec::new(),
+            aside: None,
             blow: false,
             most: 2.0,
             lives: true,
@@ -2459,5 +2634,438 @@ mod tests {
         changed.sort_unstable();
         let (median, most) = (changed[changed.len() / 2], changed[changed.len() - 1]);
         assert!(median <= 6 && most <= 45, "{changed:?}");
+    }
+
+    fn area(left: f64, top: f64, right: f64, bottom: f64) -> Area {
+        Area {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    const LONGER: &str = "The bell rang once more over the harbour and nobody on the quay looked up \
+                          from the nets that the storm had left them to mend before the evening tide.";
+    const TWO: &str = "Succeed, and you sit at the high table. Fail, and you sweep under it.";
+
+    /// A square page in a wide film: it has `rows` of panels, each with so many
+    /// in it.
+    fn page<'a>(text: &'a str, rows: &[usize], seed: u64) -> Scene<'a> {
+        let (from, to) = (0.21875, 0.78125);
+        #[allow(clippy::cast_precision_loss)]
+        let high = 1.0 / rows.len() as f64;
+        let mut panels = Vec::new();
+        for (row, many) in rows.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let (top, wide) = (high * row as f64, (to - from) / *many as f64);
+            for at in 0..*many {
+                #[allow(clippy::cast_precision_loss)]
+                let left = from + wide * at as f64;
+                panels.push(area(left, top, left + wide, top + high));
+            }
+        }
+        let mut parts = vec![panels];
+        if rows.len() > 1 && rows.iter().any(|many| *many > 1) {
+            #[allow(clippy::cast_precision_loss)]
+            let row = |row: usize| area(from, high * row as f64, to, high * (row + 1) as f64);
+            parts.push((0..rows.len()).map(row).collect());
+        }
+        Scene {
+            text,
+            seconds: shot::estimated_seconds(Some(text)),
+            heads: Vec::new(),
+            panel: Some(Panel {
+                width: to - from,
+                height: 1.0,
+            }),
+            page: parts,
+            lives: false,
+            ..scene(seed)
+        }
+    }
+
+    /// The parts of a page in the order they are gone to, 0 for all of it, and
+    /// for each when the camera is there and when it sets off again.
+    fn told(shot: &Shot) -> Vec<(usize, f64, f64)> {
+        let mut told: Vec<(usize, f64, f64)> = Vec::new();
+        for key in shot.keys() {
+            let look = shot.light(key.t).from;
+            let cut = shot.cuts_within(key.t - 1e-6, key.t);
+            match told.last_mut() {
+                Some((last, _, leaves)) if *last == look || (cut && *leaves < key.t) => {
+                    *leaves = key.t;
+                }
+                _ => told.push((look, key.t, key.t)),
+            }
+        }
+        told
+    }
+
+    /// Pages of every kind, with lines from the shortest to the longest.
+    fn pages<'a>() -> Vec<Scene<'a>> {
+        const LINES: [&str; 7] = [
+            "No.",
+            "Run! Now!",
+            TWO,
+            QUIET,
+            "First the salt, then the flour, then the water, and then he waits for an hour.",
+            "\"You came back.\" She put the lamp down. \"I had stopped counting the days.\" He \
+             said nothing. The rain went on, and the boats knocked against each other in the dark.",
+            "wordsthathavenospacesinthemanywherebutgoonandonforalongtimeallthesame",
+        ];
+        const ROWS: [&[usize]; 9] = [
+            &[2],
+            &[1, 1],
+            &[3],
+            &[1, 2],
+            &[2, 1],
+            &[1, 1, 1],
+            &[2, 2],
+            &[3, 3, 3],
+            &[1, 1, 1, 1, 1, 1, 1, 1],
+        ];
+        let mut all = Vec::new();
+        for (l, line) in LINES.into_iter().enumerate() {
+            for (r, rows) in ROWS.into_iter().enumerate() {
+                all.push(page(line, rows, (l * 100 + r) as u64));
+            }
+        }
+        all
+    }
+
+    /// Each panel is told in its turn, all of it on the screen, and nothing on
+    /// the screen is not picture.
+    #[test]
+    fn a_page_is_gone_through_in_the_order_it_is_read_in() {
+        let all = pages();
+        let mut tours = 0;
+        for (scene, shot) in all.iter().zip(direct(&all)) {
+            for (t, window) in moments(&shot) {
+                let half = window.w / 2.0;
+                assert!(
+                    window.x - half > -1e-9 && window.x + half < 1.0 + 1e-9,
+                    "{t}"
+                );
+                assert!(
+                    window.y - half > -1e-9 && window.y + half < 1.0 + 1e-9,
+                    "{t}"
+                );
+            }
+            if shot.kind != ShotKind::Page {
+                assert_eq!(shot.parts(), 0);
+                continue;
+            }
+            tours += 1;
+            let parts = (scene.page.iter())
+                .find(|parts| parts.len() == shot.parts())
+                .expect("the panels, or the same page in fewer parts");
+            let told = told(&shot);
+            let order: Vec<usize> = told.iter().map(|(look, ..)| *look).collect();
+            let all: Vec<usize> = (1..=parts.len()).collect();
+            let first = usize::from(order[0] == 0);
+            assert_eq!(order[first..], all, "{:?}", scene.text);
+            for (at, (look, from, leaves)) in told.iter().enumerate().skip(first) {
+                let to = told.get(at + 1).map_or(shot.seconds(), |next| next.1);
+                for t in [*from, leaves - 0.05] {
+                    let shown = shot.at(t).shows(&parts[look - 1]);
+                    assert!(shown > 0.93, "{look} of {:?} at {t}: {shown}", scene.text);
+                }
+                assert!(leaves - from > 0.45, "{look} of {:?}: {told:?}", scene.text);
+                assert!(
+                    to - from > 0.85,
+                    "{look} of {:?}: {from} to {to}",
+                    scene.text
+                );
+            }
+        }
+        assert!(tours > 30, "{tours}");
+    }
+
+    /// Two sentences and two panels: when the second begins the camera is on the
+    /// second panel and it is lit, and until just before that the first one is.
+    #[test]
+    fn the_camera_is_at_a_panel_when_its_sentence_begins() {
+        for rows in [&[2][..], &[1, 1]] {
+            let scene = page(TWO, rows, 7);
+            let shot = direct(std::slice::from_ref(&scene))[0];
+            let pause = shot::breaks(TWO)[0] * scene.seconds;
+            let (look, from, _) = *told(&shot).last().unwrap();
+            assert_eq!(look, 2);
+            assert!((from - pause).abs() < 0.05, "{from} for {pause}");
+            let lit = shot.light(pause + 0.05);
+            assert!(lit.to == 2 && lit.share > 0.99, "{lit:?}");
+            assert!(shot.at(pause).shows(&scene.page[0][1]) > 0.95);
+            let before = shot.light(pause - 0.5);
+            assert!(before.from == 1 && before.share < 0.01, "{before:?}");
+            assert_eq!(shot.light(shot.seconds()).to, 2);
+        }
+    }
+
+    /// A line too short for nine panels gets the three rows, one too short for
+    /// those the page, and a strip of more panels than anybody could follow is
+    /// read down.
+    #[test]
+    fn a_short_line_gets_fewer_parts_and_none_of_them_is_a_flash() {
+        let parts = |scene: Scene| direct(&[scene])[0].parts();
+        assert_eq!(parts(page(QUIET, &[3, 3, 3], 1)), 3);
+        assert_eq!(parts(page("Run! Now!", &[3, 3, 3], 1)), 0);
+        assert_eq!(parts(page("No.", &[2], 1)), 0);
+        let mut strip = page(pages()[50].text, &[1; 8], 1);
+        strip.panel = Some(Panel {
+            width: 0.3,
+            height: 1.0,
+        });
+        strip.stacked = true;
+        assert_eq!(direct(&[strip])[0].kind, ShotKind::Scroll);
+    }
+
+    /// When there is no time for the way through every panel there may be for
+    /// the way through the rows: a line somewhat longer never shows less of the
+    /// page than a shorter one.
+    #[test]
+    fn a_page_with_no_time_for_every_panel_is_told_by_its_rows() {
+        for rows in [&[1, 2][..], &[2, 2, 2], &[1, 2, 2], &[3, 3], &[2, 2]] {
+            // As wide as the film, where the ways are longest.
+            let mut scene = page(LONGER, rows, 3);
+            scene.panel = None;
+            for part in scene.page.iter_mut().flatten() {
+                part.left = (part.left - 0.21875) / 0.5625;
+                part.right = (part.right - 0.21875) / 0.5625;
+            }
+            let mut before = 0;
+            for tenths in 20..90 {
+                scene.seconds = f64::from(tenths) / 10.0;
+                let parts = direct(std::slice::from_ref(&scene))[0].parts();
+                assert!(parts >= before, "{rows:?}, {}: {parts}", scene.seconds);
+                before = parts;
+            }
+            assert_eq!(before, rows.iter().sum::<usize>());
+        }
+    }
+
+    /// From the end of one row to the start of the next is a cut: a slide would
+    /// go over the middle of the page, where there is nothing to follow.
+    #[test]
+    fn it_slides_along_a_row_and_cuts_to_the_next() {
+        let line = pages()[50].text;
+        let shot = direct(&[page(line, &[2, 2], 3)])[0];
+        assert_eq!(shot.parts(), 4);
+        let starts = |look: usize| told(&shot).iter().find(|(at, ..)| *at == look).unwrap().1;
+        let gone = |t: f64| shot.at(t - 1e-3).apart(&shot.at(t + 1e-3));
+        assert!(gone(starts(2)) < 0.02, "along a row");
+        assert!(gone(starts(3)) > 0.2, "to the next");
+        assert!(gone(starts(4)) < 0.02, "along the second");
+    }
+
+    /// No gutter is where the captions are while a panel is told, when the page
+    /// can be shown so that none is.
+    #[test]
+    fn a_gutter_does_not_go_through_the_captions() {
+        for high in [0.4, 0.5, 0.55, 0.6, 0.65, 0.7] {
+            let mut scene = page(TWO, &[1, 1], 5);
+            let (over, under) = scene.page[0].split_at_mut(1);
+            over[0].bottom = high;
+            under[0].top = high;
+            let shot = direct(&[scene])[0];
+            let told = told(&shot);
+            let (_, from, to) = *told.iter().find(|(look, ..)| *look == 1).unwrap();
+            for (t, window) in moments(&shot).filter(|(t, _)| (from..to).contains(t)) {
+                let gutter = (high - window.y) / window.w + 0.5;
+                assert!(!(0.81..0.93).contains(&gutter), "{high} at {t}: {gutter}");
+            }
+        }
+    }
+
+    /// What is written in a panel is not where the captions are while it is
+    /// told: the camera does not go into it, or goes a little further out.
+    #[test]
+    fn what_is_written_in_a_panel_is_not_under_the_captions() {
+        for (high, foot) in [(0.567, 0.478), (0.567, 0.54), (0.5, 0.47), (0.62, 0.6)] {
+            let mut scene = page(TWO, &[1, 1], 5);
+            let (over, under) = scene.page[0].split_at_mut(1);
+            over[0].bottom = high;
+            under[0].top = high;
+            // A list from the top of the panel to `foot`, and a face below it.
+            scene.words = [0.1, 0.3, foot]
+                .map(|bottom| Words {
+                    area: area(0.4, bottom - 0.035, 0.6, bottom),
+                    letters: 7,
+                })
+                .to_vec();
+            scene.heads = vec![head(0.5, high + 0.2, 0.2)];
+            let shot = direct(&[scene])[0];
+            let told = told(&shot);
+            let (_, from, to) = *told.iter().find(|(look, ..)| *look == 1).unwrap();
+            for (t, window) in moments(&shot).filter(|(t, _)| (from..to - 0.02).contains(t)) {
+                let down = |y: f64| (y - window.y) / window.w + 0.5;
+                let (top, bottom) = (down(foot - 0.035), down(foot));
+                assert!(
+                    top > 0.95 || bottom < 0.80,
+                    "{high}, {foot} at {t}: {top} to {bottom}"
+                );
+            }
+        }
+    }
+
+    /// Somebody's head, or a picture laid over a panel, is never cut to go
+    /// closer.
+    #[test]
+    fn what_matters_in_a_panel_stays_whole() {
+        let mut nearer = 0;
+        for x in [0.27, 0.32, 0.36, 0.42, 0.46] {
+            for y in [0.1, 0.2, 0.5, 0.8, 0.9] {
+                let mut scene = page(TWO, &[2], 9);
+                // Two people, as far apart as the panel is high in some of these.
+                let (face, inset) = (head(x, y, 0.16), area(0.53, 0.02, 0.77, 0.2));
+                let other = head(0.36, 1.0 - y, 0.16);
+                scene.heads = vec![face, other];
+                scene.insets = vec![inset];
+                let shot = direct(&[scene])[0];
+                for (t, window) in moments(&shot) {
+                    let light = shot.light(t);
+                    for (look, thing) in [(1, &face), (1, &other), (2, &inset)] {
+                        if light.from == look && light.to == look && t < shot.seconds() {
+                            assert!(window.shows(thing) > 0.98, "{look} at {t}: {x},{y}");
+                            nearer += u32::from(window.w < 0.95);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(nearer > 0, "it does go closer where it can");
+    }
+
+    /// A picture in a film of its own shape with a smaller one in a corner of
+    /// it, and somebody in the middle.
+    fn with_an_aside(text: &str, aside: Area, seed: u64) -> Scene<'_> {
+        Scene {
+            text,
+            seconds: shot::estimated_seconds(Some(text)),
+            heads: vec![head(0.5, 0.35, 0.22)],
+            insets: vec![aside],
+            aside: Some((aside, 2.6)),
+            ..scene(seed)
+        }
+    }
+
+    const CORNERS: [(f64, f64); 4] = [(0.0, 0.0), (0.76, 0.02), (0.03, 0.68), (0.74, 0.7)];
+
+    /// D-256. All of the drawing first; then the small picture, whole and large,
+    /// from when the next thing is said for as long as the camera is there.
+    #[test]
+    fn a_picture_laid_over_a_drawing_is_gone_into() {
+        let long = pages()[50].text;
+        for (at, (left, top)) in CORNERS.into_iter().enumerate() {
+            for (wide, high) in [(0.24, 0.3), (0.2, 0.2), (0.24, 0.5)] {
+                let aside = area(left, top, left + wide, (top + high).min(1.0));
+                for text in [TWO, long] {
+                    let scene = with_an_aside(text, aside, at as u64);
+                    let shot = direct(std::slice::from_ref(&scene))[0];
+                    assert_eq!(shot.kind, ShotKind::Inset, "{text:?}");
+                    assert!(shot.at(0.4).zoom() < 1.02, "all of it first");
+                    let keys = shot.keys();
+                    let (there, leaves) = (keys[2].t, keys[3].t.max(keys[2].t + 1.0));
+                    let pauses = shot::breaks(text);
+                    assert!(
+                        (pauses.iter()).any(|t| (t * scene.seconds - there).abs() < 0.05),
+                        "{there} of {pauses:?}"
+                    );
+                    let before = shot.at(0.4).shows(&aside);
+                    assert!(before > 0.97, "{before}");
+                    for (t, window) in moments(&shot).filter(|(t, _)| (there..leaves).contains(t)) {
+                        let shown = window.shows(&aside);
+                        assert!(shown > 0.97, "{aside:?} at {t}: {shown}");
+                        let large = (aside.height() / window.w).max(wide / window.w);
+                        assert!(large > 0.42, "{aside:?} at {t}: {large}");
+                    }
+                    let (at, later) = (shot.at(there + 0.3), shot.at(leaves - 0.3));
+                    assert!(later.zoom() > 1.005 * at.zoom(), "it stands still");
+                    let (across, closer) = fastest(&shot);
+                    assert!(across < 0.8 && closer < 1.0, "{across} {closer}");
+                }
+            }
+        }
+    }
+
+    /// It comes out again when the line is long, in some scenes and not in
+    /// others when it is less so, and never after one of a few seconds.
+    #[test]
+    fn it_comes_out_of_the_small_picture_when_there_is_time() {
+        let out = |seconds: f64| {
+            let shots = (0..24).map(|seed| {
+                let mut scene = with_an_aside(pages()[50].text, area(0.74, 0.02, 1.0, 0.34), seed);
+                scene.seconds = seconds;
+                direct(&[scene])[0]
+            });
+            shots
+                .filter(|shot| shot.at(shot.seconds()).zoom() < 1.1)
+                .count()
+        };
+        assert_eq!((out(5.0), out(6.9), out(14.0)), (0, 0, 24));
+        let some = out(8.0);
+        assert!((1..24).contains(&some), "{some}");
+    }
+
+    /// The way into one that is nearly as large as the drawing is short, and is
+    /// not a jerk for that.
+    #[test]
+    fn a_short_way_into_a_small_picture_takes_its_time() {
+        let shot = direct(&[with_an_aside(TWO, area(0.42, 0.02, 1.0, 0.6), 3)])[0];
+        assert_eq!(shot.kind, ShotKind::Inset);
+        let keys = shot.keys();
+        assert!(keys[2].at.zoom() < 1.7, "{}", keys[2].at.zoom());
+        assert!(keys[2].t - keys[1].t > 0.55, "{keys:?}");
+    }
+
+    /// It is the picture's own: two in a row are both gone into. Not in a line
+    /// that is over before that, not on a blow, and not away from what somebody
+    /// in the drawing says or thinks, unless that is in the small picture.
+    #[test]
+    fn what_a_small_picture_does_not_come_before() {
+        let aside = area(0.74, 0.02, 1.0, 0.34);
+        let kind = |change: &dyn Fn(&mut Scene)| {
+            let mut scene = with_an_aside(TWO, aside, 3);
+            change(&mut scene);
+            direct(&[scene])[0].kind
+        };
+        let written = |at: Area| {
+            vec![Words {
+                area: at,
+                letters: 30,
+            }]
+        };
+        let two = [TWO, TWO].map(|text| with_an_aside(text, aside, 3));
+        assert!((direct(&two).iter()).all(|shot| shot.kind == ShotKind::Inset));
+        assert_eq!(
+            kind(&|scene| scene.words = written(area(0.78, 0.1, 0.96, 0.2))),
+            ShotKind::Inset
+        );
+        for change in [
+            &|scene: &mut Scene| scene.seconds = 2.0,
+            &|scene: &mut Scene| scene.blow = true,
+            &|scene: &mut Scene| scene.words = written(area(0.05, 0.1, 0.3, 0.3)),
+            &|scene: &mut Scene| scene.bubble = Some(area(0.05, 0.1, 0.3, 0.3)),
+            &|scene: &mut Scene| scene.aside = None,
+        ] as [&dyn Fn(&mut Scene); 5]
+        {
+            assert_ne!(kind(change), ShotKind::Inset);
+        }
+    }
+
+    /// The camera takes the window with somebody's face whole beside the small
+    /// picture, or out of the frame, over the one that cuts through it.
+    #[test]
+    fn a_face_beside_a_small_picture_is_not_cut_when_there_is_a_way() {
+        let aside = area(0.74, 0.02, 1.0, 0.34);
+        for x in [0.46, 0.5, 0.54, 0.58] {
+            let mut scene = with_an_aside(TWO, aside, 3);
+            scene.heads = vec![head(x, 0.25, 0.2)];
+            let shot = direct(&[scene.clone()])[0];
+            let end = shot.at(shot.seconds());
+            assert!(end.shows(&aside) > 0.97);
+            let cut = end.cuts(&scene.heads);
+            assert!(cut < 0.35, "{x}: {cut}");
+        }
     }
 }

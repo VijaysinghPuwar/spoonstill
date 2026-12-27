@@ -84,6 +84,7 @@ jobs:
           node scripts/ui-open-race.mjs apps/desktop/ui/app.js
           # D-253: a failed render stays on its own project's screen.
           node scripts/ui-render-screen.mjs apps/desktop/ui/app.js
+          node scripts/ui-artwork.mjs apps/desktop/ui/app.js
 
       # The release's asset names are a contract across three files that
       # nothing type-checks (D-125). Explicit, because a failure here means the

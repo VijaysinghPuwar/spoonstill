@@ -107,6 +107,11 @@ impl Script {
         &self.text[self.words[at].clone()]
     }
 
+    /// Where a word ends in the line, in bytes.
+    pub(crate) fn ends(&self, at: usize) -> usize {
+        self.words[at].end
+    }
+
     /// Every word, in order.
     #[must_use]
     pub fn words(&self) -> Vec<&str> {
@@ -578,14 +583,25 @@ const UNEVEN_LINES: f64 = 4.0;
 /// *"it was over.Nobody spoke"* is two sentences, whoever pasted them.
 fn parts<'a>(token: &'a str, quoting: &mut bool) -> Vec<Part<'a>> {
     let mut found = Vec::new();
+    let mut quoted = false;
     for piece in dashes(token) {
         let said = sentences(piece, *quoting).into_iter().enumerate();
         found.extend(said.map(|(at, text)| Part {
             text,
-            lacks_a_space: at > 0,
+            lacks_a_space: at > 0 || quoted,
         }));
+        quoted = piece.ends_with(['”', '"']);
         *quoting ^= piece.matches('"').count() % 2 == 1;
     }
+    found
+}
+
+/// The sentences of a word that has the end of one and the beginning of the next
+/// in it, *"over.Nobody"*, or the word. `quoting` is whether a quotation is open,
+/// and is kept for the word after.
+pub(crate) fn run_together<'a>(token: &'a str, quoting: &mut bool) -> Vec<&'a str> {
+    let found = sentences(token, *quoting);
+    *quoting ^= token.matches('"').count() % 2 == 1;
     found
 }
 
@@ -652,6 +668,11 @@ fn dashes(token: &str) -> Vec<&str> {
         let (before, link, after) = (&token[from..at], &token[at..end], &token[end..]);
         let holds_words = link.contains(['—', '–', '…']) || link.len() > 1;
         if holds_words && !inside_a_number(before, after) && !is_a_stutter(before, after) {
+            // The mark that ends a quotation stays with what was quoted, where
+            // the next begins without its space: *"this violates—""The proof"*.
+            if after.starts_with('”') || after.starts_with("\"\"") {
+                end += after.chars().next().map_or(0, char::len_utf8);
+            }
             found.push(&token[from..end]);
             from = end;
         }
@@ -2331,6 +2352,11 @@ mod tests {
             ("\"Stay here.\"He left.", "\"Stay here.\" He left."),
             ("“Run!”She did.", "“Run!” She did."),
             ("He froze.“Who is it?”", "He froze. “Who is it?”"),
+            ("\"No—\"\"Yes,\" she said.", "\"No—\" \"Yes,\" she said."),
+            (
+                "“Not that—”“Yes,” she said.",
+                "“Not that—” “Yes,” she said.",
+            ),
             ("बारिश रुक गई।सब चुप थे", "बारिश रुक गई। सब चुप थे"),
         ] {
             let script = Script::new(text);

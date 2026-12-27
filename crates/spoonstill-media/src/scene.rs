@@ -123,6 +123,9 @@ pub struct SceneRequest {
     /// a planned shot whose depth nobody read; its frames are drawn all the
     /// same, and near and far stay together.
     pub living: Option<LivingShot>,
+    /// Where the panels of a page are on the canvas, corner by corner, in the
+    /// order its shot counts them in (D-255). Empty for one drawing.
+    pub panels: Vec<Vec<(f64, f64)>>,
     /// Pre-measured source geometry, when the caller has already probed the
     /// still during project validation. `None` probes the still here.
     pub source_geometry: Option<SourceGeometry>,
@@ -158,6 +161,8 @@ pub struct PreviousShot {
     pub shot: Shot,
     /// Its living picture (D-225), or the cut would jump.
     pub living: Option<LivingShot>,
+    /// Its panels, when it is a page.
+    pub panels: Vec<Vec<(f64, f64)>>,
 }
 
 impl SceneRequest {
@@ -178,6 +183,7 @@ impl SceneRequest {
             subtitles: None,
             transition: None,
             living: None,
+            panels: Vec::new(),
             source_geometry: None,
             narration_duration: None,
         }
@@ -637,6 +643,7 @@ fn render_scene_inner(
                 source,
                 shot,
                 living: request.living.as_ref(),
+                panels: &request.panels,
             };
             let own = own.drawer(tools, request, log, &mut undrawn)?;
             let cut = cut_into(tools, request, &own, log, &mut undrawn);
@@ -765,6 +772,7 @@ struct Drawn<'a> {
     source: SourceGeometry,
     shot: Shot,
     living: Option<&'a LivingShot>,
+    panels: &'a [Vec<(f64, f64)>],
 }
 
 impl Drawn<'_> {
@@ -782,6 +790,7 @@ impl Drawn<'_> {
             twice(|| {
                 let into = (request.output, request.fit);
                 Drawer::new(tools, self.image, self.source, into, self.shot, living)
+                    .map(|drawer| drawer.with_panels(self.panels))
             })
         };
         with(self.living).or_else(|error| {
@@ -835,6 +844,7 @@ fn cut_into(
             source: previous.geometry,
             shot: previous.shot,
             living: previous.living.as_ref(),
+            panels: &previous.panels,
         };
         before.drawer(tools, request, log, undrawn)
     });

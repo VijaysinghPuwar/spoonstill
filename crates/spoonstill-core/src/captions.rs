@@ -321,6 +321,15 @@ pub enum SubtitleTheme {
     Follow,
 }
 
+/// What captions have to keep clear of at one moment, as places on the frame.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OnScreen {
+    /// The rows of writing in the picture.
+    pub writing: Vec<Area>,
+    /// The faces in it.
+    pub faces: Vec<Area>,
+}
+
 impl SubtitleTheme {
     /// Every theme, in the order a chooser should offer them.
     ///
@@ -1155,9 +1164,9 @@ impl SubtitleTheme {
         matches!(self, SubtitleTheme::Episode | SubtitleTheme::Follow)
     }
 
-    /// Where a scene's captions go, given the writing in its picture (D-248):
-    /// an end of the frame, and how far in from there, as a share of the
-    /// frame's height.
+    /// Where a scene's captions go, given what is in its picture (D-248): an end
+    /// of the frame, and how far in from there, as a share of the frame's height.
+    /// `looks` is what is on the screen at even steps through the scene.
     ///
     /// The end that was chosen, and no further in, unless this look [steps
     /// aside] and the captions would lie over a sign or a status window. Then
@@ -1168,6 +1177,11 @@ impl SubtitleTheme {
     /// nothing to read there either. A whole scene's captions move, never one of
     /// them, and the cut hides it.
     ///
+    /// They do not move onto a face to get off a sign while there is anywhere
+    /// else (D-255), if it is further in than they would otherwise go. Where
+    /// there is not, a face with captions over it is still a face, and a sign
+    /// with captions over it is neither.
+    ///
     /// Writing much smaller than the captions is not stepped aside for: it was
     /// drawn to be seen, not read.
     ///
@@ -1175,7 +1189,7 @@ impl SubtitleTheme {
     #[must_use]
     pub fn clear_of(
         self,
-        writing: &[Area],
+        looks: &[OnScreen],
         chosen: Placement,
         output: OutputSpec,
     ) -> (Placement, f64) {
@@ -1183,15 +1197,19 @@ impl SubtitleTheme {
         /// between them and the captions, in the captions' own type size.
         const LEGIBLE: f64 = 0.4;
         const CLEAR: f64 = 0.7;
-        /// As far in as captions go from their own edge.
+        /// As far in as captions go from their own edge, and as far as they go
+        /// to be clear of a face.
         const FARTHEST: f64 = 0.45;
+        const FARTHEST_FROM_A_FACE: f64 = 0.6;
+        /// How much of a scene captions may be over somebody's face for, where
+        /// they go: a face goes by.
+        const GOES_BY: f64 = 0.15;
 
         if !self.steps_aside() {
             return (chosen, 0.0);
         }
         let em = self.on_frame(output).size / f64::from(output.height());
-        let writing: Vec<Area> = writing
-            .iter()
+        let writing: Vec<Area> = (looks.iter().flat_map(|look| &look.writing))
             .filter(|row| row.bottom - row.top >= LEGIBLE * em)
             .copied()
             .collect();
@@ -1218,14 +1236,39 @@ impl SubtitleTheme {
                 at = to + clear;
             }
         }
-        let other = self.area(chosen.other(), output);
-        if at + tall <= FARTHEST {
-            (chosen, at - begins)
-        } else if writing.iter().any(|row| other.touches(row)) {
-            (chosen, 0.0)
-        } else {
-            (chosen.other(), 0.0)
+        let lift = at - begins;
+        if lift <= 0.0 {
+            return (chosen, 0.0);
         }
+        let further_in = match chosen {
+            Placement::Bottom => -lift,
+            Placement::Top => lift,
+        };
+        let lifted = Area {
+            top: own.top + further_in,
+            bottom: own.bottom + further_in,
+            ..own
+        };
+        // The share of the scene that captions there are over a face.
+        #[allow(clippy::cast_precision_loss)]
+        let over_a_face = |place: &Area| {
+            let over = |look: &&OnScreen| look.faces.iter().any(|face| place.touches(face));
+            looks.iter().filter(over).count() as f64 / looks.len().max(1) as f64
+        };
+        let other = self.area(chosen.other(), output);
+        // Everywhere that is clear of the writing, the best first.
+        let near = at + tall <= FARTHEST;
+        let across = !writing.iter().any(|row| other.touches(row));
+        let further = across && !near && at + tall <= FARTHEST_FROM_A_FACE;
+        let places = [
+            (near, (chosen, lift), over_a_face(&lifted)),
+            (across, (chosen.other(), 0.0), over_a_face(&other)),
+            (further, (chosen, lift), over_a_face(&lifted)),
+        ];
+        let clear = (places.iter()).filter(|(is_clear, ..)| *is_clear);
+        let of_faces = clear.clone().find(|(.., over)| *over <= GOES_BY);
+        let least = || clear.min_by(|a, b| a.2.total_cmp(&b.2));
+        (of_faces.or_else(least)).map_or((chosen, 0.0), |&(_, place, _)| place)
     }
 
     /// How a theme timed by the word lights the word being said, or `None`
@@ -2775,6 +2818,10 @@ mod tests {
             bottom: 1.0 - row.top,
             ..*row
         };
+        let written = |writing: Vec<Area>| OnScreen {
+            writing,
+            faces: Vec::new(),
+        };
         let (top, bottom) = (Placement::Top, Placement::Bottom);
         let sign = row(0.35, 0.62, 0.86, 0.04);
         let above = row(0.40, 0.60, 0.77, 0.04);
@@ -2790,7 +2837,7 @@ mod tests {
                         Placement::Top => rows.iter().map(turned).collect(),
                     }
                 };
-                let goes = |rows: &[Area]| look.clear_of(&there(rows), chosen, frame());
+                let goes = |rows: &[Area]| look.clear_of(&[written(there(rows))], chosen, frame());
                 let stays = (chosen, 0.0);
                 assert_eq!(goes(&[]), stays);
                 assert_eq!(goes(&[row(0.02, 0.12, 0.86, 0.04)]), stays, "beside them");
@@ -2821,17 +2868,75 @@ mod tests {
         for look in SubtitleTheme::ALL {
             if !look.steps_aside() {
                 assert_eq!(
-                    look.clear_of(&[sign], bottom, frame()),
+                    look.clear_of(&[written(vec![sign])], bottom, frame()),
                     (bottom, 0.0),
                     "{look}"
                 );
                 assert_eq!(
-                    look.clear_of(&[heading], top, frame()),
+                    look.clear_of(&[written(vec![heading])], top, frame()),
                     (top, 0.0),
                     "{look}"
                 );
             }
         }
+    }
+
+    /// D-255. Captions do not go onto somebody's face to get off a sign: not at
+    /// the other end of the frame, and not just past the sign. One that is there
+    /// for a moment does not stop them, nor one that they were over anyway.
+    #[test]
+    fn a_caption_does_not_leave_a_sign_for_a_face() {
+        let area = |left: f64, top: f64, right: f64, bottom: f64| Area {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let (look, bottom) = (SubtitleTheme::Follow, Placement::Bottom);
+        // Paving stones, as far up as the middle of the picture: only the top
+        // is clear of them.
+        let paving: Vec<Area> = [0.58, 0.66, 0.74, 0.82, 0.90]
+            .map(|top| area(0.3, top, 0.7, top + 0.04))
+            .to_vec();
+        let sign = vec![area(0.35, 0.86, 0.62, 0.9)];
+        let own = look.area(bottom, frame());
+        let goes = |writing: &[Area], faces: &[Area], shown: usize| {
+            let scene: Vec<OnScreen> = (0..17)
+                .map(|at| OnScreen {
+                    writing: writing.to_vec(),
+                    faces: if at < shown { faces.to_vec() } else { vec![] },
+                })
+                .collect();
+            look.clear_of(&scene, bottom, frame())
+        };
+        let (over, under) = (area(0.45, 0.02, 0.6, 0.3), area(0.45, 0.7, 0.6, 0.78));
+        let top = (Placement::Top, 0.0);
+        assert_eq!(goes(&paving, &[], 17), top);
+        let (end, lift) = goes(&paving, &[over], 17);
+        let past = own.bottom - lift;
+        assert!(end == bottom && (0.5..0.58).contains(&past), "{end} {past}");
+        assert_eq!(goes(&paving, &[over], 2), top, "a face that goes by");
+        assert_eq!(goes(&paving, &[area(0.02, 0.02, 0.1, 0.3)], 17), top);
+        // A face there too, and a sign that is as tall as the picture is.
+        let middle = area(0.45, 0.35, 0.6, 0.6);
+        assert_eq!(
+            goes(&paving, &[over, middle], 17),
+            top,
+            "a sign can be read"
+        );
+        let board = [&paving[..], &[area(0.3, 0.4, 0.7, 0.44)]].concat();
+        assert_eq!(goes(&board, &[over], 17), top);
+
+        let (end, lift) = goes(&sign, &[], 17);
+        assert!(end == bottom && lift > 0.05);
+        assert_eq!(goes(&sign, &[under], 17), top, "a face just past a sign");
+        assert_eq!(goes(&sign, &[under, over], 17), (bottom, lift));
+        assert_eq!(goes(&sign, &[under], 2), (bottom, lift));
+        assert_eq!(
+            goes(&[], &[own], 17),
+            (bottom, 0.0),
+            "no sign to be clear of"
+        );
     }
 
     /// How well the places a line was cut read ([`crate::phrase::cost`]).

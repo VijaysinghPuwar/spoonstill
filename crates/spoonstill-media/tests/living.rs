@@ -330,6 +330,7 @@ fn a_scene_that_could_not_be_drawn_living_is_not_kept_as_one_that_was() {
                 geometry: SourceGeometry::new(W, H, 1, 1).unwrap(),
                 shot: still_shot(),
                 living: Some(living(before.to_path_buf())),
+                panels: Vec::new(),
             }),
         });
         let made = render_scene(

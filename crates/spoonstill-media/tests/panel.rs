@@ -224,6 +224,7 @@ fn a_panel_dissolves_into_a_panel() {
                 geometry: panel(),
                 shot: slide(),
                 living,
+                panels: Vec::new(),
             }),
         });
         let rendered = render_scene(
@@ -309,6 +310,9 @@ fn a_drawing_keeps_its_head_and_a_tall_strip_is_read_down() {
         panel: Some(panel),
         to_read: false,
         stacked,
+        page: vec![],
+        insets: vec![],
+        aside: None,
         blow: false,
         most: 2.0,
         lives: true,

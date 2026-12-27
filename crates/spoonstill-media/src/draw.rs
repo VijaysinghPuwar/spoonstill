@@ -28,11 +28,12 @@ use std::time::Duration;
 use spoonstill_core::geometry::{Fit, OutputSpec, SourceGeometry};
 use spoonstill_core::living::{self, Living};
 use spoonstill_core::motion;
-use spoonstill_core::shot::Shot;
+use spoonstill_core::shot::{Light, Shot};
 use spoonstill_core::window::Window;
 
 use crate::command::FfmpegCommand;
 use crate::error::MediaError;
+use crate::light;
 use crate::living::{DepthMap, LivingShot};
 use crate::tools::Tools;
 
@@ -283,6 +284,8 @@ pub(crate) struct View {
     angle: f64,
     /// Where the near parts are.
     depth: living::Depth,
+    /// Which panel of a page is being told (D-255).
+    light: Light,
 }
 
 impl View {
@@ -314,6 +317,7 @@ impl View {
                 sy: mid(a.depth.sy, b.depth.sy),
                 grow: mid(a.depth.grow, b.depth.grow),
             },
+            light: b.light,
         }
     }
 
@@ -321,6 +325,21 @@ impl View {
     pub(crate) fn on_screen(&self, (x, y): (f64, f64)) -> (f64, f64) {
         let Window { w, x: cx, y: cy } = self.window;
         ((x - cx) / w + 0.5, (y - cy) / w + 0.5)
+    }
+}
+
+/// The part of a picture that fills the frame, in fractions of the picture: how
+/// far in it begins, across and down, and how wide and high it is. The two are
+/// the shapes of the picture and of the frame, width over height.
+#[allow(clippy::cast_possible_truncation)]
+fn cover_crop(source: SourceGeometry, picture: f64, frame: f64) -> [f32; 4] {
+    let (left, top) = source.off_the_middle().unwrap_or((0.5, 0.5));
+    if picture > frame {
+        let w = (frame / picture) as f32;
+        [(1.0 - w) * left as f32, 0.0, w, 1.0]
+    } else {
+        let h = (picture / frame) as f32;
+        [0.0, (1.0 - h) * top as f32, 1.0, h]
     }
 }
 
@@ -343,6 +362,9 @@ pub(crate) struct Drawer {
     crop: [f32; 4],
     /// Which way a panel leaves room beside it: across, or down.
     beside: Option<Beside>,
+    /// The corners of the panels of a page, on the canvas, in the order the
+    /// shot counts them in (D-255).
+    panels: Vec<Vec<(f64, f64)>>,
 }
 
 impl Drawer {
@@ -394,18 +416,13 @@ impl Drawer {
             across /= SMALLER;
         }
 
-        // The cover-fit crop, in fractions of the picture.
         #[allow(clippy::cast_possible_truncation)]
         let crop = if let Some(panel) = panel {
             let (x, y, w, h) = panel.pixels(cw, ch);
             let share = |v: u32, of: u32| (f64::from(v) / f64::from(of)) as f32;
             [-share(x, w), -share(y, h), share(cw, w), share(ch, h)]
-        } else if wide / high > out_w / out_h {
-            let w = (out_w / out_h / (wide / high)) as f32;
-            [(1.0 - w) / 2.0, 0.0, w, 1.0]
         } else {
-            let h = (wide / high / (out_w / out_h)) as f32;
-            [0.0, (1.0 - h) / 2.0, 1.0, h]
+            cover_crop(source, wide / high, out_w / out_h)
         };
         Ok(Drawer {
             canvases,
@@ -424,7 +441,14 @@ impl Drawer {
                     Beside::Down
                 }
             }),
+            panels: Vec::new(),
         })
+    }
+
+    /// The same, of a page: these are the corners of its panels, on the canvas.
+    pub(crate) fn with_panels(mut self, panels: &[Vec<(f64, f64)>]) -> Drawer {
+        self.panels = panels.to_vec();
+        self
     }
 
     /// How many pixels wide and high a frame is.
@@ -465,6 +489,7 @@ impl Drawer {
             },
             angle,
             depth: self.living.at(&window, share, w),
+            light: self.shot.light(seconds),
         }
     }
 
@@ -507,6 +532,17 @@ impl Drawer {
             y: cy,
         } = view.window;
         (cx + a * seen / w, cy + b * seen / h)
+    }
+
+    /// Where in the frame, in its pixels, a place of the canvas is seen: what
+    /// [`Drawer::place`] does, the other way.
+    fn seen_at(&self, view: &View, (u, v): (f64, f64)) -> (f64, f64) {
+        #[allow(clippy::cast_precision_loss)]
+        let (w, h) = (self.out_w as f64, self.out_h as f64);
+        let (sin, cos) = view.angle.to_radians().sin_cos();
+        let Window { w: seen, x, y } = view.window;
+        let (a, b) = ((u - x) * w / seen, (v - y) * h / seen);
+        (w / 2.0 + a * cos + b * sin, h / 2.0 - a * sin + b * cos)
     }
 
     /// How many nodes the map has across and down: one past the edge, so that
@@ -658,6 +694,15 @@ impl Drawer {
         for (y, (cb, cr)) in (cb.chunks_exact_mut(half).zip(cr.chunks_exact_mut(half))).enumerate()
         {
             rows.draw(y / 2, CHROMA_FX[y % 2], CHROMA_FX, scratch, [cb, cr]);
+        }
+        if !self.panels.is_empty() {
+            let view = from.halfway(to);
+            let corners = |panel: &Vec<(f64, f64)>| {
+                let corners = panel.iter().map(|at| self.seen_at(&view, *at));
+                corners.collect()
+            };
+            let panels: Vec<Vec<(f64, f64)>> = self.panels.iter().map(corners).collect();
+            light::over(out, (w, h), &panels, view.light);
         }
     }
 }
@@ -955,6 +1000,7 @@ pub(crate) mod made {
             out_w: size.0,
             out_h: size.1,
             crop: [0.0, 0.0, 1.0, 1.0],
+            panels: Vec::new(),
             beside: None,
         }
     }
@@ -979,6 +1025,41 @@ pub(crate) mod made {
 mod tests {
     use super::made::{drawer, frame, picture, shot};
     use super::*;
+
+    /// What is near in a picture is where the picture is (D-255): the part of it
+    /// that depth is read from is the part that is on the frame, whichever part
+    /// a film keeps.
+    #[test]
+    fn depth_is_read_from_the_part_of_the_picture_that_is_kept() {
+        use spoonstill_core::Aspect;
+
+        for (aspect, (w, h)) in [
+            (Aspect::Landscape16x9, (1448, 1086)),
+            (Aspect::Portrait9x16, (1376, 768)),
+            (Aspect::Landscape16x9, (1376, 768)),
+            (Aspect::Landscape16x9, (1920, 1080)),
+        ] {
+            let out = OutputSpec::new(aspect, 1080, 30).expect("a size it renders");
+            let whole = SourceGeometry::new(w, h, 1, 1).expect("a size");
+            for at in [(0.5, 0.5), (0.0, 0.0), (1.0, 1.0), (0.2, 0.35)] {
+                let source = whole.kept_at(at);
+                let crop = cover_crop(
+                    source,
+                    f64::from(w) / f64::from(h),
+                    f64::from(out.width()) / f64::from(out.height()),
+                );
+                let [x, y, wide, high] = crop.map(f64::from);
+                let corners = [(x, y), (x + wide, y + high)];
+                for (read, frame) in corners.into_iter().zip([(0.0, 0.0), (1.0, 1.0)]) {
+                    let there = source.on_picture(&out, Fit::Crop, frame);
+                    assert!(
+                        (read.0 - there.0).abs() < 1e-4 && (read.1 - there.1).abs() < 1e-4,
+                        "{w}x{h} kept at {at:?}: {read:?}, not {there:?}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Speckled all over, and never the same twice near each other.
     fn speckled(size: (usize, usize)) -> Canvas {

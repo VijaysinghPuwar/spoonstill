@@ -638,7 +638,7 @@ button.big { padding: 10px 24px; font-size: 14px; min-width: 230px; }
 .select { max-width: 260px; }
 /* The Output screen's boxes carry a sentence each ("16:9 — landscape —
    YouTube, a television…"), and 260px cut it mid-word (D-220). */
-#out-aspect, #out-size, #out-fit, #out-camera { max-width: 100%; }
+#out-aspect, #out-size, #out-fit, #out-camera, #out-artwork { max-width: 100%; }
 #voice-count { flex: none; white-space: nowrap; }
 .field input.bad { border-color: var(--bad); }
 

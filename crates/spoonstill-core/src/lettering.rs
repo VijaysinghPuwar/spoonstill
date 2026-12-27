@@ -85,6 +85,20 @@ impl Area {
         })
     }
 
+    /// The face of somebody whose head this is, from the brows to the chin and
+    /// between the ears. The hair over it takes up two fifths of a head that was
+    /// drawn, and nobody minds what covers hair.
+    #[must_use]
+    pub fn face(&self) -> Area {
+        let (side, hair) = (0.18 * (self.right - self.left), 0.4 * self.height());
+        Area {
+            left: self.left + side,
+            top: self.top + hair,
+            right: self.right - side,
+            bottom: self.bottom - 0.05 * self.height(),
+        }
+    }
+
     /// Whether the two share any of the frame.
     #[must_use]
     pub fn touches(&self, other: &Area) -> bool {

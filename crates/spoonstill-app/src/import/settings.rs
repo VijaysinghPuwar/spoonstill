@@ -31,8 +31,8 @@ use serde::Deserialize;
 use spoonstill_core::captions::{Placement, SubtitleTheme};
 use spoonstill_core::motion::{DEFAULT_AMOUNT, MAX_AMOUNT, MIN_AMOUNT};
 use spoonstill_core::project::{MAX_SCENE_SECONDS, Problem, ProblemKind, ProviderId, VoiceId};
+use spoonstill_core::{Artwork, Camera, MotionSeed};
 use spoonstill_core::{Aspect, Fit, MANIFEST_FILE, OutputSpec, Resolution};
-use spoonstill_core::{Camera, MotionSeed};
 
 /// Default TTS provider (D-023, D-081).
 ///
@@ -138,6 +138,9 @@ pub struct Settings {
     /// [`Camera::Classic`]**, so a project that does not say `camera:` renders
     /// the segments it always has.
     pub camera: Camera,
+    /// What the pictures are, for the Recap camera (D-255). **Absent means
+    /// [`Artwork::Auto`]**: a comic page is found by looking at it.
+    pub artwork: Artwork,
     /// What a picture that is not the film's shape becomes (D-240).
     pub fit: Fit,
 }
@@ -168,6 +171,7 @@ impl Default for Settings {
             // there was anything to say (D-153).
             motion_seed: MotionSeed::default(),
             camera: Camera::default(),
+            artwork: Artwork::default(),
             fit: Fit::default(),
         }
     }
@@ -197,6 +201,7 @@ struct RawSettings {
     motion_seed: Option<String>,
     /// `classic` or `recap` (D-220). Absent is `classic`.
     camera: Option<String>,
+    artwork: Option<String>,
     /// `blur` or `crop` (D-240). Absent is `blur`.
     fit: Option<String>,
 }
@@ -563,6 +568,18 @@ fn resolve(raw: RawSettings) -> (Settings, Vec<Problem>) {
         }
     }
 
+    if let Some(artwork) = non_empty(raw.artwork) {
+        match Artwork::parse(&artwork) {
+            Some(parsed) => settings.artwork = parsed,
+            // Refused likewise: a manga read from the wrong side.
+            None => problems.push(Problem::in_project(ProblemKind::UnusableSetting {
+                field: "artwork",
+                value: artwork,
+                expected: "auto, landscape, manhwa or manga",
+            })),
+        }
+    }
+
     if let Some(fit) = non_empty(raw.fit) {
         match Fit::parse(&fit) {
             Some(parsed) => settings.fit = parsed,
@@ -816,6 +833,23 @@ mod tests {
             Camera::Classic,
             "a refused value changes nothing"
         );
+    }
+
+    /// D-255, read as `camera` is: a project that does not say is `auto`, and a
+    /// word that is none of them is a problem and not a guess.
+    #[test]
+    fn what_the_pictures_are_is_auto_unless_it_is_spelled_out() {
+        assert_eq!(settings("camera: recap\n").artwork, Artwork::Auto);
+        for artwork in Artwork::ALL {
+            let text = format!("artwork: \" {} \"\n", artwork.as_str().to_uppercase());
+            assert_eq!(settings(&text).artwork, artwork);
+        }
+        let found = problems("artwork: comic\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        let said = found[0].to_string();
+        for name in ["artwork", "comic", "auto", "landscape", "manhwa", "manga"] {
+            assert!(said.contains(name), "{said}");
+        }
     }
 
     /// D-240, read as `camera` is.

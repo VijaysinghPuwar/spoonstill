@@ -16,7 +16,7 @@ use spoonstill_app::render::RenderSceneOptions;
 use spoonstill_app::surface::{Cancel, EncodeSettings, VideoEncoder};
 use spoonstill_core::captions::{Placement, SubtitleTheme};
 use spoonstill_core::diagnostics::{Diagnostics, Event};
-use spoonstill_core::{Anchor, Aspect, Camera, Fit, MotionKind, MotionSpec};
+use spoonstill_core::{Anchor, Artwork, Aspect, Camera, Fit, MotionKind, MotionSpec};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -307,14 +307,26 @@ struct RenderArgs {
     #[arg(long, value_name = "CAMERA")]
     camera: Option<String>,
 
+    /// What the pictures are, for the Recap camera: `auto`, `landscape`,
+    /// `manhwa` or `manga` (D-255).
+    ///
+    /// A comic page is shown panel by panel, in time with the line. `auto`
+    /// looks at every picture and does that where there is no doubt that it is
+    /// a page, left to right. `manhwa` and `manga` say that they are pages,
+    /// read left to right or right to left: nothing in a picture tells which.
+    /// `landscape` shows every picture as one scene. Without the flag,
+    /// `artwork:` in `project.yaml` decides, and without that, `auto`.
+    #[arg(long, value_name = "KIND", value_parser = parse_artwork)]
+    artwork: Option<Artwork>,
+
     /// What becomes of a picture that is not the film's shape: `blur` or
     /// `crop` (D-240).
     ///
     /// `blur` shows the whole picture on a blurred, darkened copy of itself.
-    /// `crop` fills the frame with it and cuts off what does not fit. A
-    /// picture within 2% of the film's shape fills the frame either way.
-    /// Without the flag, `fit:` in `project.yaml` decides, and without that,
-    /// `blur`.
+    /// `crop` fills the frame with it and cuts off what does not fit; the
+    /// recap camera keeps the part with the people in it. A picture within 2%
+    /// of the film's shape fills the frame either way. Without the flag,
+    /// `fit:` in `project.yaml` decides, and without that, `blur`.
     #[arg(long, value_name = "FIT", value_parser = parse_fit)]
     fit: Option<Fit>,
 
@@ -534,6 +546,11 @@ fn parse_on_or_off(text: &str) -> Result<bool, String> {
         "off" => Ok(false),
         _ => Err("it is on or off".to_owned()),
     }
+}
+
+/// `--artwork`, by its name in `project.yaml`.
+fn parse_artwork(text: &str) -> Result<Artwork, String> {
+    Artwork::parse(text).ok_or_else(|| "it is auto, landscape, manhwa or manga".to_owned())
 }
 
 fn parse_fit(text: &str) -> Result<Fit, String> {
@@ -1666,6 +1683,7 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         subtitle_theme,
         subtitle_placement,
         camera,
+        artwork: args.artwork,
         living: args.living,
         transitions: args.transitions,
         fit: args.fit,

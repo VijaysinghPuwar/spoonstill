@@ -301,6 +301,41 @@ and not made.
 *container's* extra frame accumulates past six segments, and it does not. What
 accumulates is not in the container's duration at all.
 
+### F-25 · A picture's colours are written by one table and read by another
+
+Found 2026-12-27, looking at whether a page of panels keeps its colours. FFmpeg
+turns a PNG into `yuv420p` with the BT.601 numbers, and D-037's `setparams` then
+says that they are BT.709 — it names them, and converts nothing. A player that
+believes the name shows other colours.
+
+**Measured with v0.1.40**, on a PNG of one flat green, `#3C8C3C`:
+
+| | red | green | blue |
+|---|---|---|---|
+| the picture | 60 | 140 | 60 |
+| `--camera classic`, decoded as the film says it is | 53 | 125 | 56 |
+
+`--camera recap` starts from the same shift and grades on top of it. Greys are
+the same in both tables. A JPEG was not measured.
+
+**What it would take** is converting with the BT.709 numbers where the still is
+scaled and where captions are laid over it. It was not tried: it changes every
+coloured pixel of every film, so all that was rendered would be rendered again,
+and an episode made next week would not quite match one from last week. That is
+the author's to decide.
+
+### F-26 · A segment damaged in the middle is joined as it is
+
+Found 2026-12-27, breaking cached segments on purpose. One that was cut short is
+noticed, thrown away and drawn again. One with a stretch of its *picture* zeroed,
+and its header and length whole, is not: the film is made, exits 0, and shows the
+damage. v0.1.40 does the same.
+
+It is what D-096 and D-110 chose: a cached segment is checked by its header, because
+decoding every one would make a second render of a long film as slow as watching it.
+What does it is a disk that fails without saying so, which was not seen here.
+Deleting `.spoonstill/segments` draws every scene again.
+
 ## 6. Windows — what is unknown, and exactly what to capture
 
 **Nothing in §0–§5 was measured on Windows.** Every number above is macOS
@@ -435,4 +470,6 @@ the row's finding from §1–§5 once its D-number exists.
 | F-23 | **measured** | **D-154** | M3's goal is met by the cache; the database is an index |
 | F-11, F-18 | open | — | recorded as *no action* and *information*; nothing to do |
 | F-24 | **open** | — | two audio packets a scene beyond the timeline; in sync where timestamps are followed, unmeasured elsewhere |
+| F-25 | **open** | — | pictures are converted with BT.601 and labelled BT.709; the fix would draw every film again |
+| F-26 | **open** | — | a cached segment damaged in the middle, with its header whole, is not noticed |
 | F-W1 … F-W6 | **blocked — awaiting Windows data** | — | see §6 |

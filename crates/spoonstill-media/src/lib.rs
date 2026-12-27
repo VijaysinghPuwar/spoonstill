@@ -32,6 +32,7 @@ mod draw;
 pub mod error;
 pub mod hardware;
 pub mod lettering;
+mod light;
 pub mod living;
 pub mod probe;
 pub mod profile;

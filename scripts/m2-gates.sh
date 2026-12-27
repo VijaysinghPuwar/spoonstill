@@ -1000,6 +1000,79 @@ drawbox=x=$((120 + i * 8)):y=90:w=240:h=180:color=$box:t=fill" \
 check "a Recap film is drawn into where there is a reason, cuts elsewhere, and is the same at any --jobs" \
   gate_recap_cuts
 
+# --- gate 4j: a page of panels is filmed panel by panel ----------------------
+# D-255. A tall panel and two over one another beside it, and a plain picture.
+# Read left to right the tall one is told first, read right to left it is told
+# last, and in both the panel being told is what the frame is mostly the colour
+# of. Whether a picture is a page is seen in the picture; the plain one is the
+# same scene whatever the film is said to be made of.
+page_film() { # film, then the options
+  local film="$1"; shift
+  local out
+  out=$(SPOONSTILL_KOKORO_ROOT="$WORK/no-kit" "$STILL" render "$WORK/page" \
+    --out "$film" --no-subtitles --transitions off "$@" 2>&1) || { echo "$out" >&2; return 1; }
+  printf '%s\n' "$out"
+}
+
+# The colour of the frame half-way through each panel's turn, by its tint. The
+# whole page is shown first where there is time, and is no panel.
+page_told() { # film
+  local film="$1" told at
+  told=$(cat "$WORK/page/$STATE"/logs/*.jsonl | grep '"page told"' | tail -1 \
+    | sed -n 's/.*"told":"\([^"]*\)".*/\1/p' | tr ' ' '\n' | grep -v '^all@' | sed 's/.*@//')
+  { echo "$told"; echo 9; } | awk 'NR > 1 { print (before + $1) / 2 } { before = $1 }' \
+    | while read -r at; do
+        "$FFMPEG" -v error -ss "$at" -i "$film" -frames:v 1 \
+          -vf "signalstats,metadata=print:file=-" -f null - < /dev/null \
+          | tr -d '\r' | awk -F= '/UAVG/ { u = $2 - 128 } /VAVG/ { v = $2 - 128 }
+              END { print (v > 0 && v > u) ? "red" : (u > 0 ? "blue" : "green") }'
+      done | tr '\n' ' '
+}
+
+gate_comic_page() {
+  local proj="$WORK/page" out told
+  mkdir -p "$proj"
+  "$FFMPEG" -y -loglevel error -f lavfi -i "color=white:s=900x900,format=rgb24,\
+drawbox=0:0:446:900:0xa05050:fill,drawbox=454:0:446:446:0x3c8c3c:fill,\
+drawbox=454:454:446:446:0x5064b4:fill" -frames:v 1 "$proj/001.png" || return 1
+  "$FFMPEG" -y -loglevel error -f lavfi -i "color=0x1e3c8c:s=640x360,format=rgb24,\
+drawbox=200:90:240:180:0x7896e6:fill" -frames:v 1 "$proj/002.png" || return 1
+  "$FFMPEG" -y -loglevel error -f lavfi -i "sine=frequency=300:duration=9" \
+    -ar 48000 -ac 1 "$proj/001.wav" || return 1
+  "$FFMPEG" -y -loglevel error -f lavfi -i "sine=frequency=400:duration=3" \
+    -ar 48000 -ac 1 "$proj/002.wav" || return 1
+  echo "She put the lamp down and shut the door behind her. The rain went on for the\
+ whole of the night. Below, the boats knocked against each other." > "$proj/001.txt"
+  echo "In the morning the harbour was empty." > "$proj/002.txt"
+  printf 'short_edge: 360\nfps: 30\ncamera: recap\n' > "$proj/project.yaml"
+
+  page_film "$WORK/page-auto.mp4" >/dev/null || return 1
+  told=$(page_told "$WORK/page-auto.mp4")
+  [ "$told" = "red green blue " ] || { echo "left to right it told: $told"; return 1; }
+
+  out=$(page_film "$WORK/page-manga.mp4" --artwork manga) || return 1
+  told=$(page_told "$WORK/page-manga.mp4")
+  [ "$told" = "green blue red " ] || { echo "right to left it told: $told"; return 1; }
+  grep -q "1 segment reused" <<<"$out" || {
+    echo "$out"; echo "the plain picture was drawn again for a page"; return 1; }
+
+  # The same answer from the project's own file is the same film, with nothing
+  # encoded.
+  echo 'artwork: manga' >> "$proj/project.yaml"
+  out=$(page_film "$WORK/page-file.mp4") || return 1
+  grep -q "2 segments reused" <<<"$out" || {
+    echo "$out"; echo "artwork: in project.yaml is not --artwork"; return 1; }
+  cmp "$WORK/page-manga.mp4" "$WORK/page-file.mp4" || return 1
+
+  rm -rf "${proj:?}/$STATE/logs"
+  page_film "$WORK/page-one.mp4" --artwork landscape >/dev/null || return 1
+  if grep -q '"page planned"' "$proj/$STATE"/logs/*.jsonl; then
+    echo "a film of single pictures was filmed as pages"; return 1
+  fi
+}
+check "a page of panels is filmed in the order it is read in, and other pictures as they were" \
+  gate_comic_page
+
 # --- gate 5: two renders of one project do not interleave -------------------
 # D-113. The lock is the operating system's, taken with `File::try_lock`, so
 # this gate holds a **real** one: a render running in the background. Writing

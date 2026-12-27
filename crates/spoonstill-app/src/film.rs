@@ -41,13 +41,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use spoonstill_core::accent::{self, Accent, Moment};
-use spoonstill_core::captions::{self, Cue, Placement, SubtitleSpec, SubtitleTheme};
+use spoonstill_core::captions::{self, Cue, OnScreen, Placement, SubtitleSpec, SubtitleTheme};
 use spoonstill_core::diagnostics::{Diagnostics, Event};
 use spoonstill_core::direct::{Scene, TALL_PANEL, direct};
 use spoonstill_core::lettering::{self, Area, Row, Words};
 use spoonstill_core::living::Living;
 use spoonstill_core::look::{self, Look, SceneEnergy, VisualMood};
 use spoonstill_core::motion::seen_at;
+use spoonstill_core::panels::{Artwork, Page, Panel as PagePanel, Spot};
 use spoonstill_core::project::{AudioSource, MotionRequest, Problem, ProblemKind};
 use spoonstill_core::shot::{self, Shot};
 use spoonstill_core::transition::{self, Drawn, Meeting};
@@ -135,6 +136,10 @@ pub struct RenderProjectOptions {
     /// whatever `project.yaml` says, which is [`Camera::Classic`] unless it
     /// says `camera: recap`.
     pub camera: Option<Camera>,
+    /// What the pictures are, under the Recap camera, for this run (D-255):
+    /// `None` is what `project.yaml` says, which is [`Artwork::Auto`] unless it
+    /// says something else.
+    pub artwork: Option<Artwork>,
     /// Living pictures under the Recap camera, for this run (D-225): `None`
     /// and `Some(true)` draw them wherever the kit can read a picture's
     /// depth; `Some(false)` keeps every shot a flat move.
@@ -226,6 +231,7 @@ impl RenderProjectOptions {
             subtitle_theme: None,
             subtitle_placement: None,
             camera: None,
+            artwork: None,
             living: None,
             transitions: None,
             fit: None,
@@ -2497,6 +2503,8 @@ fn plan_scene(
     cancel: &Cancel,
     log: &dyn Diagnostics,
 ) -> Result<Plan, MediaError> {
+    let placed = cuts.map(|cuts| cuts.of(index, scene));
+    let scene = placed.as_deref().unwrap_or(scene);
     let narration = audio.duration;
     let frames = timing::frames_for_duration(narration, output.fps());
     // One implementation, in `spoonstill-media` (D-126). This used to be a
@@ -2515,20 +2523,32 @@ fn plan_scene(
         options.camera.unwrap_or(project.settings.camera),
     );
     let mut living: Option<LivingShot> = None;
-    let mut writing: Vec<Area> = Vec::new();
+    let mut panels: Vec<Vec<Spot>> = Vec::new();
+    let mut on_screen_then: Vec<OnScreen> = Vec::new();
     let transition = match cuts {
         Some(cuts) => {
             let seconds = timing::duration_for_frames(frames, output.fps());
             motion.shot = cuts.shots.get(index).map(|shot| shot.lasting(seconds));
             living = cuts.living.get(index).cloned().flatten();
-            if let (Some(rows), Some(geometry)) = (cuts.writing.get(index), scene.geometry) {
+            panels = cuts.panels.get(index).cloned().unwrap_or_default();
+            if let Some(shot) = motion.shot.filter(|shot| shot.parts() > 0) {
+                record_page(scene, index, &shot, log);
+            }
+            if let Some(geometry) = scene.geometry {
                 let looks = motion.shot.map_or(LOOKS, |_| LOOKS_AT_A_SHOT);
-                writing = (0..=looks)
-                    .flat_map(|look| {
+                let fit = project.settings.fit;
+                on_screen_then = (0..=looks)
+                    .map(|look| {
                         let p = f64::from(look) / f64::from(looks);
-                        let fit = project.settings.fit;
-                        let now = move |&row| seen_at(geometry, output, fit, motion, row, p);
-                        rows.iter().map(now)
+                        let now = |all: &Vec<Vec<Area>>| -> Vec<Area> {
+                            let all = all.get(index).into_iter().flatten();
+                            all.map(|&area| seen_at(geometry, output, fit, motion, area, p))
+                                .collect()
+                        };
+                        OnScreen {
+                            writing: now(&cuts.writing),
+                            faces: now(&cuts.faces),
+                        }
                     })
                     .collect();
             }
@@ -2537,7 +2557,14 @@ fn plan_scene(
         None => None,
     };
     let captions = captions_for(
-        project, options, scene, audio, &writing, index32, cancel, log,
+        project,
+        options,
+        scene,
+        audio,
+        &on_screen_then,
+        index32,
+        cancel,
+        log,
     )?;
     // Burned in or not is one decision and the file is another: a scene's
     // words reach the picture only when subtitles are on, and the cache key
@@ -2559,7 +2586,8 @@ fn plan_scene(
         subtitles.as_ref(),
         transition.as_ref().map(|(_, key)| key.as_str()),
         living_key.as_deref(),
-        panel_of(project, scene).map(|_| PANEL_DRAWN),
+        place_key(project, scene).as_deref(),
+        lit_key(&panels).as_deref(),
     );
 
     Ok(Plan {
@@ -2589,6 +2617,7 @@ fn plan_scene(
             subtitles,
             transition: transition.map(|(cut, _)| cut),
             living,
+            panels,
             source_geometry: scene.geometry,
             narration_duration: Some(narration),
         },
@@ -2621,6 +2650,35 @@ struct Cuts {
     living: Vec<Option<LivingShot>>,
     /// The writing in each scene's picture, as places on the frame.
     writing: Vec<Vec<Area>>,
+    /// The faces in each scene's picture, where the kit found some.
+    faces: Vec<Vec<Area>>,
+    /// The panels of each scene's page, corner by corner on the canvas, in the
+    /// order its shot goes to them (D-255). None for a picture that is one
+    /// drawing, or that is shown whole.
+    panels: Vec<Vec<Vec<Spot>>>,
+    /// How each scene's picture measures, with the part of it that this film
+    /// keeps when it crops. Empty for a film with no shots.
+    places: Vec<Option<SourceGeometry>>,
+}
+
+impl Cuts {
+    /// A scene as this film shows it.
+    fn of<'a>(
+        &self,
+        index: usize,
+        scene: &'a ResolvedScene,
+    ) -> std::borrow::Cow<'a, ResolvedScene> {
+        match self.places.get(index) {
+            Some(place) if *place != scene.geometry => {
+                let geometry = *place;
+                std::borrow::Cow::Owned(ResolvedScene {
+                    geometry,
+                    ..scene.clone()
+                })
+            }
+            _ => std::borrow::Cow::Borrowed(scene),
+        }
+    }
 }
 
 /// What draws a planned shot and the transition into it, as their segment's key
@@ -2630,6 +2688,35 @@ const DRAWN: &str = "reel-1";
 /// How a scene's picture is drawn when it is a panel (D-240), as its segment's
 /// key has it. The number goes up when a panel would be drawn differently.
 const PANEL_DRAWN: &str = "panel-1";
+
+/// What where a picture lies on the canvas adds to its segment's key: that it is
+/// a panel, or which part of it is kept when that is not the middle. `None` for
+/// every other, which is drawn as it was before either was thought of.
+fn place_key(project: &Project, scene: &ResolvedScene) -> Option<String> {
+    if panel_of(project, scene).is_some() {
+        return Some(PANEL_DRAWN.to_owned());
+    }
+    let geometry = scene.geometry?;
+    geometry.off_the_middle()?;
+    let (left, top) = geometry.kept();
+    Some(format!("kept-1:{left}:{top}"))
+}
+
+/// How the panels of a page are lit (D-255), as their segment's key has it. The
+/// number goes up when the same panels would be lit differently.
+const PAGE_LIT: &str = "lit-1";
+
+/// What the panels of a page add to their segment's key, and `None` for a
+/// picture without any: where they are is worked out from the picture, but how
+/// is not in its bytes.
+fn lit_key(panels: &[Vec<Spot>]) -> Option<String> {
+    let one = |panel: &Vec<Spot>| {
+        let corners = panel.iter().map(|(x, y)| format!("{x:.4}/{y:.4}"));
+        corners.collect::<Vec<_>>().join(",")
+    };
+    let all: Vec<String> = panels.iter().map(one).collect();
+    (!panels.is_empty()).then(|| format!("{PAGE_LIT}:{}", all.join(";")))
+}
 
 /// How long a scene will last, as far as can be told before it is spoken: as
 /// long as it says it is, or as its recording is, or as long as its words take
@@ -2689,13 +2776,10 @@ fn plan_cuts(
         return None;
     }
     let seen = pictures_seen(project, image_hashes, tools, cancel, log, on_event);
-    let writing = project
-        .scenes
-        .iter()
-        .zip(&seen)
-        .map(|(scene, seen)| on_the_frame(project, scene, &seen.rows))
-        .collect();
     if !recap {
+        let writing = (project.scenes.iter().zip(&seen))
+            .map(|(scene, seen)| on_the_frame(project, scene, &seen.rows))
+            .collect();
         return Some(Cuts {
             writing,
             ..Cuts::default()
@@ -2721,6 +2805,13 @@ fn plan_cuts(
     let nothing = Look::default();
     let written: Vec<Vec<Words>> = (looked.iter().zip(&seen))
         .map(|(looked, seen)| written_in(looked.look.as_ref().unwrap_or(&nothing), seen))
+        .collect();
+    // From here on every picture is where this film shows it.
+    let film: Vec<ResolvedScene> = (project.scenes.iter().zip(&looked).zip(&written))
+        .map(|((scene, looked), words)| kept_in_the_film(project, scene, looked, words))
+        .collect();
+    let writing: Vec<Vec<Area>> = (film.iter().zip(&seen))
+        .map(|(scene, seen)| on_the_frame(project, scene, &seen.rows))
         .collect();
     let is_to_read = |words: &[Words]| {
         let size = |area: &Area| (area.right - area.left) * area.height();
@@ -2749,43 +2840,51 @@ fn plan_cuts(
         given.map_or(0.0, |given| given.weight)
     };
 
-    let scenes: Vec<Scene> = (project
-        .scenes
-        .iter()
-        .zip(&moments)
-        .zip(looked.iter().zip(&seen)))
-    .enumerate()
-    .map(|(k, ((scene, moment), (looked, seen)))| {
-        let look = (looked.look.clone()).unwrap_or_else(|| nobody_looked(moment.seed));
-        let there = |area| on_screen(project, scene, area);
-        Scene {
-            text: moment.text,
-            seconds: moment.seconds,
-            energy: look::scene_energy(moment.text, moment.mood),
-            heads: (look.heads.iter())
-                .filter_map(|head| there(head.area))
-                .collect(),
-            bubble: look.bubble.and_then(|bubble| there(bubble.area)),
-            words: (written[k].iter())
-                .filter_map(|words| {
-                    let area = there(words.area)?;
-                    Some(Words { area, ..*words })
-                })
-                .collect(),
-            points: look.points.map(|(x, y)| {
-                let (x, y) = place_on_frame(project, scene, (x, y));
-                (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
-            }),
-            panel: panel_of(project, scene),
-            to_read: moment.to_read,
-            stacked: seen.stacked,
-            blow: weighs(k, Accent::Blow) > 0.0,
-            most: closest(project, scene),
-            lives: looked.map.is_some(),
-            seed: moment.seed,
-        }
-    })
-    .collect();
+    let artwork = options.artwork.unwrap_or(project.settings.artwork);
+    let pages: Vec<Vec<Vec<PagePanel>>> = (film.iter().zip(&seen))
+        .map(|(scene, seen)| page_on_screen(project, scene, seen, artwork))
+        .collect();
+    let scenes: Vec<Scene> = (film.iter().zip(&moments).zip(looked.iter().zip(&seen)))
+        .enumerate()
+        .map(|(k, ((scene, moment), (looked, seen)))| {
+            let look = (looked.look.clone()).unwrap_or_else(|| nobody_looked(moment.seed));
+            let there = |area| on_screen(project, scene, area);
+            Scene {
+                text: moment.text,
+                seconds: moment.seconds,
+                energy: look::scene_energy(moment.text, moment.mood),
+                heads: (look.heads.iter())
+                    .filter_map(|head| there(head.area))
+                    .collect(),
+                bubble: look.bubble.and_then(|bubble| there(bubble.area)),
+                words: (written[k].iter())
+                    .filter_map(|words| {
+                        let area = there(words.area)?;
+                        Some(Words { area, ..*words })
+                    })
+                    .collect(),
+                points: look.points.map(|(x, y)| {
+                    let (x, y) = place_on_frame(project, scene, (x, y));
+                    (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
+                }),
+                panel: panel_of(project, scene),
+                to_read: moment.to_read,
+                stacked: seen.stacked || (!pages[k].is_empty() && seen.page.is_stacked()),
+                page: (pages[k].iter())
+                    .map(|panels| panels.iter().filter_map(PagePanel::on_the_canvas).collect())
+                    .collect(),
+                insets: seen.insets.iter().copied().filter_map(there).collect(),
+                aside: spoonstill_core::inset::aside(&seen.insets)
+                    .filter(|_| artwork != Artwork::Landscape && pages[k].is_empty())
+                    .and_then(there)
+                    .map(|area| (area, closest_to_an_inset(project, scene))),
+                blow: weighs(k, Accent::Blow) > 0.0,
+                most: closest(project, scene),
+                lives: looked.map.is_some() && pages[k].is_empty(),
+                seed: moment.seed,
+            }
+        })
+        .collect();
     let shots = direct(&scenes);
 
     let moved = look::somewhere_else(&places);
@@ -2822,10 +2921,11 @@ fn plan_cuts(
 
     // D-225: the living pictures, where the kit could read a picture's depth.
     let living = (shots.iter().zip(&scenes))
-        .zip(looked.iter().zip(&written))
-        .zip(&project.scenes)
-        .map(|(((shot, planned), (looked, words)), scene)| {
-            let map = looked.map.as_ref()?;
+        .zip(looked.iter().zip(&written).zip(&seen))
+        .zip(&film)
+        .map(|(((shot, planned), ((looked, words), seen)), scene)| {
+            // Near and far are apart in a drawing, and not across a gutter.
+            let map = looked.map.as_ref().filter(|_| planned.lives)?;
             let settings = &project.settings;
             let subject = scene.geometry.map_or(shot.subject(), |geometry| {
                 geometry.on_picture(&settings.output_spec, settings.fit, shot.subject())
@@ -2842,20 +2942,60 @@ fn plan_cuts(
             Some(LivingShot {
                 living,
                 depth: map.clone(),
+                // Writing, a thought, and a drawing set into this one, whose
+                // straight edges would bend (D-255).
                 still: (words.iter().map(|words| words.area))
                     .chain(thought.map(|thought| thought.area))
+                    .chain(seen.insets.iter().copied())
                     .collect(),
             })
         })
+        .collect();
+    let panels = (shots.iter().zip(&pages))
+        .map(|(shot, pages)| {
+            let page = pages.iter().find(|page| page.len() == shot.parts());
+            page.map_or_else(Vec::new, |page| {
+                page.iter().map(|panel| panel.corners.clone()).collect()
+            })
+        })
+        .collect();
+    let faces = scenes
+        .iter()
+        .map(|scene| scene.heads.iter().map(Area::face).collect())
         .collect();
     let cuts = Cuts {
         kinds,
         shots,
         living,
         writing,
+        faces,
+        panels,
+        places: film.iter().map(|scene| scene.geometry).collect(),
     };
-    record_plan(project, &scenes, &looked, &cuts, log);
+    record_plan(project, &scenes, &looked, &cuts, artwork, log);
     Some(cuts)
+}
+
+/// A scene with the part of its picture that a film with `fit: crop` keeps
+/// chosen by who and what is in it (D-255), and the scene as it is in any other.
+fn kept_in_the_film(
+    project: &Project,
+    scene: &ResolvedScene,
+    looked: &Looked,
+    words: &[Words],
+) -> ResolvedScene {
+    let mut scene = scene.clone();
+    if project.settings.fit == Fit::Crop {
+        let heads = (looked.look.iter()).flat_map(|look| look.heads.iter().map(|head| head.area));
+        let (heads, words): (Vec<Area>, Vec<Area>) = (
+            heads.collect(),
+            words.iter().map(|words| words.area).collect(),
+        );
+        scene.geometry = (scene.geometry).map(|geometry| {
+            spoonstill_core::keep::keeping(geometry, &project.settings.output_spec, &heads, &words)
+        });
+    }
+    scene
 }
 
 /// What the camera is told of a picture nobody has looked at: that there is
@@ -2888,16 +3028,68 @@ fn closest(project: &Project, scene: &ResolvedScene) -> f64 {
     })
 }
 
-/// Write down what was planned (D-254): every cut that is more than a cut, why,
-/// and how far it is from the last one; and how often each shot and each kind
-/// of cut is used.
+/// The same for the small picture laid over a drawing (D-256): all of it is
+/// shown however close that is, so nothing but how sharp it is limits it.
+fn closest_to_an_inset(project: &Project, scene: &ResolvedScene) -> f64 {
+    const MOST: f64 = 2.6;
+    let settings = &project.settings;
+    let sharp = (scene.geometry).map_or(1.0, |geometry| {
+        SHARP / geometry.enlarged(&settings.output_spec, settings.fit)
+    });
+    closest(project, scene).max(sharp.min(MOST))
+}
+
+/// Write down when the camera is at each part of a page (D-255), in the order it
+/// is read in and as it is in the film: how long the line takes is known by now.
+fn record_page(scene: &ResolvedScene, index: usize, shot: &Shot, log: &dyn Diagnostics) {
+    let mut told: Vec<(usize, f64)> = Vec::new();
+    for key in shot.keys() {
+        let part = shot.light(key.t).from;
+        if told.last().is_none_or(|(last, _)| *last != part) {
+            told.push((part, key.t));
+        }
+    }
+    let told: Vec<String> = (told.into_iter())
+        .map(|(part, t)| match part {
+            0 => format!("all@{t:.2}"),
+            part => format!("{part}@{t:.2}"),
+        })
+        .collect();
+    log.record(
+        &Event::info("render", "page told")
+            .with("scene", scene.spec.id.as_str().to_owned())
+            .with("scene_index", index.to_string())
+            .with("told", told.join(" "))
+            .with("seconds", format!("{:.2}", shot.seconds())),
+    );
+}
+
+/// Write down what was planned (D-254): every page there is, and in how many
+/// parts it is told (D-255); every cut that is more than a cut, why, and how far
+/// it is from the last one; and how often each shot and each kind of cut is
+/// used.
 fn record_plan(
     project: &Project,
     scenes: &[Scene],
     looked: &[Looked],
     cuts: &Cuts,
+    artwork: Artwork,
     log: &dyn Diagnostics,
 ) {
+    for (index, ((scene, planned), shot)) in
+        (project.scenes.iter().zip(scenes).zip(&cuts.shots)).enumerate()
+    {
+        let Some(all) = planned.page.first() else {
+            continue;
+        };
+        log.record(
+            &Event::info("render", "page planned")
+                .with("scene", scene.spec.id.as_str().to_owned())
+                .with("scene_index", index.to_string())
+                .with("panels", all.len().to_string())
+                .with("parts", shot.parts().to_string()),
+        );
+    }
     let mut last = 0;
     for (index, (scene, drawn)) in project.scenes.iter().zip(&cuts.kinds).enumerate() {
         let Some(drawn) = drawn.filter(|_| index > 0) else {
@@ -2939,6 +3131,8 @@ fn record_plan(
                         .map(|drawn| drawn.map_or("cut", |drawn| drawn.kind.as_str())),
                 ),
             )
+            .with("artwork", artwork.as_str())
+            .with("pages", of_scenes(|scene| !scene.page.is_empty()))
             .with("living", living().count().to_string())
             .with("turned", turned.count().to_string())
             .with("bubbles", of_scenes(|scene| scene.bubble.is_some()))
@@ -2967,6 +3161,29 @@ fn how_often<'a>(names: impl Iterator<Item = &'a str>) -> String {
         .map(|(name, times)| format!("{name} {times}"))
         .collect();
     said.join(", ")
+}
+
+/// The panels of a scene's picture on the canvas, when it is a page in this film:
+/// all of them, and then the same page in fewer parts. Nothing for one drawing,
+/// and for a page that has lost a panel to a film that crops.
+fn page_on_screen(
+    project: &Project,
+    scene: &ResolvedScene,
+    seen: &Seen,
+    artwork: Artwork,
+) -> Vec<Vec<PagePanel>> {
+    let Some(reading) = artwork.reads(&seen.page, seen.sure) else {
+        return Vec::new();
+    };
+    let place = |panel: &PagePanel| panel.moved(|at| place_on_frame(project, scene, at));
+    let pages: Vec<Vec<PagePanel>> = (seen.page.parts(reading).iter())
+        .map(|panels| panels.iter().map(place).collect())
+        .collect();
+    let all_there = pages
+        .iter()
+        .flatten()
+        .all(|panel| panel.on_the_canvas().is_some());
+    if all_there { pages } else { Vec::new() }
 }
 
 /// Where a point of a scene's picture is on the film's frame while the whole
@@ -3021,7 +3238,7 @@ fn on_the_frame(project: &Project, scene: &ResolvedScene, rows: &[Row]) -> Vec<A
 pub const LETTERING_CACHE_DIR: [&str; 2] = ["cache", "lettering"];
 
 /// How they were looked at. Looking differently looks again.
-const LETTERING_READER: &str = "rows-6";
+const LETTERING_READER: &str = "rows-7";
 
 /// The lettering and the panels in each scene's picture, from the cache or
 /// looked for now: no kit and no model, a tenth of a second a picture. A
@@ -3103,16 +3320,24 @@ fn pictures_seen(
         .collect()
 }
 
-/// What was seen, as it is kept: how many rows of lettering, how many balloons
-/// and whether it is one drawing or panels, then a row or a balloon to a line,
-/// a balloon as a row of no letters. The counts, and the end of the last line,
-/// are what tell a picture with no writing from a file that was cut short.
+/// What was seen, as it is kept: how many rows of lettering, how many balloons,
+/// how many insets, whether it is one drawing or panels, the panels, and whether
+/// they are sure; then a row, a balloon or an inset to a line, the last two as
+/// rows of no letters. The counts, and the end of the last line, are what tell a
+/// picture with no writing from a file that was cut short.
 fn format_seen(seen: &Seen) -> String {
     let made_of = if seen.stacked { PANELS } else { ONE_DRAWING };
-    let (rows, balloons) = (seen.rows.len(), seen.balloons.len());
-    let mut text = format!("{rows}\t{balloons}\t{made_of}\n");
-    let balloons = seen.balloons.iter().map(|&area| Row { letters: 0, area });
-    for row in seen.rows.iter().copied().chain(balloons) {
+    let sure = if seen.sure { SURE } else { UNSURE };
+    let mut text = format!(
+        "{}\t{}\t{}\t{made_of}\t{}\t{sure}\n",
+        seen.rows.len(),
+        seen.balloons.len(),
+        seen.insets.len(),
+        seen.page.word(),
+    );
+    let areas = seen.balloons.iter().chain(&seen.insets);
+    let areas = areas.map(|&area| Row { letters: 0, area });
+    for row in seen.rows.iter().copied().chain(areas) {
         text.push_str(&row.line());
         text.push('\n');
     }
@@ -3123,27 +3348,42 @@ fn format_seen(seen: &Seen) -> String {
 const PANELS: &str = "panels";
 /// See [`PANELS`].
 const ONE_DRAWING: &str = "one";
+/// How it says whether its panels are sure.
+const SURE: &str = "sure";
+/// See [`SURE`].
+const UNSURE: &str = "unsure";
 
 /// What [`format_seen`] wrote, or `None` for anything else.
 fn parse_seen(text: &str) -> Option<Seen> {
     let mut lines = text.strip_suffix('\n')?.split('\n');
     let mut first = lines.next()?.split('\t');
     let mut count = || first.next()?.parse::<usize>().ok();
-    let (many, said) = (count()?, count()?);
+    let (many, said, laid) = (count()?, count()?, count()?);
     let stacked = match first.next()? {
         PANELS => true,
         ONE_DRAWING => false,
         _ => return None,
     };
+    let page = Page::parse(first.next()?)?;
+    let sure = match first.next()? {
+        SURE => true,
+        UNSURE => false,
+        _ => return None,
+    };
     let mut rows: Vec<Row> = lines.map(Row::parse).collect::<Option<_>>()?;
-    if rows.len() != many.checked_add(said)? {
+    if first.next().is_some() || rows.len() != many.checked_add(said)?.checked_add(laid)? {
         return None;
     }
-    let balloons = rows.split_off(many).iter().map(|row| row.area).collect();
+    let area = |row: &Row| row.area;
+    let insets = rows.split_off(many + said).iter().map(area).collect();
+    let balloons = rows.split_off(many).iter().map(area).collect();
     Some(Seen {
         rows,
         balloons,
         stacked,
+        page,
+        sure,
+        insets,
     })
 }
 
@@ -3429,6 +3669,7 @@ impl Cuts {
         let (Some(before), Some(&shot)) = (project.scenes.get(at), self.shots.get(at)) else {
             return Ok(None);
         };
+        let before = &*self.of(at, before);
         let Some(geometry) = before.geometry else {
             return Ok(None);
         };
@@ -3437,16 +3678,19 @@ impl Cuts {
         let (num, den) = geometry.sar();
         // Everything the scene before is drawn from and nothing else: the
         // still's bytes, how it measured, its shot, its living picture when it
-        // had one (D-225), and its blurred background when it was a panel
-        // (D-240). Not where the scene was in the film, so moving the two
-        // together renders neither again.
+        // had one (D-225), its blurred background when it was a panel (D-240) or
+        // the part of it that was kept, and its panels when it was a page. Not
+        // where the scene was in the film, so moving the two together renders
+        // neither again.
         let living_key = living
             .as_ref()
             .map_or_else(String::new, |shot| format!(":{}", living_key(shot, before)));
         let panel_key =
-            panel_of(project, before).map_or_else(String::new, |_| format!(":{PANEL_DRAWN}"));
+            place_key(project, before).map_or_else(String::new, |key| format!(":{key}"));
+        let panels = self.panels.get(at).cloned().unwrap_or_default();
+        let lit = lit_key(&panels).map_or_else(String::new, |key| format!(":{key}"));
         let key = format!(
-            "{key}:{content}:{}x{}:{num}/{den}:{}{living_key}{panel_key}",
+            "{key}:{content}:{}x{}:{num}/{den}:{}{living_key}{panel_key}{lit}",
             geometry.width(),
             geometry.height(),
             shot.descriptor(),
@@ -3456,6 +3700,7 @@ impl Cuts {
             geometry,
             shot,
             living,
+            panels,
         };
         Ok(Some((into(Some(previous)), key)))
     }
@@ -3760,8 +4005,8 @@ fn wants_subtitle_file(project: &Project, options: &RenderProjectOptions) -> boo
 /// segment duration, so the caption leaves the screen when the speaking stops
 /// (D-022's padding stays silent in both senses).
 ///
-/// `writing` is where the picture has some, for the looks that keep clear of it
-/// ([`SubtitleTheme::clear_of`]).
+/// `looks` is what there is to keep clear of, at even steps through the scene,
+/// for the looks that do ([`SubtitleTheme::clear_of`]).
 ///
 /// ## Where the timing comes from
 ///
@@ -3789,7 +4034,7 @@ fn captions_for(
     options: &RenderProjectOptions,
     scene: &ResolvedScene,
     audio: &ResolvedAudio,
-    writing: &[Area],
+    looks: &[OnScreen],
     index: u32,
     cancel: &Cancel,
     log: &dyn Diagnostics,
@@ -3810,7 +4055,7 @@ fn captions_for(
     let chosen = options
         .subtitle_placement
         .unwrap_or(project.settings.subtitle_placement);
-    let (placement, lift) = theme.clear_of(writing, chosen, output);
+    let (placement, lift) = theme.clear_of(looks, chosen, output);
     if (placement, lift) != (chosen, 0.0) {
         log.record(
             &Event::info("render", "subtitles moved clear of writing")
@@ -4102,6 +4347,7 @@ fn segment_key(
     transition: Option<&str>,
     living: Option<&str>,
     panel: Option<&str>,
+    lit: Option<&str>,
 ) -> u64 {
     let geometry = format!("{}x{}@{}", output.width(), output.height(), output.fps());
     // D-162. A hardware encoder produces different bytes from the same inputs,
@@ -4173,6 +4419,11 @@ fn segment_key(
     if let Some(panel) = panel {
         fields.push(b"panel");
         fields.push(panel.as_bytes());
+    }
+    // D-255. Likewise only a page that is gone through panel by panel.
+    if let Some(lit) = lit {
+        fields.push(b"lit");
+        fields.push(lit.as_bytes());
     }
 
     // Length-prefixed, not separated: this list ends with an operator's own
@@ -5596,6 +5847,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         assert_ne!(
@@ -5607,6 +5859,7 @@ mod tests {
                 motion,
                 output(),
                 &encode,
+                None,
                 None,
                 None,
                 None,
@@ -5628,6 +5881,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 None
             ),
             "the same scene must key the same, or nothing is ever reused"
@@ -5642,6 +5896,7 @@ mod tests {
                 motion,
                 output(),
                 &encode,
+                None,
                 None,
                 None,
                 None,
@@ -5661,6 +5916,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 None
             ),
             "one more frame"
@@ -5677,6 +5933,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 None
             ),
             "a different move"
@@ -5690,6 +5947,7 @@ mod tests {
                 motion,
                 OutputSpec::new(Aspect::Portrait9x16, 1080, 30).unwrap(),
                 &encode,
+                None,
                 None,
                 None,
                 None,
@@ -5713,10 +5971,33 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 None
             ),
             "a different preset"
         );
+        // D-255: the same shot over the same picture, with panels to light.
+        let left = vec![vec![(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]];
+        let mut wider = left.clone();
+        wider[0][1].0 = 0.6;
+        let lit = |panels: &[Vec<Spot>]| {
+            segment_key(
+                "aaaaaaaaaaaaaaaa",
+                AUDIO,
+                112,
+                motion,
+                output(),
+                &encode,
+                None,
+                None,
+                None,
+                None,
+                lit_key(panels).as_deref(),
+            )
+        };
+        assert_eq!(lit(&[]), base, "a picture without panels keeps its key");
+        assert_ne!(lit(&left), base);
+        assert_ne!(lit(&left), lit(&wider), "the panels are elsewhere");
     }
 
     /// D-162. Choosing hardware must miss the cache; choosing nothing must not.
@@ -5745,6 +6026,7 @@ mod tests {
                     crf: 18,
                     encoder,
                 },
+                None,
                 None,
                 None,
                 None,
@@ -5841,6 +6123,7 @@ mod tests {
                 motion,
                 out,
                 &encode,
+                None,
                 None,
                 None,
                 None,
@@ -5942,6 +6225,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         };
         assert_ne!(
@@ -5963,6 +6247,7 @@ mod tests {
             MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center),
             output(),
             &EncodeSettings::default(),
+            None,
             None,
             None,
             None,
@@ -6910,6 +7195,300 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A page: a panel on the left with its whole height, and two on the right,
+    /// one over the other.
+    fn two_beside_one() -> Page {
+        let page = "columns/0.5/0/0.5/1|one|rows/0.5/0.5/1/0.5|one|one";
+        Page::parse(page).expect("a page")
+    }
+
+    const TOLD: &str = "\"You came back.\" She put the lamp down and shut the door. The rain \
+                        went on. Below, the boats knocked against each other in the dark.";
+
+    /// `a_film` where the second and third pictures are square pages; that they
+    /// are is certain of the second.
+    fn with_pages(root: &Path) -> Project {
+        let mut project = a_film(root, &[PLAIN, TOLD, TOLD, PLAIN], somebody, &[]);
+        for (at, sure) in [(1, true), (2, false)] {
+            project.scenes[at].geometry = SourceGeometry::new(1200, 1200, 1, 1).ok();
+            let seen = Seen {
+                page: two_beside_one(),
+                sure,
+                ..Seen::default()
+            };
+            let name = reading_name(&project.scenes[at], &ImageHashes::default()).expect("a name");
+            keep_reading(
+                &state_folder(&project, LETTERING_CACHE_DIR)
+                    .join(format!("{name}-{LETTERING_READER}.tsv")),
+                &format_seen(&seen),
+            );
+        }
+        project
+    }
+
+    /// D-255. What the pictures are decides which are gone through and in what
+    /// order, `--artwork` before `artwork:`; and only a Recap film does.
+    #[test]
+    fn a_page_is_read_as_the_operator_says_it_is() {
+        let root = scratch("pages");
+        let mut project = with_pages(&root);
+        let quiet = spoonstill_core::diagnostics::Noop;
+        // The middles of a scene's panels, left or right and up or down.
+        let order = |cuts: &Cuts, at: usize| -> Vec<(bool, bool)> {
+            let middle = |panel: &Vec<Spot>| {
+                let many = f64::from(u32::try_from(panel.len()).expect("corners"));
+                let sum = |of: fn(&Spot) -> f64| panel.iter().map(of).sum::<f64>() / many;
+                (sum(|p| p.0) < 0.5, sum(|p| p.1) < 0.4)
+            };
+            cuts.panels[at].iter().map(middle).collect()
+        };
+        let with = |artwork| RenderProjectOptions {
+            artwork,
+            ..recap(&root)
+        };
+        let western = [(true, false), (false, true), (false, false)];
+        let eastern = [(false, true), (false, false), (true, false)];
+        for (artwork, sure, told) in [
+            (None, &western[..], &[][..]),
+            (Some(Artwork::Auto), &western, &[]),
+            (Some(Artwork::Landscape), &[], &[]),
+            (Some(Artwork::Manhwa), &western, &western),
+            (Some(Artwork::Manga), &eastern, &eastern),
+        ] {
+            let cuts = cuts_of(&project, &with(artwork), &quiet);
+            assert_eq!(order(&cuts, 1), sure, "{artwork:?}");
+            assert_eq!(order(&cuts, 2), told, "{artwork:?}");
+            for at in 0..4 {
+                let parts = cuts.panels[at].len();
+                assert_eq!(cuts.shots[at].parts(), parts, "{artwork:?} {at}");
+                assert_eq!(cuts.shots[at].kind == ShotKind::Page, parts > 0);
+            }
+        }
+        project.settings.artwork = Artwork::Manga;
+        assert_eq!(order(&cuts_of(&project, &recap(&root), &quiet), 2), eastern);
+        let cuts = cuts_of(&project, &with(Some(Artwork::Manhwa)), &quiet);
+        assert_eq!(
+            order(&cuts, 2),
+            western,
+            "the command line has the last word"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D-256. The small picture laid over a drawing is gone into, unless the
+    /// operator says that these are no comics, or it is in one panel of a page.
+    #[test]
+    fn a_picture_laid_over_another_is_gone_into_in_a_comic() {
+        let root = scratch("asides");
+        let project = a_film(&root, &[PLAIN, TOLD, TOLD, PLAIN], somebody, &[]);
+        let inset = Area {
+            left: 0.7,
+            top: 0.02,
+            right: 0.98,
+            bottom: 0.4,
+        };
+        let set_in = Seen {
+            insets: vec![inset],
+            ..Seen::default()
+        };
+        let page = Seen {
+            page: two_beside_one(),
+            sure: true,
+            ..set_in.clone()
+        };
+        for (at, seen) in [(1, set_in), (2, page)] {
+            let name = reading_name(&project.scenes[at], &ImageHashes::default()).expect("a name");
+            keep_reading(
+                &state_folder(&project, LETTERING_CACHE_DIR)
+                    .join(format!("{name}-{LETTERING_READER}.tsv")),
+                &format_seen(&seen),
+            );
+        }
+        for (artwork, second, third) in [
+            (None, true, true),
+            (Some(Artwork::Manhwa), true, true),
+            (Some(Artwork::Manga), true, true),
+            (Some(Artwork::Landscape), false, false),
+        ] {
+            let options = RenderProjectOptions {
+                artwork,
+                ..recap(&root)
+            };
+            let shots = cuts_of(&project, &options, &spoonstill_core::diagnostics::Noop).shots;
+            assert_eq!(shots[1].kind == ShotKind::Inset, second, "{artwork:?}");
+            assert_eq!(shots[2].kind == ShotKind::Page, third, "{artwork:?}");
+            assert!([0, 3].iter().all(|at| shots[*at].kind != ShotKind::Inset));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What was made of the pages is in the log: what the operator said the
+    /// pictures were, and which panel is told when — in the film, and not in the
+    /// plan, which was made before anybody knew how long the line takes.
+    #[test]
+    fn the_plan_of_a_page_is_written_down() {
+        let root = scratch("pages-logged");
+        let project = with_pages(&root);
+        let log = Recorded::default();
+        let cuts = cuts_of(&project, &recap(&root), &log);
+        let seconds = 1.5 * cuts.shots[1].seconds();
+        let audio = narration(&root.join("line.wav"), &[(seconds, true)]);
+        for at in 0..2 {
+            planned_and(&project, &recap(&root), Some(&cuts), at, &audio, &log);
+        }
+        let events = log.0.lock().expect("the log");
+        let of = |message: &str| -> Vec<&Event> {
+            events
+                .iter()
+                .filter(|event| event.message == message)
+                .collect()
+        };
+        let value = |event: &Event, name: &str| -> String {
+            let field = event.fields.iter().find(|(key, _)| *key == name);
+            field.map(|(_, value)| value.clone()).expect("a field")
+        };
+        let [page] = of("page planned")[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(value(page, "scene"), "002");
+        assert_eq!(value(page, "panels"), "3");
+        assert_eq!(value(page, "parts"), "3");
+        let [page] = of("page told")[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(value(page, "scene"), "002");
+        let long: f64 = value(page, "seconds").parse().expect("seconds");
+        assert!((long - seconds).abs() < 0.05, "{long} for {seconds}");
+        let told = value(page, "told");
+        let looks: Vec<(&str, f64)> = (told.split(' '))
+            .map(|look| look.split_once('@').expect("a panel and when"))
+            .map(|(look, t)| (look, t.parse().expect("a time")))
+            .filter(|(look, _)| *look != "all")
+            .collect();
+        let order: Vec<&str> = looks.iter().map(|(look, _)| *look).collect();
+        assert_eq!(order, ["1", "2", "3"], "{told}");
+        for (look, t) in looks {
+            let shot = cuts.shots[1].lasting(long);
+            let lit = shot.light(t + 0.02);
+            assert_eq!(lit.from.to_string(), look, "{told}");
+        }
+        let [film] = of("film planned")[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(value(film, "artwork"), "auto");
+        assert_eq!(value(film, "pages"), "1");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A film that crops its pictures has no panel to go to where the panel is
+    /// not on the screen.
+    #[test]
+    fn a_page_that_lost_a_panel_to_the_crop_is_one_picture() {
+        let root = scratch("pages-cropped");
+        let mut project = with_pages(&root);
+        let quiet = spoonstill_core::diagnostics::Noop;
+        assert_eq!(cuts_of(&project, &recap(&root), &quiet).panels[1].len(), 3);
+        project.settings.fit = spoonstill_core::Fit::Crop;
+        project.scenes[1].geometry = SourceGeometry::new(900, 1600, 1, 1).ok();
+        assert!(cuts_of(&project, &recap(&root), &quiet).panels[1].is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D-255. A film that crops keeps the people in it: everything that is
+    /// planned is planned for the part that is kept, the scene is drawn and keyed
+    /// as that part, and so is what the next one dissolves out of. Every other
+    /// film is planned, drawn and keyed as it was.
+    #[test]
+    fn a_film_that_crops_keeps_the_people() {
+        let root = scratch("kept-people");
+        let on_top = |_| {
+            let mut look = somebody(0);
+            look.heads[0].area.top = 0.02;
+            look.heads[0].area.bottom = 0.27;
+            look
+        };
+        let mut project = a_film(&root, &[PLAIN; 3], on_top, &[]);
+        let tall = SourceGeometry::new(1448, 1086, 1, 1).expect("a size");
+        for scene in &mut project.scenes[..2] {
+            scene.geometry = Some(tall);
+        }
+        let audio = narration(&root.join("line.wav"), &[(1.0, true)]);
+        let quiet = spoonstill_core::diagnostics::Noop;
+        let planned = |project: &Project, cuts: &Cuts| -> Vec<SceneRequest> {
+            let plan = |(index, scene)| {
+                plan_scene(
+                    project,
+                    &recap(&root),
+                    "p",
+                    index,
+                    scene,
+                    &audio,
+                    0,
+                    &root,
+                    project.settings.output_spec,
+                    &EncodeSettings::default(),
+                    &ImageHashes::default(),
+                    Some(cuts),
+                    &Cancel::new(),
+                    &quiet,
+                )
+                .expect("a plan")
+                .request
+            };
+            project.scenes.iter().enumerate().map(plan).collect()
+        };
+        // The same film with the middle of every picture kept.
+        let in_the_middle = |cuts: &Cuts| Cuts {
+            kinds: vec![Some(a_transition(Transition::Dissolve)); 3],
+            shots: cuts.shots.clone(),
+            ..Cuts::default()
+        };
+        let as_planned = |cuts: &Cuts| Cuts {
+            places: cuts.places.clone(),
+            ..in_the_middle(cuts)
+        };
+
+        let whole = cuts_of(&project, &recap(&root), &quiet);
+        let same = |cuts: &Cuts, project: &Project| -> Vec<bool> {
+            let (one, other) = (
+                planned(project, &as_planned(cuts)),
+                planned(project, &in_the_middle(cuts)),
+            );
+            (one.iter().zip(&other))
+                .map(|(a, b)| a.out == b.out)
+                .collect()
+        };
+        assert_eq!(same(&whole, &project), [true; 3], "it does not crop");
+        assert!(planned(&project, &whole)[0].source_geometry == Some(tall));
+
+        project.settings.fit = Fit::Crop;
+        let cropped = cuts_of(&project, &recap(&root), &quiet);
+        for (index, face) in cropped.faces.iter().enumerate() {
+            assert!(
+                face.len() == 1 && face[0].top > 0.0 && face[0].bottom < 1.0,
+                "scene {index} is planned without its face: {face:?}"
+            );
+        }
+        // 003 fills the frame and is cut nowhere, but dissolves out of one that is.
+        assert_eq!(same(&cropped, &project), [false; 3]);
+        let drawn = planned(&project, &as_planned(&cropped));
+        let kept = |geometry: Option<SourceGeometry>| {
+            geometry.and_then(|geometry| geometry.off_the_middle())
+        };
+        let up = kept(drawn[0].source_geometry).expect("kept further up").1;
+        assert!(up < 0.3, "{up}");
+        assert_eq!(kept(drawn[2].source_geometry), None);
+        let before = drawn[2]
+            .transition
+            .as_ref()
+            .and_then(|cut| cut.previous.as_ref());
+        assert_eq!(
+            kept(before.map(|before| before.geometry)).map(|k| k.1),
+            Some(up)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A balloon where somebody's face is, is their face; what the kit knows to
     /// be a thought is not said a second time.
     #[test]
@@ -6960,6 +7539,18 @@ mod tests {
         index: usize,
         audio: &ResolvedAudio,
     ) -> SceneRequest {
+        let quiet = spoonstill_core::diagnostics::Noop;
+        planned_and(project, options, cuts, index, audio, &quiet)
+    }
+
+    fn planned_and(
+        project: &Project,
+        options: &RenderProjectOptions,
+        cuts: Option<&Cuts>,
+        index: usize,
+        audio: &ResolvedAudio,
+        log: &dyn Diagnostics,
+    ) -> SceneRequest {
         plan_scene(
             project,
             options,
@@ -6974,7 +7565,7 @@ mod tests {
             &ImageHashes::default(),
             cuts,
             &Cancel::new(),
-            &spoonstill_core::diagnostics::Noop,
+            log,
         )
         .expect("a plan")
         .request
@@ -7211,6 +7802,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// D-255. A living picture is held still where it is written on and where a
+    /// drawing is set into it, and a page of panels does not live at all: near
+    /// and far are not apart across a gutter.
+    #[test]
+    fn a_drawing_set_into_a_picture_is_held_still_and_a_page_does_not_live() {
+        let root = scratch("insets");
+        let project = a_film(&root, &[PLAIN; 3], somebody, &[]);
+        let name =
+            |at: usize| reading_name(&project.scenes[at], &ImageHashes::default()).expect("a name");
+        let maps = state_folder(&project, DEPTH_CACHE_DIR);
+        std::fs::create_dir_all(&maps).expect("a folder of maps");
+        let mut map = b"SSDEPTH1".to_vec();
+        for side in [16u32, 9] {
+            map.extend(side.to_le_bytes());
+        }
+        map.extend(vec![0xffu8; 2 * 16 * 9 + 2 * 64 * 64]);
+        for at in 0..3 {
+            std::fs::write(maps.join(format!("{}-{DEPTH_READER}.bin", name(at))), &map)
+                .expect("write a map");
+        }
+        let inset = Area {
+            left: 0.7,
+            top: 0.1,
+            right: 0.95,
+            bottom: 0.4,
+        };
+        let set_in = Seen {
+            rows: vec![SIGN],
+            insets: vec![inset],
+            ..Seen::default()
+        };
+        let page = Seen {
+            page: two_beside_one(),
+            sure: true,
+            ..Seen::default()
+        };
+        for (at, seen) in [(1, set_in), (2, page)] {
+            let kept = format!("{}-{LETTERING_READER}.tsv", name(at));
+            keep_reading(
+                &state_folder(&project, LETTERING_CACHE_DIR).join(kept),
+                &format_seen(&seen),
+            );
+        }
+        let cuts = plan_cuts(
+            &project,
+            &RenderProjectOptions {
+                living: Some(true),
+                ..recap(&root)
+            },
+            "p",
+            &[0; 3],
+            &ImageHashes::default(),
+            &Tools::at("/nonexistent/ffmpeg", "/nonexistent/ffprobe"),
+            &Cancel::new(),
+            &spoonstill_core::diagnostics::Noop,
+            &|_| {},
+        )
+        .expect("a planned film");
+        let still = |at: usize| cuts.living[at].as_ref().map(|living| living.still.clone());
+        assert_eq!(still(0), Some(vec![]));
+        let held = still(1).expect("a picture that lives");
+        assert!(held.contains(&inset) && held.len() == 2, "{held:?}");
+        assert_eq!(still(2), None, "a page");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// D-254. What was kept about a picture is used while it is whole, for
     /// every scene that shows it; a map that is damaged is not. What is not
     /// kept and cannot be looked at now is said once, and is nothing.
@@ -7331,6 +7988,9 @@ mod tests {
                 ..SIGN.area
             }],
             stacked: true,
+            page: two_beside_one(),
+            sure: true,
+            insets: vec![SIGN.area],
         };
         let kept = format_seen(&two);
         assert_eq!(parse_seen(&kept), Some(two));
@@ -7339,12 +7999,17 @@ mod tests {
         for damaged in [
             "",
             "\n",
-            "0\t1\tone\n",
-            "1\t0\tone\n",
-            "x\t0\tone\n",
-            "0\t0\ton\n",
-            "0\tone\n",
-            "0\t0\n",
+            "0\t1\t0\tone\tone\tsure\n",
+            "1\t0\t0\tone\tone\tsure\n",
+            "0\t0\t1\tone\tone\tsure\n",
+            "x\t0\t0\tone\tone\tsure\n",
+            "0\t0\t0\ton\tone\tsure\n",
+            "0\t0\t0\tone\ton\tsure\n",
+            "0\t0\t0\tone\tone\tsur\n",
+            "0\t0\t0\tone\tone\tsure\tone\n",
+            "0\t0\t0\tone\tone\n",
+            // What was kept before a picture had panels.
+            "0\t0\tone\n",
             "0\n",
         ] {
             assert_eq!(parse_seen(damaged), None, "{damaged:?}");

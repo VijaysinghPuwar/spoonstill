@@ -194,6 +194,9 @@ struct ProjectView {
     subtitle_file: bool,
     /// Which camera it names (D-220): `classic` or `recap`.
     camera: String,
+    /// What it says its pictures are (D-255): `auto`, `landscape`, `manhwa` or
+    /// `manga`.
+    artwork: String,
     /// What it makes of a picture that is not its shape (D-240): `blur` or
     /// `crop`.
     fit: String,
@@ -1260,6 +1263,7 @@ async fn validate_project_inner(
             subtitle_placement: project.settings.subtitle_placement.as_str().to_owned(),
             subtitle_file: project.settings.subtitle_file,
             camera: project.settings.camera.as_str().to_owned(),
+            artwork: project.settings.artwork.as_str().to_owned(),
             fit: project.settings.fit.as_str().to_owned(),
             found: {
                 // A scene "has" text when it is spoken or recorded, and a
@@ -2255,6 +2259,10 @@ struct RenderRequest {
     /// Move the camera this way, for this run only (D-220). `None` leaves the
     /// project's own.
     camera: Option<String>,
+    /// What the pictures are under the Recap camera, for this run only (D-255).
+    /// `None` leaves the project's own.
+    #[serde(default)]
+    artwork: Option<String>,
     /// Living pictures under the Recap camera (D-225). `None` is on.
     #[serde(default)]
     living: Option<bool>,
@@ -2275,6 +2283,20 @@ fn cameras() -> Vec<ThemeView> {
             id: camera.as_str().to_owned(),
             description: camera.description().to_owned(),
             default: camera == spoonstill_core::Camera::default(),
+            word_timed: false,
+        })
+        .collect()
+}
+
+/// What pictures can be, for the Output screen's chooser (D-255).
+#[tauri::command]
+fn artworks() -> Vec<ThemeView> {
+    spoonstill_core::Artwork::ALL
+        .into_iter()
+        .map(|artwork| ThemeView {
+            id: artwork.as_str().to_owned(),
+            description: artwork.description().to_owned(),
+            default: artwork == spoonstill_core::Artwork::default(),
             word_timed: false,
         })
         .collect()
@@ -2492,6 +2514,7 @@ async fn render_project_inner(
         fit,
         provider,
         camera,
+        artwork,
         living,
         transitions,
         voice_speed,
@@ -2505,6 +2528,12 @@ async fn render_project_inner(
             spoonstill_core::Camera::parse(&name)
                 .ok_or_else(|| format!("{name:?} is not a camera. It is classic or recap."))?,
         ),
+    };
+    let artwork = match artwork.filter(|a| !a.is_empty()) {
+        None => None,
+        Some(name) => Some(spoonstill_core::Artwork::parse(&name).ok_or_else(|| {
+            format!("{name:?} is not a kind of picture. It is auto, landscape, manhwa or manga.")
+        })?),
     };
     let fit = match fit.filter(|f| !f.is_empty()) {
         None => None,
@@ -2585,6 +2614,7 @@ async fn render_project_inner(
                 voice: voice.filter(|v| !v.is_empty()),
                 provider,
                 camera,
+                artwork,
                 living,
                 transitions,
                 fit,
@@ -3066,6 +3096,7 @@ fn main() {
             move_scene,
             subtitle_themes,
             cameras,
+            artworks,
             voice_kit,
             output_formats,
             subtitle_preview,

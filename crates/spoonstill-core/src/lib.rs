@@ -27,11 +27,14 @@ pub mod geometry;
 pub mod gutter;
 pub mod hash;
 pub mod hindi;
+pub mod inset;
+pub mod keep;
 pub mod language;
 pub mod lettering;
 pub mod living;
 pub mod look;
 pub mod motion;
+pub mod panels;
 pub mod path_safety;
 pub mod phrase;
 pub mod project;
@@ -39,6 +42,7 @@ pub mod remedy;
 pub mod shot;
 pub mod speech;
 pub mod timing;
+mod tour;
 pub mod transition;
 pub mod window;
 
@@ -48,6 +52,7 @@ pub use geometry::{
     Aspect, Fit, GeometryError, OutputSpec, PRESCALE_FACTOR, Panel, Resolution, SourceGeometry,
 };
 pub use motion::{Anchor, Camera, MotionKind, MotionSeed, MotionSpec, build_filter};
+pub use panels::Artwork;
 pub use path_safety::{PathError, RealPath, resolve_within};
 pub use project::{
     AudioSource, MotionRequest, Problem, ProblemKind, ProviderId, SceneDraft, SceneId, SceneSpec,

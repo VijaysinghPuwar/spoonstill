@@ -11,13 +11,14 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use spoonstill_core::direct::{Scene, direct};
+use spoonstill_core::keep::keeping;
 use spoonstill_core::lettering::{Area, Words};
 use spoonstill_core::living::Living;
 use spoonstill_core::look::SceneEnergy;
 use spoonstill_core::motion::{Anchor, Camera, MotionKind, MotionSpec};
 use spoonstill_core::shot::{Key, Shot, ShotKind};
 use spoonstill_core::window::Window;
-use spoonstill_core::{Aspect, Fit, OutputSpec};
+use spoonstill_core::{Aspect, Fit, OutputSpec, SourceGeometry};
 use spoonstill_media::living::LivingShot;
 use spoonstill_media::scene::{Cancel, SceneRequest, render_scene};
 
@@ -272,6 +273,74 @@ fn a_shot_is_where_it_says_in_every_frame() {
     }
 }
 
+/// D-255. A picture as wide as an old television, with somebody's head at the
+/// top of it, in a film that crops: what is on the screen is the part that was
+/// kept, and the head is where everything else is told that it is.
+#[test]
+fn a_film_that_crops_shows_the_part_that_was_kept() {
+    let output = OutputSpec::new(Aspect::Landscape16x9, 360, 30).expect("360p");
+    let dir = common::out_dir("recap-camera-kept");
+    let still = dir.join("tall.png");
+    let mut c = spoonstill_media::command::FfmpegCommand::new(common::tools().ffmpeg());
+    c.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .arg("-i")
+        .arg("color=black:s=1200x900,drawbox=x=450:y=45:w=300:h=150:color=white:t=fill")
+        .args(["-frames:v", "1"])
+        .arg(&still);
+    common::run(c);
+    let head = Area {
+        left: 450.0 / 1200.0,
+        top: 45.0 / 900.0,
+        right: 750.0 / 1200.0,
+        bottom: 195.0 / 900.0,
+    };
+    let picture = SourceGeometry::new(1200, 900, 1, 1).expect("a size");
+    let kept = keeping(picture, &output, &[head], &[]);
+    let hold = Shot::new(
+        ShotKind::Slide,
+        &[key(0.0, 1.0, 0.5, 0.5), key(1.0, 1.0, 0.5, 0.5)],
+        0.5,
+    );
+    let shown = |name: &str, geometry: SourceGeometry| {
+        let out = dir.join(format!("{name}.mp4"));
+        let narration = common::narration(1.0);
+        let mut request = SceneRequest::new(still.clone(), narration, out.clone(), output);
+        request.motion = Some(recap(hold));
+        request.fit = Fit::Crop;
+        request.source_geometry = Some(geometry);
+        request.encode.preset = "veryfast".to_string();
+        let log = spoonstill_core::diagnostics::Noop;
+        render_scene(
+            &common::tools(),
+            &request,
+            &Cancel::new(),
+            &log,
+            &mut |_| {},
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let film = common::luma(&out, 640, 360);
+        // Its first row and its last, down the middle of the frame.
+        let white: Vec<usize> = (0..360).filter(|y| film[10][y * 640 + 320] > 128).collect();
+        let (first, last) = (white[0], white[white.len() - 1]);
+        (
+            (first + last + 1) as f64 / 720.0,
+            (last + 1 - first) as f64 / 360.0,
+        )
+    };
+    let whole = (head.bottom - head.top) * 4.0 / 3.0;
+    let (at, high) = shown("kept", kept);
+    let wanted = kept.on_frame(&output, Fit::Crop, head.middle()).1;
+    assert!(
+        (high - whole).abs() < 0.01,
+        "{high:.3} of it, not {whole:.3}"
+    );
+    assert!((at - wanted).abs() < 0.01, "at {at:.3}, not {wanted:.3}");
+    // The middle of the picture, an eighth of it further down, cuts it off.
+    let (_, middle) = shown("middle", picture);
+    let left = (head.bottom - 0.125) * 4.0 / 3.0;
+    assert!((middle - left).abs() < 0.01, "{middle:.3}, not {left:.3}");
+}
+
 /// The director's own shots of every kind, for two people, a bubble, and what
 /// is said of them.
 fn planned() -> Vec<Shot> {
@@ -329,6 +398,9 @@ fn planned() -> Vec<Shot> {
             panel: None,
             to_read: of(17),
             stacked: false,
+            page: vec![],
+            insets: vec![],
+            aside: None,
             blow: of(9),
             most: 1.9,
             lives: !of(3),
