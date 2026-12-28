@@ -64,6 +64,14 @@ pub enum PictureError {
         /// How many scenes from there on are waiting.
         waiting: usize,
     },
+    /// One of several numbered pictures names a scene that has a picture
+    /// (D-257).
+    Taken {
+        /// The file.
+        picture: PathBuf,
+        /// The scene its number names.
+        scene: String,
+    },
     /// Moving a picture onto the scene it is already on.
     SameScene {
         /// The scene.
@@ -107,6 +115,15 @@ impl std::fmt::Display for PictureError {
                  waiting for one — nothing was changed",
                 if *waiting == 1 { "" } else { "s" },
                 if *waiting == 1 { "is" } else { "are" }
+            ),
+            PictureError::Taken { picture, scene } => write!(
+                f,
+                "{} is numbered for scene {scene}, which already has a picture \
+                 — nothing was changed. Drop it on that scene alone to replace it",
+                picture
+                    .file_name()
+                    .unwrap_or(picture.as_os_str())
+                    .to_string_lossy()
             ),
             PictureError::NoPicture { scene } => {
                 write!(f, "scene {scene} has no picture")
@@ -401,6 +418,17 @@ impl Filled {
             ),
             _ => "No picture was placed.".to_owned(),
         };
+        let replaced = self.placed.iter().filter(|p| p.replaced.is_some()).count();
+        if replaced > 0 {
+            line.push_str(&format!(
+                " {} in {REMOVED_DIR}/.",
+                if replaced == 1 {
+                    "The old one is".to_owned()
+                } else {
+                    format!("The {replaced} old ones are")
+                }
+            ));
+        }
         if let Some(why) = &self.stopped {
             line.push_str(&format!(" Stopped: {why}"));
         }
@@ -408,14 +436,21 @@ impl Filled {
     }
 }
 
-/// Put several pictures down at once (D-194): the first on scene `from` if it
-/// is waiting for one, and each next one on the next scene **still waiting
-/// for a picture** — never over a picture already there. In the order given,
-/// which is the order the operator dragged them in.
+/// Put several pictures down at once (D-194), on scene `from` and the ones
+/// after it that are **still waiting for a picture** — never over a picture
+/// already there.
 ///
-/// Refused before anything changes when any file is not a picture, or when
-/// fewer scenes are waiting than there are pictures: a drop that half lands is
-/// the mistake this exists to make hard.
+/// In the order of their names, `2.png` before `10.png`: the order a file
+/// manager hands over a drag in is its own, and Windows begins with the file
+/// the pointer was on, so four pictures dragged by the fourth put picture 4 on
+/// the first scene (D-257). And when the lowest of their numbers is the scene
+/// they were put on, the numbers are the scenes: `1, 2, 4` dropped on scene 1
+/// leaves scene 3 waiting for the picture that did not come.
+///
+/// Refused before anything changes when any file is not a picture, when fewer
+/// scenes are waiting than there are pictures, or when a number names a scene
+/// that has one: a drop that half lands is the mistake this exists to make
+/// hard.
 ///
 /// # Errors
 ///
@@ -427,30 +462,88 @@ pub fn fill(
     sources: &[PathBuf],
     media: &dyn MediaCheck,
 ) -> Result<Filled, PictureError> {
-    if let Some(bad) = sources
-        .iter()
-        .find(|s| !arrange::has_extension(s, &IMAGE_EXTENSIONS) || !s.is_file())
-    {
-        return Err(PictureError::NotAPicture { path: bad.clone() });
-    }
     let all = arrange::scenes(root)?;
     let start = find(&all, from)?;
-    let targets: Vec<String> = all[start..]
+    let mut sources = sources.to_vec();
+    crate::ingest::in_the_order_of_their_names(&mut sources);
+    let pairs = plan(&all, start, sources)?;
+    put(root, &pairs, media)
+}
+
+/// Which scene each of several pictures goes on, for [`fill`].
+fn plan(
+    all: &[Scene],
+    start: usize,
+    sources: Vec<PathBuf>,
+) -> Result<Vec<(PathBuf, String)>, PictureError> {
+    if let Some(numbers) = numbered_from(all[start].number, &sources) {
+        return sources
+            .into_iter()
+            .zip(numbers)
+            .map(|(picture, number)| {
+                let scene = &all[find(all, &number.to_string())?];
+                if picture_of(scene).is_some() {
+                    return Err(PictureError::Taken {
+                        picture,
+                        scene: scene.id.clone(),
+                    });
+                }
+                Ok((picture, scene.id.clone()))
+            })
+            .collect();
+    }
+    let waiting: Vec<String> = all[start..]
         .iter()
         .filter(|scene| picture_of(scene).is_none())
         .take(sources.len())
         .map(|scene| scene.id.clone())
         .collect();
-    if targets.len() < sources.len() {
+    if waiting.len() < sources.len() {
         return Err(PictureError::NotEnoughWaiting {
             from: all[start].id.clone(),
             pictures: sources.len(),
-            waiting: targets.len(),
+            waiting: waiting.len(),
         });
     }
+    Ok(sources.into_iter().zip(waiting).collect())
+}
 
-    let mut placed = Vec::with_capacity(sources.len());
-    for (scene, source) in targets.iter().zip(sources) {
+/// Each picture's own number, when every one has a different one and the
+/// lowest is `first`, the scene they were put on.
+fn numbered_from(first: usize, sources: &[PathBuf]) -> Option<Vec<usize>> {
+    let numbers = sources
+        .iter()
+        .map(|picture| crate::ingest::scene_number(picture))
+        .collect::<Option<Vec<usize>>>()?;
+    let mut seen = std::collections::HashSet::new();
+    let their_own =
+        numbers.iter().min() == Some(&first) && numbers.iter().all(|number| seen.insert(*number));
+    their_own.then_some(numbers)
+}
+
+/// Put each of these pictures on the scene named beside it, over whatever is
+/// there: a picture that is replaced goes to `removed/` ([`set`]).
+///
+/// What [`fill`] does once it has decided, and what an import offers for the
+/// pictures whose scenes already had one ([`crate::ingest::Ingested::held`]).
+///
+/// # Errors
+///
+/// [`PictureError::NotAPicture`] before anything changes; a picture that fails
+/// part-way is in [`Filled::stopped`], with everything before it placed.
+pub fn put(
+    root: &Path,
+    pairs: &[(PathBuf, String)],
+    media: &dyn MediaCheck,
+) -> Result<Filled, PictureError> {
+    if let Some((bad, _)) = pairs
+        .iter()
+        .find(|(s, _)| !arrange::has_extension(s, &IMAGE_EXTENSIONS) || !s.is_file())
+    {
+        return Err(PictureError::NotAPicture { path: bad.clone() });
+    }
+    let mut placed = Vec::with_capacity(pairs.len());
+    for (source, scene) in pairs {
         match set(root, scene, source, media) {
             Ok(done) => placed.push(done),
             Err(why) => {
@@ -1000,6 +1093,95 @@ mod tests {
             "a scene with a picture is never touched"
         );
         assert!(done.summary().contains("002 to 003"), "{}", done.summary());
+    }
+
+    /// Every row of `tests/drops.json`, which is also what the window's label is
+    /// checked against (`scripts/ui-pictures.mjs`): what it says while the
+    /// pictures are held is what letting go does (D-257).
+    #[test]
+    fn several_pictures_go_where_the_window_says_they_will() {
+        #[derive(serde::Deserialize)]
+        struct Drop {
+            say: String,
+            done: Vec<String>,
+            waiting: Vec<String>,
+            on: String,
+            files: Vec<String>,
+            goes: Option<Vec<String>>,
+            order: Option<Vec<String>>,
+        }
+        let drops: Vec<Drop> =
+            serde_yaml_ng::from_str(include_str!("../tests/drops.json")).expect("the table");
+        for (at, drop) in drops.iter().enumerate() {
+            let s = Scratch::new(&format!("drops-{at}"), &[]);
+            fs::create_dir_all(s.root()).expect("p");
+            for scene in drop.done.iter().chain(&drop.waiting) {
+                fs::write(s.root().join(format!("{scene}.txt")), scene).expect("a line");
+            }
+            for scene in &drop.done {
+                fs::write(s.root().join(format!("{scene}.png")), "OLD").expect("a picture");
+            }
+            let sources: Vec<PathBuf> = drop
+                .files
+                .iter()
+                .map(|name| {
+                    let path = s.0.join("in").join(name);
+                    fs::write(&path, name).expect("a picture");
+                    path
+                })
+                .collect();
+            let before = s.listing();
+
+            let done = fill(&s.root(), &drop.on, &sources, &Looks);
+
+            let Some(goes) = &drop.goes else {
+                assert!(done.is_err(), "{}", drop.say);
+                assert_eq!(s.listing(), before, "{}", drop.say);
+                continue;
+            };
+            let done = done.unwrap_or_else(|e| panic!("{}: {e}", drop.say));
+            assert!(done.stopped.is_none(), "{}", drop.say);
+            let mut order = drop.files.clone();
+            order.sort();
+            for (scene, name) in goes.iter().zip(drop.order.as_ref().unwrap_or(&order)) {
+                let file = done
+                    .placed
+                    .iter()
+                    .find(|placed| placed.scene == *scene)
+                    .unwrap_or_else(|| panic!("{}: nothing on {scene}", drop.say));
+                assert_eq!(&s.read(&file.file), name, "{}: scene {scene}", drop.say);
+            }
+            for scene in &drop.done {
+                assert_eq!(s.read(&format!("{scene}.png")), "OLD", "{}", drop.say);
+            }
+        }
+    }
+
+    /// What an import offers for the pictures it left alone: each goes on its
+    /// own scene, the old ones are kept, and one Undo takes it all back.
+    #[test]
+    fn pictures_that_were_held_replace_and_undo_as_one() {
+        let s = project("held");
+        for name in ["1.jpeg", "4.png"] {
+            fs::write(s.0.join("in").join(name), format!("NEW-{name}")).expect("write");
+        }
+        let before = s.listing();
+        let report =
+            crate::add_media(&s.root(), &[s.0.join("in/1.jpeg"), s.0.join("in/4.png")]).unwrap();
+        assert_eq!(report.held.len(), 2, "{report:?}");
+        assert_eq!(s.listing(), before);
+
+        let done = put(&s.root(), &report.held, &Looks).expect("replaces");
+        assert_eq!(s.read("001.jpeg"), "NEW-1.jpeg");
+        assert_eq!(s.read("004.png"), "NEW-4.png");
+        assert_eq!(
+            done.summary(),
+            "2 pictures put on scenes 001 to 004. The 2 old ones are in removed/."
+        );
+
+        undo(&s.root(), &Change::Placed(done.placed)).expect("one undo");
+        assert_eq!(s.read("001.jpeg"), "PIC-1");
+        assert_eq!(s.read("004.png"), "PIC-4");
     }
 
     #[test]

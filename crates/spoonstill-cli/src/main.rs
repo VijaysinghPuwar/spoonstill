@@ -100,6 +100,12 @@ struct AddArgs {
     /// Photos, recordings and `.txt` scripts, or folders of them.
     #[arg(value_name = "FILE", required = true)]
     media: Vec<PathBuf>,
+
+    /// Where a photo is numbered for a scene that already has another
+    /// picture, replace that picture. The old one goes to removed/. Without
+    /// it such a photo is not added (D-257).
+    #[arg(long)]
+    replace: bool,
 }
 
 #[derive(Debug, Args)]
@@ -678,7 +684,7 @@ impl Command {
 fn dispatch(command: Command) -> Result<(), String> {
     match command {
         Command::New(args) => new_project(args),
-        Command::Add(args) => add_media(&args.project, &args.media),
+        Command::Add(args) => add_media(&args.project, &args.media, args.replace),
         Command::ImportChapter(args) => import_chapter(&args),
         Command::Picture(args) => picture(&args),
         Command::Remove(args) => remove_scenes(&args.project, &args.scenes),
@@ -714,7 +720,7 @@ fn new_project(args: NewArgs) -> Result<(), String> {
         );
         return Ok(());
     }
-    add_media(&root, &args.media)
+    add_media(&root, &args.media, false)
 }
 
 /// `still add DIR FILE...` — copy media in under names the renderer pairs.
@@ -872,8 +878,8 @@ fn minutes(seconds: f64) -> String {
     }
 }
 
-fn add_media(root: &std::path::Path, media: &[PathBuf]) -> Result<(), String> {
-    let report = spoonstill_app::add_media(root, media).map_err(|e| e.to_string())?;
+fn add_media(root: &std::path::Path, media: &[PathBuf], replace: bool) -> Result<(), String> {
+    let mut report = spoonstill_app::add_media(root, media).map_err(|e| e.to_string())?;
 
     for image in &report.images {
         // A `.txt` beside a recording is the scene's caption (D-106), and this
@@ -927,6 +933,16 @@ fn add_media(root: &std::path::Path, media: &[PathBuf]) -> Result<(), String> {
             name_of(source)
         );
     }
+    // Numbered for a scene that has another picture (D-257).
+    if !replace {
+        for (source, scene) in &report.held {
+            println!(
+                "  {:<12} {}  —  scene {scene} already has another picture",
+                "not added",
+                name_of(source)
+            );
+        }
+    }
     // Numbered lines nothing here had a picture for (D-236): scenes already,
     // and the numbers a later picture will be matched against.
     for file in &report.waiting {
@@ -952,7 +968,36 @@ fn add_media(root: &std::path::Path, media: &[PathBuf]) -> Result<(), String> {
             if media.len() == 1 { "" } else { "s" }
         ));
     }
+    if replace && !report.held.is_empty() {
+        let done = spoonstill_app::picture::put(
+            root,
+            &report.held,
+            &spoonstill_app::ProbeCheck::from_env(),
+        )
+        .map_err(|e| e.to_string())?;
+        for placed in &done.placed {
+            println!("  {}", placed.summary());
+        }
+        if let Some(why) = done.stopped {
+            return Err(why.to_string());
+        }
+        report.held.clear();
+        if report.is_empty() {
+            return Ok(());
+        }
+    }
     println!("  {}", report.summary());
+    if !report.held.is_empty() {
+        println!(
+            "  note: to replace {}, add {} again with `--replace`",
+            if report.held.len() == 1 {
+                "that picture"
+            } else {
+                "those pictures"
+            },
+            if report.held.len() == 1 { "it" } else { "them" }
+        );
+    }
 
     if report.audio_without_image > 0 {
         println!(

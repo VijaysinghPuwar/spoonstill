@@ -1224,12 +1224,11 @@ dependencies = [
 
 [[package]]
 name = "field-offset"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
+checksum = "ad8997c5852f91b33ca373ba3682ce7bb3f17e42f92b801a138cd9ecec0b596c"
 dependencies = [
  "memoffset",
- "rustc_version",
 ]
 
 [[package]]
@@ -3947,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "spoonstill-app"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "csv",
  "objc2",
@@ -3963,7 +3962,7 @@ dependencies = [
 
 [[package]]
 name = "spoonstill-cli"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "clap",
  "ctrlc",
@@ -3975,11 +3974,11 @@ dependencies = [
 
 [[package]]
 name = "spoonstill-core"
-version = "0.1.41"
+version = "0.1.42"
 
 [[package]]
 name = "spoonstill-desktop"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "serde",
  "serde_json",
@@ -3994,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "spoonstill-media"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "fontdue",
  "harfrust",
@@ -4005,14 +4004,14 @@ dependencies = [
 
 [[package]]
 name = "spoonstill-state"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "spoonstill-core",
 ]
 
 [[package]]
 name = "spoonstill-tts"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "spoonstill-core",
  "spoonstill-media",

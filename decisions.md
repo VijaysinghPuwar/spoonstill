@@ -13816,3 +13816,122 @@ before; and on the pictures.
 **Not done.** 30 of the 51 are not found, or not alone in a corner, or too small. When
 the line speaks of the small picture first, the camera is there late. In a corner at
 the foot a caption can lie on the edge of it.
+
+### D-257 — A picture's own number decides its scene, and the window shows the picture that is there · Accepted
+
+**Reported 2026-12-28**: *"some image are getting jumbled up, like image one is
+showing in at the place of image 4."*
+
+**The films were right.** Every scene of the author's four last films was compared
+with the project's pictures: each shows its own. So were three films made with
+0.1.41, frame by frame. What was wrong was the project before it was rendered, and
+the window's picture of it. Both were reproduced on 0.1.41 first.
+
+**1. An import moved a picture to the next free scene.** With scenes 1 to 3 done and
+4 waiting, a new `1.png` was put on scene 4, and the summary said it had been added.
+D-236 believed the numbers in a drop only when every one of them fitted, and took the
+order otherwise, so one odd file moved all that came after it: a picture made again,
+one with no number, two with the same number, a gap in an empty project, or a name
+like `scene_4.png`. Several dropped on a row went down in the order the file manager
+handed them over, which on Windows begins with the one under the pointer.
+
+Now a number that is believed is never moved on. The picture goes to the scene its
+number names; if that scene has another one it is **not added**, and the summary says
+which. The window then offers *Replace* for those, as one change with one Undo and
+the old ones in `removed/`; the command line has `still add --replace`. `scene_4.png`
+and `Image 4.png` are numbers too. `IMG_0004.jpg` is not: that is a camera counting.
+Several dropped on a row go down in the order of their names, and by their numbers
+when the lowest is the row they were put on.
+
+A second batch that starts again from 1 cannot be told from the first one made anew.
+It is still added at the end when no scene is waiting, as it was. While scenes wait,
+guessing wrong puts pictures on the wrong lines, so it is said instead. That
+replaces D-236's rule, and the test that asked for it: `a_second_batch_that_counts_
+from_one_is_appended` is now two tests, one for each case.
+
+**2. The window went on showing the picture before.** A move, a swap, a replacement
+and an Undo all leave another picture under the same file name, and a webview keeps
+what it has for an address. The film had picture 1 and the row showed picture 4. The
+address now carries what is different about the file: its length, the moment it was
+written, and on a Mac its own number on the disk.
+
+**Checked by** six hundred random drops on half-done projects (no scene is given a
+picture numbered for another, nothing that was there changes, every file is
+accounted for), and one table of drops, `app/tests/drops.json`, that both the
+program and the window's label are held to: what it says while pictures are held
+over it is what letting go does. Each rule was taken out again, and a test failed.
+
+**Not done.** Files put into the folder by hand are read as they are named: `1.png`
+beside `001.txt` is two scenes. Taking a scene out still renumbers the ones after it,
+so pictures made for the old numbers no longer fit; nothing can see that.
+
+### D-258 — Captions that pop in and pop out, and a preview that plays them · Accepted
+
+**Reported 2026-12-28**: *"there is no good subtitle like pop in or out."*
+
+There were two looks that said they popped, and they went from 115% to 100% of their
+size in four frames, which nobody sees. Nothing had a way out at all: every caption
+was there until the next one was.
+
+**What others do**, read before anything was drawn. The components people copy
+(Remotion's *Popping Word Captions* and its TikTok template) set a few heavy words
+with a thick black edge, come up from about 80% in four or five frames, light the
+word being said, and just stop. The curve in common use for a spring goes past the
+end by about a tenth and comes back in a quarter of a second. Way out: shorter than
+the way in, faster and faster, with no spring. CapCut keeps *In* and *Out* as
+separate choices. Two things argue the other way, and are why one of the six is
+quiet: a study of highlighted captions (arXiv 2307.05870) found most people would
+rather have plain ones for a story, and the author's own example film does not
+animate its captions at all. How much longer people watch because of any of this is
+claimed in many places and shown in none we found, so it is not claimed here.
+
+**Six looks.**
+
+| | |
+|---|---|
+| `bounce` | up to four white capitals spring up together; the word being said is yellow and hops |
+| `wordpop` | each word springs up as it is said; then the line pops away |
+| `comic` | yellow comic lettering (Bangers) at a slant, with a hard shadow, for manga and manhwa |
+| `bubble` | a white speech balloon up out of the foot of the frame and back; the word said is red |
+| `slam` | a red word or two at a time, very large, landing from twice the size |
+| `float` | whole phrases that rise and fade in, and float off as they fade out |
+
+They start from about half size and go past it by five to fifteen hundredths, so it
+is seen at 30 frames a second.
+
+All of them keep off writing in the picture (D-248), and what they keep off with is
+all of what is drawn: the hop, both ends of the slant, and the box. At first it was
+the words alone, and on a page of the author's own the box of `bubble` was over the
+tops of the letters that its words had moved up for.
+
+**A caption arrives and leaves inside its own time** (`Pose`, `Highlight::arriving`,
+`Highlight::leaving`). It is on its way in on its first frame and on its way out on
+its last, and the next one's first is the frame after, so two are never up at once
+and there is no hole between them. The way out takes about a tenth of a second, and
+never more than a third of the time the last word is up: a word said quickly is
+read, not swallowed.
+
+**The line is set once, at its full size, and that picture is moved.** The looks
+before these set the type again at every size, which rounds each letter to its own
+pixel: over a twentieth that is not seen, over half it shakes. Averaging is by how
+solid each pixel is, or every letter would get a dark edge.
+
+**The looks that were there did not change by a pixel**, nor did their cache keys:
+5,280 lines of them, in three shapes, at three frame rates and two sizes, compared
+with the version before. It caught one thing. An old pop is left on its last frame,
+seven parts in ten thousand too large, because nothing was drawn after it. That was
+put right by accident, and is put back: a film already made has it so.
+
+**The window plays the look that is chosen.** Its preview was one still frame, and a
+look chosen for how it moves cannot be chosen from that. It is the film's own
+pictures on the film's own frames, with Pause beside it, and it stands still where
+the system asks for less motion.
+
+**Checked by** tests of each of the above, of the preview against the film on every
+frame where one changes, for all 28 looks, and by eye on the author's pages, in
+three shapes and in Hindi.
+
+**Not done.** `comic`'s lettering has no Devanagari, so Hindi is set in Noto there,
+slanted. The preview's words are timed by their length, not by a voice. The words
+that matter in a line are not picked out by size or colour: nothing here knows which
+those are.

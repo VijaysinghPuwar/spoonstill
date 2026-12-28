@@ -26,6 +26,9 @@ pub struct ThemeChoice {
     pub default: bool,
     /// Whether the word being said is marked as it is said.
     pub word_timed: bool,
+    /// How its captions come and go, for a look in which they do more than
+    /// change (D-258). Empty for the rest.
+    pub comes_and_goes: &'static str,
 }
 
 /// Every theme, in the order a chooser should offer them.
@@ -40,6 +43,11 @@ pub fn themes() -> Vec<ThemeChoice> {
             word_timed: theme
                 .highlight()
                 .is_some_and(|look| look.lights(theme.style().fill)),
+            comes_and_goes: match theme {
+                SubtitleTheme::Float => "Fades in and out",
+                theme if theme.pops_out() => "Pops in and out",
+                _ => "",
+            },
         })
         .collect()
 }
@@ -91,6 +99,133 @@ pub fn preview(
     short_edge: u32,
     aspect: &str,
 ) -> Result<Preview, String> {
+    let (output, spec) = sample(text, theme, placement, short_edge, aspect)?;
+    let canvas = match &spec {
+        // The film never shows a long line whole: it is cut into cues, and
+        // the first of them is what a preview of it is (D-236).
+        Some(spec) => {
+            let at = spec
+                .cues
+                .first()
+                .map_or(0.0, |first| moment_of(first, output.fps()));
+            spoonstill_media::caption::preview(spec, at, output)
+        }
+        None => spoonstill_media::caption::preview_frame(output),
+    };
+    Ok(Preview {
+        width: canvas.width(),
+        height: canvas.height(),
+        rgba: canvas.into_bytes(),
+    })
+}
+
+/// A preview that plays: the stand-in photograph, and every picture the film
+/// lays over it (D-258).
+#[derive(Debug, Clone)]
+pub struct Motion {
+    /// The photograph, with nothing on it.
+    pub bare: Preview,
+    /// Frames a second.
+    pub fps: u32,
+    /// How many frames it goes on for, before it starts again.
+    pub frames: u64,
+    /// What goes up when, in order: each is up until the next one.
+    pub shown: Vec<Shown>,
+}
+
+/// One picture of a [`Motion`]. One that is 0 wide is nothing at all.
+#[derive(Debug, Clone)]
+pub struct Shown {
+    /// The frame it goes up on.
+    pub from: u64,
+    /// Its left edge on the frame, which can be off it while it pops.
+    pub x: i64,
+    /// Its top edge on the frame.
+    pub y: i64,
+    /// The picture: straight RGBA, clear where the photograph shows through.
+    pub picture: Preview,
+}
+
+/// The longest a preview goes on for. Three or four captions: enough to see
+/// one come, go, and be followed by the next.
+const PLAYED_SECONDS: f64 = 5.0;
+
+/// How long the photograph is left alone before the preview starts again.
+const REST_SECONDS: f64 = 0.6;
+
+/// The same preview, playing: a look that pops in and out is chosen for how it
+/// moves, and one frame of it does not say (D-258).
+///
+/// Every picture is the film's own, for as many whole captions as there is time
+/// for. With no theme there is nothing to play, and it is the photograph alone.
+///
+/// # Errors
+///
+/// As [`preview`].
+pub fn motion(
+    text: &str,
+    theme: &str,
+    placement: &str,
+    short_edge: u32,
+    aspect: &str,
+) -> Result<Motion, String> {
+    let (output, spec) = sample(text, theme, placement, short_edge, aspect)?;
+    let bare = spoonstill_media::caption::preview_frame(output);
+    let mut played = 0.0;
+    let shown = spec.map_or_else(Vec::new, |mut spec| {
+        let whole = (spec.cues.iter())
+            .take_while(|cue| cue.end <= PLAYED_SECONDS)
+            .count();
+        spec.cues.truncate(whole.max(1));
+        played = spec.cues.last().map_or(0.0, |last| last.end);
+        spoonstill_media::caption::pictures(&spec, u64::MAX, output)
+    });
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let frames = ((played + REST_SECONDS) * f64::from(output.fps())).ceil() as u64;
+    Ok(Motion {
+        bare: Preview {
+            width: bare.width(),
+            height: bare.height(),
+            rgba: bare.into_bytes(),
+        },
+        fps: output.fps(),
+        frames,
+        shown: shown
+            .into_iter()
+            .map(|(from, image)| {
+                let (x, y) = image.as_ref().map_or((0, 0), |image| (image.x, image.y));
+                let picture = image.map_or(
+                    Preview {
+                        width: 0,
+                        height: 0,
+                        rgba: Vec::new(),
+                    },
+                    |image| Preview {
+                        width: image.canvas.width(),
+                        height: image.canvas.height(),
+                        rgba: image.canvas.into_bytes(),
+                    },
+                );
+                Shown {
+                    from,
+                    x,
+                    y,
+                    picture,
+                }
+            })
+            .collect(),
+    })
+}
+
+/// What a preview is of: its frame, and `text` cut and timed as the film would
+/// for the look called `theme` — or no look, for none.
+fn sample(
+    text: &str,
+    theme: &str,
+    placement: &str,
+    short_edge: u32,
+    aspect: &str,
+) -> Result<(OutputSpec, Option<SubtitleSpec>), String> {
     // An empty theme is "no subtitles" — one of the choices in the window's
     // list, and a chooser that answers it with a picture of a caption is
     // telling the operator the opposite of what the setting does.
@@ -113,31 +248,16 @@ pub fn preview(
     let output = OutputSpec::new(aspect, short_edge, 30).map_err(|e| e.to_string())?;
     let text = if text.trim().is_empty() { SAMPLE } else { text };
 
-    let canvas = match chosen {
-        // The film never shows a long line whole: it is cut into cues, and
-        // the first of them is what a preview of it is (D-236).
-        Some(theme) => {
-            let seconds = spoonstill_core::chapter::estimate(text);
-            let cues =
-                spoonstill_media::caption::cut(text, seconds, theme, output, None, None).cues;
-            let at = cues
-                .first()
-                .map_or(0.0, |first| moment_of(first, output.fps()));
-            let spec = SubtitleSpec {
-                theme,
-                placement,
-                lift: 0.0,
-                cues,
-            };
-            spoonstill_media::caption::preview(&spec, at, output)
+    let spec = chosen.map(|theme| {
+        let seconds = spoonstill_core::chapter::estimate(text);
+        SubtitleSpec {
+            theme,
+            placement,
+            lift: 0.0,
+            cues: spoonstill_media::caption::cut(text, seconds, theme, output, None, None).cues,
         }
-        None => spoonstill_media::caption::preview_frame(output),
-    };
-    Ok(Preview {
-        width: canvas.width(),
-        height: canvas.height(),
-        rgba: canvas.into_bytes(),
-    })
+    });
+    Ok((output, spec))
 }
 
 /// The moment of a cue that shows what a look does: the middle word of it
@@ -198,6 +318,53 @@ mod tests {
             }
             seen.push((choice.id, preview.rgba));
         }
+    }
+
+    /// D-258. What a preview plays is what the film shows: whole captions, each
+    /// with its way in and out, and nothing left up at the end.
+    #[test]
+    fn a_preview_plays_the_films_own_pictures() {
+        let line = "He wasn't weak at all. He hid the power from everyone, and now the whole \
+                    academy was about to find out! Nobody in the hall had seen it coming.";
+        for choice in themes() {
+            let id = choice.id;
+            let played =
+                motion(line, id, "bottom", 180, "").unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!((played.bare.width, played.bare.height), (320, 180), "{id}");
+            assert_eq!(played.bare.rgba.len(), 320 * 180 * 4, "{id}");
+            assert!(
+                (played.frames as f64) < 6.0 * 30.0,
+                "{id}: {}",
+                played.frames
+            );
+            assert!(played.shown.is_sorted_by_key(|one| one.from), "{id}");
+            for one in &played.shown {
+                let Preview {
+                    width,
+                    height,
+                    rgba,
+                } = &one.picture;
+                assert_eq!(rgba.len(), (width * height * 4) as usize, "{id}");
+            }
+            let last = played.shown.last().expect("something is shown");
+            assert_eq!(last.picture.width, 0, "{id} ends with a caption up");
+            // The photograph alone for a moment, before it starts again.
+            assert!(last.from + 15 < played.frames, "{id}");
+            // One that comes and goes is on its way in on the first picture there
+            // is of it. The rest are there at once.
+            let first = (played.shown.iter()).find(|one| one.picture.width > 0);
+            let solid = first
+                .expect("a caption")
+                .picture
+                .rgba
+                .iter()
+                .skip(3)
+                .step_by(4);
+            let comes = *solid.max().expect("ink") < 160;
+            assert_eq!(comes, !choice.comes_and_goes.is_empty(), "{id}");
+        }
+        let bare = motion(line, "", "bottom", 180, "").expect("the photograph");
+        assert!(bare.shown.is_empty());
     }
 
     /// D-143. Scale is free; shape is not. A preview drawn landscape while the

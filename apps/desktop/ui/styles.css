@@ -1249,6 +1249,9 @@ button.small { padding: 3px 9px; font-size: 11px; }
 }
 
 #status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#status.with-buttons { display: flex; gap: 6px; }
+#status.with-buttons > span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+#status.with-buttons > button { flex: none; }
 .counts { flex: none; color: var(--ink-3); }
 .counts .attention { color: var(--warn); }
 
@@ -1428,6 +1431,8 @@ button.small { padding: 3px 9px; font-size: 11px; }
 
 .preview-tools { display: flex; flex-wrap: wrap; gap: 8px; }
 .preview-tools .select { flex: 0 1 190px; max-width: none; }
+/* As wide for "Play" as for "Pause", so nothing beside it moves. */
+.preview-tools .play { flex: none; min-width: 68px; }
 .preview-tools .search { flex: 1 1 180px; width: auto; }
 
 @media (max-width: 1240px) { :root { --preview-w: 380px; } }

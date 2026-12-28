@@ -263,6 +263,52 @@ fn the_readme_counts_the_integration_suites_that_exist() {
 /// decisions claimed — in two separate places — against 136. Same shape as the
 /// gate count above, and the same reason it drifted: a number in prose is not
 /// checked by anything. Derived here so it cannot.
+/// The README says how many subtitle styles there are, how many of them follow
+/// the voice and how many pop out, and has a table of their names (D-258).
+#[test]
+fn the_readme_lists_the_subtitle_styles_that_exist() {
+    let readme = read("README.md");
+    let styles = spoonstill_app::subtitles::themes();
+    let some = |of: fn(&spoonstill_app::ThemeChoice) -> bool| {
+        styles.iter().filter(|&style| of(style)).count()
+    };
+    let claimed = format!(
+        "- **Subtitles**: {} styles, {} of them timed word by word and {} that pop or fade in and out,",
+        styles.len(),
+        some(|style| style.word_timed),
+        some(|style| !style.comes_and_goes.is_empty()),
+    );
+    let prose = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        prose.contains(&claimed),
+        "README.md should say \"{claimed}\""
+    );
+
+    let table: Vec<&str> = (readme.lines())
+        .skip_while(|line| *line != "| | Styles |")
+        .take_while(|line| line.starts_with('|'))
+        .collect();
+    for style in &styles {
+        let named = format!("`{}`", style.id);
+        assert_eq!(
+            table
+                .iter()
+                .map(|row| row.matches(&named).count())
+                .sum::<usize>(),
+            1,
+            "{named} is not in README.md's table of styles, once"
+        );
+        if !style.comes_and_goes.is_empty() {
+            assert!(
+                table
+                    .iter()
+                    .any(|row| row.starts_with("| Pop in and out |") && row.contains(&named)),
+                "{named} pops out, and is in another row"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_readme_counts_the_tests_that_exist() {
     let counted = test_functions();

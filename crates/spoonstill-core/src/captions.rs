@@ -138,6 +138,9 @@ pub enum Weight {
     /// Orbitron Bold: geometric squared display capitals for LitRPG and sci-fi
     /// status windows, with Inter SemiBold and Noto Sans Devanagari behind it.
     Tech,
+    /// Bangers: the slanted brush capitals of a comic's own lettering, with
+    /// Inter Bold and Noto Sans Devanagari behind it (D-258).
+    Comic,
 }
 
 impl Weight {
@@ -153,6 +156,7 @@ impl Weight {
             Weight::SerifBlack => "serif-black",
             Weight::Condensed => "condensed",
             Weight::Tech => "tech",
+            Weight::Comic => "comic",
         }
     }
 }
@@ -234,10 +238,11 @@ impl fmt::Display for Placement {
     }
 }
 
-/// The twenty-two caption looks.
+/// The twenty-eight caption looks.
 ///
 /// They span the actual editorial decisions rather than arbitrary colours:
-/// outlined or boxed, dark or light, quiet or loud, line-timed or word-timed.
+/// outlined or boxed, dark or light, quiet or loud, line-timed or word-timed,
+/// there until the next one is or gone the way they came.
 /// An operator picking between them is choosing how much the caption is allowed
 /// to cover the picture and how closely it follows the voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -319,6 +324,24 @@ pub enum SubtitleTheme {
     /// gold, for reading along. No word changes size or place, so the eye may
     /// follow the gold or read straight past it (D-248).
     Follow,
+    /// A few white capitals that spring up together and are gone with a snap;
+    /// the word being said turns yellow and hops (D-258).
+    Bounce,
+    /// [`SubtitleTheme::Reveal`]'s line with a real pop in it: each word springs
+    /// up from nothing as it is said, and the whole line pops away (D-258).
+    WordPop,
+    /// Yellow comic lettering with a hard black shadow, a few words at a time,
+    /// springing up at a slant and snapping away. For manga and manhwa (D-258).
+    Comic,
+    /// A white speech balloon that pops up out of the bottom of the frame and
+    /// is let down again, the word being said in red (D-258).
+    Bubble,
+    /// A word or two at a time, very large and red, landing from larger still.
+    /// The loudest thing here, for a fight or a trailer (D-258).
+    Slam,
+    /// Whole phrases that rise into place as they fade in, and float off as
+    /// they fade out: the quiet way in and out, for a long film (D-258).
+    Float,
 }
 
 /// What captions have to keep clear of at one moment, as places on the frame.
@@ -335,10 +358,16 @@ impl SubtitleTheme {
     ///
     /// [`SubtitleTheme::Classic`] is first because it is the default, and the
     /// two made for a long narrated film come next.
-    pub const ALL: [SubtitleTheme; 22] = [
+    pub const ALL: [SubtitleTheme; 28] = [
         SubtitleTheme::Classic,
         SubtitleTheme::Episode,
         SubtitleTheme::Follow,
+        SubtitleTheme::Float,
+        SubtitleTheme::Bounce,
+        SubtitleTheme::WordPop,
+        SubtitleTheme::Comic,
+        SubtitleTheme::Bubble,
+        SubtitleTheme::Slam,
         SubtitleTheme::Boxed,
         SubtitleTheme::Band,
         SubtitleTheme::Card,
@@ -386,6 +415,12 @@ impl SubtitleTheme {
             SubtitleTheme::Lyric => "lyric",
             SubtitleTheme::Episode => "episode",
             SubtitleTheme::Follow => "follow",
+            SubtitleTheme::Bounce => "bounce",
+            SubtitleTheme::WordPop => "wordpop",
+            SubtitleTheme::Comic => "comic",
+            SubtitleTheme::Bubble => "bubble",
+            SubtitleTheme::Slam => "slam",
+            SubtitleTheme::Float => "float",
         }
     }
 
@@ -455,6 +490,24 @@ impl SubtitleTheme {
             }
             SubtitleTheme::Follow => {
                 "Whole phrases that stay still while the word being said turns pale gold. Read along."
+            }
+            SubtitleTheme::Bounce => {
+                "A few capitals spring up, the word being said hops in yellow, and they pop away."
+            }
+            SubtitleTheme::WordPop => {
+                "Each word springs up as it is said, the newest in yellow; then the line pops away."
+            }
+            SubtitleTheme::Comic => {
+                "Yellow comic lettering at a slant, springing up and snapping away. Manga and manhwa."
+            }
+            SubtitleTheme::Bubble => {
+                "A white speech balloon that pops up and back down; the word being said is red."
+            }
+            SubtitleTheme::Slam => {
+                "A huge red word or two at a time, slamming down into place. Fights, trailers and Shorts."
+            }
+            SubtitleTheme::Float => {
+                "Whole phrases that rise and fade in, then float away; keeps off writing in the picture. For long episodes."
             }
         }
     }
@@ -1048,6 +1101,163 @@ impl SubtitleTheme {
                 max_lines: 2,
                 max_chars: 76,
             },
+            // The six that pop in and out (D-258).
+            SubtitleTheme::Bounce => ThemeStyle {
+                weight: Weight::Heavy,
+                size: 0.074,
+                line_spacing: 1.12,
+                tracking: 0.0,
+                uppercase: false,
+                word_gap: 0.0,
+                fill: Rgba::new(255, 255, 255, 255),
+                outline: Rgba::new(0, 0, 0, 255),
+                outline_width: 0.12,
+                shadow: Rgba::new(0, 0, 0, 170),
+                shadow_offset: 0.09,
+                shadow_spread: 0.0,
+                shadow_blur: 0.05,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.085,
+                max_width: 0.88,
+                max_lines: 1,
+                max_chars: 24,
+            },
+            SubtitleTheme::WordPop => ThemeStyle {
+                weight: Weight::Heavy,
+                size: 0.062,
+                line_spacing: 1.12,
+                tracking: 0.0,
+                uppercase: false,
+                word_gap: 0.0,
+                fill: Rgba::new(255, 255, 255, 255),
+                outline: Rgba::new(0, 0, 0, 255),
+                outline_width: 0.10,
+                shadow: Rgba::new(0, 0, 0, 160),
+                shadow_offset: 0.06,
+                shadow_spread: 0.0,
+                shadow_blur: 0.08,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.080,
+                max_width: 0.88,
+                max_lines: 1,
+                max_chars: 32,
+            },
+            SubtitleTheme::Comic => ThemeStyle {
+                weight: Weight::Comic,
+                size: 0.095,
+                line_spacing: 1.1,
+                tracking: 0.02,
+                uppercase: false,
+                word_gap: 0.36,
+                fill: Rgba::new(255, 222, 33, 255),
+                outline: Rgba::new(16, 12, 20, 255),
+                outline_width: 0.10,
+                shadow: Rgba::new(16, 12, 20, 255),
+                shadow_offset: 0.07,
+                shadow_spread: 0.10,
+                shadow_blur: 0.0,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.075,
+                max_width: 0.86,
+                max_lines: 1,
+                max_chars: 26,
+            },
+            SubtitleTheme::Bubble => ThemeStyle {
+                weight: Weight::Heavy,
+                size: 0.054,
+                line_spacing: 1.12,
+                tracking: 0.0,
+                uppercase: false,
+                word_gap: 0.0,
+                fill: Rgba::new(22, 22, 28, 255),
+                outline: Rgba::NONE,
+                outline_width: 0.0,
+                shadow: Rgba::new(0, 0, 0, 120),
+                shadow_offset: 0.10,
+                shadow_spread: 0.0,
+                shadow_blur: 0.14,
+                backdrop: Backdrop::Fitted,
+                backdrop_fill: Rgba::new(255, 255, 255, 255),
+                backdrop_border: Rgba::new(22, 22, 28, 255),
+                backdrop_border_width: 0.07,
+                padding_x: 0.62,
+                padding_y: 0.30,
+                radius: 0.85,
+                margin: 0.080,
+                max_width: 0.80,
+                max_lines: 1,
+                max_chars: 28,
+            },
+            SubtitleTheme::Slam => ThemeStyle {
+                weight: Weight::Heavy,
+                size: 0.118,
+                line_spacing: 1.1,
+                tracking: 0.0,
+                uppercase: false,
+                word_gap: 0.0,
+                fill: Rgba::new(226, 22, 36, 255),
+                outline: Rgba::new(255, 255, 255, 255),
+                outline_width: 0.06,
+                shadow: Rgba::new(10, 6, 10, 255),
+                shadow_offset: 0.05,
+                shadow_spread: 0.10,
+                shadow_blur: 0.0,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.085,
+                max_width: 0.88,
+                max_lines: 1,
+                max_chars: 20,
+            },
+            SubtitleTheme::Float => ThemeStyle {
+                weight: Weight::Bold,
+                size: 0.054,
+                line_spacing: 1.24,
+                tracking: 0.0,
+                uppercase: false,
+                word_gap: 0.0,
+                fill: Rgba::new(255, 255, 255, 255),
+                outline: Rgba::new(0, 0, 0, 235),
+                outline_width: 0.07,
+                shadow: Rgba::new(0, 0, 0, 220),
+                shadow_offset: 0.03,
+                shadow_spread: 0.08,
+                shadow_blur: 0.14,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.075,
+                max_width: 0.86,
+                max_lines: 2,
+                max_chars: 76,
+            },
             SubtitleTheme::System => ThemeStyle {
                 weight: Weight::Tech,
                 size: 0.043,
@@ -1094,6 +1304,9 @@ impl SubtitleTheme {
         /// A line of a few words at a time holds this many ems at least: about
         /// thirteen capitals, or seventeen small letters.
         const GLANCED_EMS: f64 = 9.0;
+        /// One of a word at a time, about eight: a longer one is drawn smaller,
+        /// and the rest are as large as they were chosen to be (D-258).
+        const ONE_WORD_EMS: f64 = 5.5;
         /// And of a phrase, about twenty-six letters…
         const READ_EMS: f64 = 14.0;
         /// …and about forty-four at most.
@@ -1111,8 +1324,14 @@ impl SubtitleTheme {
                     line: line.min(size * COLUMN_EMS),
                 }
             }
-            Some(_) => TypeOnFrame {
-                size: own.min(line / GLANCED_EMS),
+            Some(look) => TypeOnFrame {
+                size: own.min(
+                    line / if look.words > 1 {
+                        GLANCED_EMS
+                    } else {
+                        ONE_WORD_EMS
+                    },
+                ),
                 line,
             },
         }
@@ -1132,36 +1351,63 @@ impl SubtitleTheme {
         const ASCENT: f64 = 0.97;
         const DESCENT: f64 = 0.24;
         const TALLEST: f64 = 0.76;
+        /// Bangers is set nearer the top of its line than Inter (D-258).
+        const COMIC_ASCENT: f64 = 0.88;
 
         let style = self.style();
+        let ascent = match style.weight {
+            Weight::Comic => COMIC_ASCENT,
+            _ => ASCENT,
+        };
         let TypeOnFrame { size, line } = self.on_frame(output);
         let (width, height) = (f64::from(output.width()), f64::from(output.height()));
         let em = size / height;
         let last = f64::from(style.max_lines - 1) * style.line_spacing;
+        // One end of a slanted line is above its middle, and the other below. A
+        // word that hops goes over the rest of its line.
+        let (slant, hop) = self
+            .highlight()
+            .map_or((0.0, 0.0), |look| (look.slant, look.hop));
+        let tilt = slant.to_radians().tan() * line / height / 2.0;
+        // And a box is wider than the words in it, and is as tall as their
+        // line and not as their letters.
+        let (beside, over, under) = if style.backdrop == Backdrop::Fitted {
+            let (x, y) = (style.padding_x, style.padding_y);
+            (x * size / width, (y + ascent - TALLEST) * em, y * em)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
         let (top, bottom) = match placement {
             Placement::Bottom => {
                 let bottom = 1.0 - style.margin;
                 (bottom - (last + TALLEST + DESCENT) * em, bottom)
             }
             Placement::Top => (
-                style.margin + (ASCENT - TALLEST) * em,
-                style.margin + (last + ASCENT + DESCENT) * em,
+                style.margin + (ascent - TALLEST) * em,
+                style.margin + (last + ascent + DESCENT) * em,
             ),
         };
         Area {
-            left: 0.5 - line / width / 2.0,
-            top,
-            right: 0.5 + line / width / 2.0,
-            bottom,
+            left: 0.5 - line / width / 2.0 - beside,
+            top: top - tilt - hop * em - over,
+            right: 0.5 + line / width / 2.0 + beside,
+            bottom: bottom + tilt + under,
         }
     }
 
     /// Whether the look keeps clear of writing in the picture (D-248). The two
-    /// made for a whole episode do; every other stays where it was put, as it
-    /// always has.
+    /// made for a whole episode do, and the six that pop out (D-258); every
+    /// other stays where it was put, as it always has.
     #[must_use]
     pub const fn steps_aside(self) -> bool {
-        matches!(self, SubtitleTheme::Episode | SubtitleTheme::Follow)
+        matches!(self, SubtitleTheme::Episode | SubtitleTheme::Follow) || self.pops_out()
+    }
+
+    /// Whether a caption of this look leaves the way it came, rather than be
+    /// there until the next one is (D-258).
+    #[must_use]
+    pub const fn pops_out(self) -> bool {
+        matches!(self.highlight(), Some(look) if look.leaves.is_some())
     }
 
     /// Where a scene's captions go, given what is in its picture (D-248): an end
@@ -1284,7 +1530,7 @@ impl SubtitleTheme {
                 capitals: true,
                 pop_seconds: 0.12,
                 pop_from: 0.78,
-                bounce: true,
+                spring: SPRINGS_A_TENTH,
                 ..Highlight::PLAIN
             }),
             // Recap Forge's `clean_pop_scale`: 115% down to 100% in 0.12 s,
@@ -1312,7 +1558,7 @@ impl SubtitleTheme {
                 capitals: true,
                 pop_seconds: 0.12,
                 pop_from: 0.78,
-                bounce: true,
+                spring: SPRINGS_A_TENTH,
                 boxed: Some(Rgba::new(124, 58, 237, 255)),
                 ..Highlight::PLAIN
             }),
@@ -1363,6 +1609,107 @@ impl SubtitleTheme {
                 lines: 2,
                 ..Highlight::PLAIN
             }),
+            // The six that pop in and out (D-258). A pop is seen when it starts
+            // from about half size and overshoots by about a sixth, over a fifth
+            // of a second; the way out is half as long, and only shrinks.
+            SubtitleTheme::Bounce => Some(Highlight {
+                fill: Rgba::new(255, 221, 0, 255),
+                grow: 1.10,
+                words: 4,
+                chars: 24,
+                capitals: true,
+                pop_seconds: 0.22,
+                pop_from: 0.45,
+                spring: 2.2,
+                fade: 0.05,
+                hop: 0.10,
+                leaves: Some(Leaves {
+                    seconds: 0.12,
+                    to: 0.55,
+                    below: 0.0,
+                }),
+                ..Highlight::PLAIN
+            }),
+            SubtitleTheme::WordPop => Some(Highlight {
+                fill: Rgba::new(255, 221, 0, 255),
+                words: 7,
+                chars: 32,
+                pop_seconds: 0.20,
+                pop_from: 0.30,
+                spring: 2.2,
+                fade: 0.05,
+                reveal: true,
+                leaves: Some(Leaves {
+                    seconds: 0.12,
+                    to: 0.70,
+                    below: 0.0,
+                }),
+                ..Highlight::PLAIN
+            }),
+            SubtitleTheme::Comic => Some(Highlight {
+                fill: SubtitleTheme::Comic.style().fill,
+                words: 5,
+                chars: 26,
+                capitals: true,
+                pop_seconds: 0.22,
+                pop_from: 0.40,
+                spring: 2.6,
+                fade: 0.05,
+                slant: 2.0,
+                leaves: Some(Leaves {
+                    seconds: 0.10,
+                    to: 0.45,
+                    below: 0.0,
+                }),
+                ..Highlight::PLAIN
+            }),
+            SubtitleTheme::Bubble => Some(Highlight {
+                fill: Rgba::new(214, 24, 48, 255),
+                words: 5,
+                chars: 28,
+                pop_seconds: 0.24,
+                pop_from: 0.35,
+                spring: 2.0,
+                fade: 0.05,
+                from_below: 0.9,
+                leaves: Some(Leaves {
+                    seconds: 0.12,
+                    to: 0.60,
+                    below: 0.7,
+                }),
+                ..Highlight::PLAIN
+            }),
+            SubtitleTheme::Slam => Some(Highlight {
+                fill: SubtitleTheme::Slam.style().fill,
+                words: 1,
+                chars: 14,
+                capitals: true,
+                pop_seconds: 0.13,
+                pop_from: 1.9,
+                fade: 0.07,
+                leaves: Some(Leaves {
+                    seconds: 0.07,
+                    to: 0.75,
+                    below: 0.0,
+                }),
+                ..Highlight::PLAIN
+            }),
+            SubtitleTheme::Float => Some(Highlight {
+                fill: SubtitleTheme::Float.style().fill,
+                words: 18,
+                chars: 76,
+                lines: 2,
+                pop_seconds: 0.30,
+                pop_from: 0.96,
+                fade: 0.22,
+                from_below: 0.55,
+                leaves: Some(Leaves {
+                    seconds: 0.18,
+                    to: 1.0,
+                    below: -0.40,
+                }),
+                ..Highlight::PLAIN
+            }),
             _ => None,
         }
     }
@@ -1401,9 +1748,20 @@ pub struct Highlight {
     pub pop_seconds: f64,
     /// The size it starts at, as a share of the full size.
     pub pop_from: f64,
-    /// Whether the pop overshoots and settles (karaoke) or eases straight
-    /// down to size (Recap Forge's clean styles) (D-222).
-    pub bounce: bool,
+    /// How strongly the pop springs past full size before it settles: 0 eases
+    /// straight to size (Recap Forge's clean styles, D-222), and
+    /// [`SPRINGS_A_TENTH`] goes a tenth of the way too far.
+    pub spring: f64,
+    /// How long it takes to be solid, from nothing. 0 is solid at once.
+    pub fade: f64,
+    /// How far under its place it starts, in type sizes.
+    pub from_below: f64,
+    /// How it goes. `None` is there until the next is.
+    pub leaves: Option<Leaves>,
+    /// How high the word being said hops, in type sizes.
+    pub hop: f64,
+    /// How far a cue is slanted, in degrees: its end is higher than its start.
+    pub slant: f64,
     /// Whether the words not yet said are hidden, so the line builds as it is
     /// spoken — and the pop is each new word's, not the cue's (D-222).
     pub reveal: bool,
@@ -1429,7 +1787,12 @@ impl Highlight {
         capitals: false,
         pop_seconds: 0.0,
         pop_from: 1.0,
-        bounce: false,
+        spring: 0.0,
+        fade: 0.0,
+        from_below: 0.0,
+        leaves: None,
+        hop: 0.0,
+        slant: 0.0,
         reveal: false,
         boxed: None,
         ahead: None,
@@ -1461,6 +1824,67 @@ impl Highlight {
     }
 }
 
+/// The spring of the standard "back" ease-out, which overshoots by a tenth of
+/// the way. Recap Forge's `ease("out_back", ...)`.
+pub const SPRINGS_A_TENTH: f64 = 1.701_58;
+
+/// How a cue goes once it has been said (D-258).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Leaves {
+    /// How long it takes. Never more than a third of the time its last word is
+    /// up, or the word would be gone before it was read.
+    pub seconds: f64,
+    /// The size it has shrunk to, as a share of the full size.
+    pub to: f64,
+    /// How far under its place it ends, in type sizes; above it when negative.
+    pub below: f64,
+}
+
+/// Where a cue, or a word of one, is on its way in or out (D-258).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    /// Its size, as a share of the full size.
+    pub scale: f64,
+    /// How far under its place it is, in type sizes; above it when negative.
+    pub below: f64,
+    /// How solid it is, from 0 to 1.
+    pub solid: f64,
+}
+
+impl Pose {
+    /// In its place, at its size, and solid.
+    pub const AT_REST: Pose = Pose {
+        scale: 1.0,
+        below: 0.0,
+        solid: 1.0,
+    };
+
+    /// At a size, and otherwise at rest.
+    #[must_use]
+    pub const fn sized(scale: f64) -> Pose {
+        Pose {
+            scale,
+            ..Pose::AT_REST
+        }
+    }
+
+    /// One on top of the other.
+    #[must_use]
+    pub fn and(self, other: Pose) -> Pose {
+        Pose {
+            scale: self.scale * other.scale,
+            below: self.below + other.below,
+            solid: self.solid * other.solid,
+        }
+    }
+}
+
+impl Default for Pose {
+    fn default() -> Pose {
+        Pose::AT_REST
+    }
+}
+
 impl Highlight {
     /// Whether the word being said looks any different from the rest — a
     /// theme timed by the word may light none, and then one picture serves a
@@ -1472,6 +1896,7 @@ impl Highlight {
             || self.reveal
             || self.boxed.is_some()
             || self.ahead.is_some()
+            || self.hop > 0.0
     }
 
     /// The size of a cue `age` seconds after it appeared: from
@@ -1484,18 +1909,67 @@ impl Highlight {
         if !popping {
             return 1.0;
         }
-        if !self.bounce {
+        if self.spring <= 0.0 {
             // Recap Forge's `clean_pop_scale`: an ease-out cubic, no bounce.
             let q = 1.0 - (1.0 - age.max(0.0) / self.pop_seconds).powi(3);
             return self.pop_from + (1.0 - self.pop_from) * q;
         }
-        // The standard "back" ease-out: overshoots to about 1.10 at 60% of
-        // the way and settles. Recap Forge's `ease("out_back", ...)`.
-        const C1: f64 = 1.701_58;
-        const C3: f64 = C1 + 1.0;
+        // The "back" ease-out: past its size at 60% of the way, and settles.
         let x = (age / self.pop_seconds).max(0.0) - 1.0;
-        let eased = 1.0 + C3 * x * x * x + C1 * x * x;
+        let eased = 1.0 + (self.spring + 1.0) * x * x * x + self.spring * x * x;
         self.pop_from + (1.0 - self.pop_from) * eased
+    }
+
+    /// Where a cue, or a word that pops by itself, is `age` seconds after it
+    /// came (D-258).
+    #[must_use]
+    pub fn arriving(&self, age: f64) -> Pose {
+        let share = |of: f64| {
+            if of > 0.0 && age < of {
+                (age / of).max(0.0)
+            } else {
+                1.0
+            }
+        };
+        let still_to_go = 1.0 - share(self.pop_seconds);
+        Pose {
+            scale: self.pop(age),
+            below: self.from_below * still_to_go.powi(3),
+            solid: share(self.fade),
+        }
+    }
+
+    /// Where a cue is `left` seconds before it is gone, when its last word came
+    /// `last` seconds before that (D-258).
+    #[must_use]
+    pub fn leaving(&self, left: f64, last: f64) -> Pose {
+        let Some(leaves) = self.leaves else {
+            return Pose::AT_REST;
+        };
+        let takes = leaves.seconds.min(last / 3.0);
+        if left.is_nan() || left >= takes {
+            return Pose::AT_REST;
+        }
+        // Slowly and then all at once, the way a thing let go of goes.
+        let gone = (1.0 - left.max(0.0) / takes).powi(2);
+        Pose {
+            scale: 1.0 + (leaves.to - 1.0) * gone,
+            below: leaves.below * gone,
+            solid: 1.0 - gone,
+        }
+    }
+
+    /// Where the word being said is `age` seconds after it began: up off the
+    /// line and back down onto it (D-258).
+    #[must_use]
+    pub fn hopping(&self, age: f64) -> Pose {
+        /// How long a hop takes.
+        const HOP_SECONDS: f64 = 0.2;
+        let share = (age / HOP_SECONDS).clamp(0.0, 1.0);
+        Pose {
+            below: -self.hop * (std::f64::consts::PI * share).sin(),
+            ..Pose::AT_REST
+        }
     }
 }
 
@@ -2980,7 +3454,7 @@ mod tests {
             .filter(|t| t.style().word_gap > 0.0)
             .map(|t| t.as_str())
             .collect();
-        assert_eq!(floored, ["stranger", "storybook", "cinematic"]);
+        assert_eq!(floored, ["comic", "stranger", "storybook", "cinematic"]);
     }
 
     /// D-228. The word gap is part of the picture, so it is part of the key —
@@ -3000,12 +3474,15 @@ mod tests {
         for theme in SubtitleTheme::ALL {
             let mut want = vec![format!("theme={theme}"), "place=bottom".to_owned()];
             // D-244 and D-248: drawn differently, so kept differently.
-            if theme == SubtitleTheme::Reveal {
+            if matches!(theme, SubtitleTheme::Reveal | SubtitleTheme::WordPop) {
                 want.push("pop=from-the-gap".to_owned());
             }
             if matches!(
                 theme,
-                SubtitleTheme::Karaoke | SubtitleTheme::Storybook | SubtitleTheme::Cinematic
+                SubtitleTheme::Bounce
+                    | SubtitleTheme::Karaoke
+                    | SubtitleTheme::Storybook
+                    | SubtitleTheme::Cinematic
             ) {
                 want.push("grow=in-place".to_owned());
             }
@@ -4047,7 +4524,13 @@ mod tests {
                     None => assert_eq!((set.size, set.line), (own, widest), "{theme} {aspect}"),
                     Some(look) => {
                         let ems = set.line / set.size;
-                        let least = if look.is_phrase() { 14.0 } else { 9.0 };
+                        // Room for a few words — or for the one there is, in
+                        // the look that has one at a time (D-258).
+                        let least = match look.words {
+                            1 => 5.5,
+                            _ if look.is_phrase() => 14.0,
+                            _ => 9.0,
+                        };
                         assert!(ems >= least - 1e-9, "{theme} {aspect}: {ems}");
                         // Not so small as to be hard to read on a phone.
                         assert!(set.size >= 0.03 * f64::from(output.height()), "{theme}");
@@ -4208,6 +4691,101 @@ mod tests {
         }
         assert_eq!(pop.pop(0.5), 1.0);
         assert_eq!(pop.pop(f64::NAN), 1.0);
+    }
+
+    /// D-258. A pop nobody sees is no pop: the looks before these went from 115%
+    /// to 100% in four frames, and were reported as having none. The six come
+    /// from well off their size or from under their place, end at rest, and go
+    /// without springing.
+    #[test]
+    fn the_looks_that_pop_out_are_seen_to_come_and_to_go() {
+        let looks: Vec<SubtitleTheme> = (SubtitleTheme::ALL.into_iter())
+            .filter(|theme| theme.pops_out())
+            .collect();
+        assert_eq!(
+            looks,
+            [
+                SubtitleTheme::Float,
+                SubtitleTheme::Bounce,
+                SubtitleTheme::WordPop,
+                SubtitleTheme::Comic,
+                SubtitleTheme::Bubble,
+                SubtitleTheme::Slam,
+            ]
+        );
+        for theme in looks {
+            let look = theme.highlight().unwrap();
+            let leaves = look.leaves.unwrap();
+            // The middle of the first frame at 30 a second.
+            let first = look.arriving(1.0 / 60.0);
+            assert!(first.solid > 0.0 && first.solid < 0.5, "{theme}: {first:?}");
+            assert!(
+                (first.scale - 1.0).abs() > 0.35 || first.below > 0.35,
+                "{theme} is there at once: {first:?}"
+            );
+            assert_eq!(look.arriving(look.pop_seconds), Pose::AT_REST, "{theme}");
+
+            let going: Vec<Pose> = (0..=20)
+                .map(|at| look.leaving(leaves.seconds * f64::from(20 - at) / 20.0, 10.0))
+                .collect();
+            assert_eq!(going[0], Pose::AT_REST, "{theme} goes before its time");
+            assert!(going[20].solid < 1e-9, "{theme} is still there");
+            assert!(
+                (going.windows(2)).all(|w| w[1].solid < w[0].solid && w[1].scale <= w[0].scale),
+                "{theme} springs on its way out: {going:?}"
+            );
+            assert!(
+                leaves.seconds < look.pop_seconds,
+                "{theme} takes longer to go than to come"
+            );
+        }
+        // The rest are there until the next one is.
+        let still = karaoke();
+        assert_eq!(still.leaving(0.0, 10.0), Pose::AT_REST);
+    }
+
+    /// D-258. How far past its size a pop springs, at the frames of a film: far
+    /// enough to be seen, and not so far that a line leaves the frame.
+    #[test]
+    fn a_spring_goes_past_its_size_and_settles() {
+        for (theme, least, most) in [
+            (SubtitleTheme::Bounce, 1.05, 1.12),
+            (SubtitleTheme::WordPop, 1.06, 1.14),
+            (SubtitleTheme::Comic, 1.07, 1.16),
+            (SubtitleTheme::Bubble, 1.05, 1.12),
+        ] {
+            let look = theme.highlight().unwrap();
+            let sizes: Vec<f64> = (0..12)
+                .map(|frame| look.arriving((f64::from(frame) + 0.5) / 30.0).scale)
+                .collect();
+            let largest = sizes.iter().copied().fold(0.0, f64::max);
+            assert!((least..most).contains(&largest), "{theme}: {sizes:?}");
+            assert_eq!(sizes[11], 1.0, "{theme}");
+        }
+    }
+
+    /// D-258. The way out is taken from the time a caption is up, so a last word
+    /// that is up for an instant keeps two thirds of it.
+    #[test]
+    fn a_caption_does_not_leave_before_its_last_word_is_read() {
+        let look = SubtitleTheme::Bounce.highlight().unwrap();
+        assert_eq!(look.leaving(0.051, 0.15), Pose::AT_REST);
+        assert!(look.leaving(0.049, 0.15).solid < 1.0);
+        assert!(look.leaving(0.119, 5.0).solid < 1.0);
+        for nothing in [look.leaving(0.0, 0.0), look.leaving(f64::NAN, f64::NAN)] {
+            assert_eq!(nothing, Pose::AT_REST);
+        }
+    }
+
+    /// D-258. The word being said hops off the line and is back on it.
+    #[test]
+    fn a_hop_goes_up_and_comes_back() {
+        let look = SubtitleTheme::Bounce.highlight().unwrap();
+        assert!((look.hopping(0.1).below + look.hop).abs() < 1e-9);
+        for age in [0.0, 0.2, 9.0] {
+            assert!(look.hopping(age).below.abs() < 1e-9, "{age}");
+        }
+        assert_eq!(karaoke().hopping(0.1).below.abs(), 0.0);
     }
 
     #[test]

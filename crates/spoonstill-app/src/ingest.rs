@@ -195,6 +195,11 @@ pub struct Ingested {
     /// Photographs whose own scene already holds that very picture, by scene
     /// name, so they were not copied again (D-236).
     pub already: Vec<(PathBuf, String)>,
+    /// Photographs whose own scene holds **another** picture, by scene name.
+    /// Not copied, and never put on the next free scene instead: that is how
+    /// a new picture 1 came to be shown in the place of picture 4 (D-257).
+    /// [`crate::picture::put`] is what replaces them, when it is asked to.
+    pub held: Vec<(PathBuf, String)>,
     /// Whether the photographs went to the scenes their own numbers name
     /// (D-236), rather than to the next numbers in order.
     pub by_number: bool,
@@ -220,6 +225,7 @@ impl Ingested {
             && self.joined.is_empty()
             && self.waiting.is_empty()
             && self.already.is_empty()
+            && self.held.is_empty()
     }
 
     /// How many scenes this drop left waiting for a picture (D-236). A line
@@ -288,8 +294,10 @@ impl Ingested {
         // "0 photos" leads a drop that brought none only when it brought
         // nothing else either. A drop of 280 recordings onto 280 scenes is not
         // a drop of no photographs that happened to do something (D-217).
-        let something_else =
-            !(self.joined.is_empty() && self.waiting.is_empty() && self.already.is_empty());
+        let something_else = !(self.joined.is_empty()
+            && self.waiting.is_empty()
+            && self.already.is_empty()
+            && self.held.is_empty());
         if !self.images.is_empty() || !something_else {
             parts.push(format!(
                 "{} photo{}",
@@ -364,6 +372,17 @@ impl Ingested {
                 plural(n)
             ));
         }
+        match self.held.as_slice() {
+            [] => {}
+            [(_, scene)] => parts.push(format!(
+                "1 photo not added: scene {scene} already has another picture"
+            )),
+            held => parts.push(format!(
+                "{} photos not added: scenes {} already have other pictures",
+                held.len(),
+                a_few(held.iter().map(|(_, scene)| scene.as_str()))
+            )),
+        }
         let waiting = self.waiting_scenes();
         if waiting > 0 {
             parts.push(format!(
@@ -400,6 +419,18 @@ fn counted(joined: &[&Joined]) -> String {
     match said.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         _ => said.join(""),
+    }
+}
+
+/// `001, 004 and 007`, or the first three and how many more there are.
+fn a_few<'a>(scenes: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let all: Vec<&str> = scenes.collect();
+    match all.as_slice() {
+        [first, second, third, rest @ ..] if rest.len() > 1 => {
+            format!("{first}, {second}, {third} and {} more", rest.len())
+        }
+        [most @ .., last] if !most.is_empty() => format!("{} and {last}", most.join(", ")),
+        _ => all.concat(),
     }
 }
 
@@ -707,9 +738,9 @@ pub fn add_media(root: &Path, sources: &[PathBuf]) -> Result<Ingested, IngestErr
         }
     }
 
-    images.sort_by_key(|path| natural_key(path));
-    audio.sort_by_key(|path| natural_key(path));
-    scripts.sort_by_key(|path| natural_key(path));
+    in_the_order_of_their_names(&mut images);
+    in_the_order_of_their_names(&mut audio);
+    in_the_order_of_their_names(&mut scripts);
 
     // Not in a project whose scenes come from a CSV: a file copied in beside
     // `scenes.csv` belongs to no row of it, and that file is the operator's to
@@ -722,15 +753,34 @@ pub fn add_media(root: &Path, sources: &[PathBuf]) -> Result<Ingested, IngestErr
     // stands and before anything is copied (D-236). First from the scenes
     // already here, because if the photographs' numbers name those, a number
     // is a name for everything else in the drop too.
+    let in_order = placed_in_order(root, images.len(), &existing);
+    // Past every number in play, for a photograph with none (D-257).
+    let past = images
+        .iter()
+        .chain(&audio)
+        .chain(&scripts)
+        .filter_map(|file| scene_number(file))
+        .chain(existing.iter().filter_map(|scene| number_of(&scene.stem)))
+        .max()
+        .unwrap_or(0);
     let numbered = |lines_left_over: bool| {
         (!by_csv)
-            .then(|| placed_by_number(root, &images, &existing, lines_left_over))
+            .then(|| placed_by_number(root, &images, &existing, &in_order, past, lines_left_over))
             .flatten()
     };
     let by_number = numbered(false);
-    let named = by_number.is_some() || share_a_number(&images, &audio, &scripts);
-    let (mut narration, mut spare_audio) = assign(&images, audio, any_recording, named);
-    let (mut lines, mut spare_scripts) = assign(&images, scripts, a_plain_script, named);
+    let names = if by_number.is_some() || share_a_number(&images, &audio, &scripts) {
+        if order_contradicts(&images, &in_order) {
+            Numbers::OnlyNames
+        } else {
+            Numbers::Names
+        }
+    } else {
+        Numbers::Order
+    };
+    let named = names != Numbers::Order;
+    let (mut narration, mut spare_audio) = assign(&images, audio, any_recording, names);
+    let (mut lines, mut spare_scripts) = assign(&images, scripts, a_plain_script, names);
 
     let unclaimed =
         |file: &PathBuf| scene_number(file).is_some() && scene_named_by(&existing, file).is_none();
@@ -741,16 +791,26 @@ pub fn add_media(root: &Path, sources: &[PathBuf]) -> Result<Ingested, IngestErr
                 .any(|file| a_plain_script(file) && unclaimed(file)));
     let by_number = by_number.or_else(|| numbered(lines_left_over));
     report.by_number = by_number.is_some();
-    let places = by_number.unwrap_or_else(|| placed_in_order(root, images.len(), &existing));
+    let places = by_number.unwrap_or(in_order);
 
-    // A photograph its scene already holds is not copied, and whatever came
-    // with it is offered to that scene like any other late arrival (D-217).
+    // A photograph that does not go in is not copied, and whatever came with
+    // it is offered to its scene like any other late arrival (D-217).
     for (at, place) in places.iter().enumerate() {
-        if let Place::Already(scene) = place {
-            report.already.push((images[at].clone(), scene.clone()));
-            spare_audio.extend(narration[at].take());
-            spare_scripts.extend(lines[at].take());
+        let image = images[at].clone();
+        match place {
+            Place::Scene(_) => continue,
+            Place::Already(scene) => report.already.push((image, scene.clone())),
+            Place::Held(scene) => report.held.push((image, scene.clone())),
+            Place::Twice { scene, first } => report.skipped.push(Skipped {
+                reason: format!(
+                    "{first} is numbered for scene {scene} too, and that is the one that was \
+                     used — to have this one instead, drop it on scene {scene}"
+                ),
+                source: image,
+            }),
         }
+        spare_audio.extend(narration[at].take());
+        spare_scripts.extend(lines[at].take());
     }
 
     // D-217: what this drop's own photographs did not take is offered to the
@@ -764,7 +824,7 @@ pub fn add_media(root: &Path, sources: &[PathBuf]) -> Result<Ingested, IngestErr
             .iter()
             .filter_map(|place| match place {
                 Place::Scene(stem) => Some(stem.as_str()),
-                Place::Already(_) => None,
+                _ => None,
             })
             .collect();
         existing
@@ -799,7 +859,7 @@ pub fn add_media(root: &Path, sources: &[PathBuf]) -> Result<Ingested, IngestErr
     let waiting = if !by_csv && (images.is_empty() || report.by_number) {
         let taken: std::collections::HashSet<usize> = existing
             .iter()
-            .filter_map(|scene| scene_number(Path::new(&scene.stem)))
+            .filter_map(|scene| number_of(&scene.stem))
             .chain(images.iter().filter_map(|image| scene_number(image)))
             .collect();
         let (from_audio, audio_left) = to_wait(recordings.spare, &taken, any_recording);
@@ -1100,7 +1160,7 @@ fn scene_named_by(scenes: &[Existing], file: &Path) -> Option<usize> {
         .iter()
         .position(|scene| scene.stem.to_lowercase() == folded)
         .or_else(|| {
-            let number = counted_as(stem)?;
+            let number = counted_as(without_the_word(stem))?;
             scenes
                 .iter()
                 .position(|scene| counted_as(&scene.stem) == Some(number))
@@ -1145,8 +1205,8 @@ fn file_name_of(path: &Path) -> String {
 /// paired with one and **spoken** — visible in the report, billable under
 /// D-014, and easy to miss.
 ///
-/// `numbers_are_names` is whether they have: a photograph's number is a scene
-/// in the project, or a line's or a recording's in the same drop
+/// `numbers` is whether they have: a photograph's number is a scene in the
+/// project, or a line's or a recording's in the same drop
 /// ([`share_a_number`]). Asked once for the whole drop, so its recordings and
 /// its scripts cannot be read two ways.
 ///
@@ -1155,7 +1215,7 @@ fn assign(
     images: &[PathBuf],
     pool: Vec<PathBuf>,
     may_guess: fn(&Path) -> bool,
-    numbers_are_names: bool,
+    numbers: Numbers,
 ) -> (Vec<Option<PathBuf>>, Vec<PathBuf>) {
     let mut assigned = vec![None; images.len()];
     let mut pool: Vec<Option<PathBuf>> = pool.into_iter().map(Some).collect();
@@ -1191,7 +1251,11 @@ fn assign(
         if slot.is_some() {
             continue;
         }
-        let numbered = numbers_are_names && scene_number(image).is_some();
+        let numbered = match numbers {
+            Numbers::Order => false,
+            Numbers::Names => scene_number(image).is_some(),
+            Numbers::OnlyNames => true,
+        };
         *slot = spare
             .iter()
             .position(|file| !(numbered && scene_number(file).is_some()))
@@ -1217,6 +1281,19 @@ fn share_a_number(images: &[PathBuf], audio: &[PathBuf], scripts: &[PathBuf]) ->
         .any(|number| numbers.contains(&number))
 }
 
+/// What the numbers in the names of one drop are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Numbers {
+    /// An order, and nothing more.
+    Order,
+    /// The scenes the files belong to. A photograph with no number may still
+    /// be given a line that has one.
+    Names,
+    /// The same, in a drop that taking in order would put on the wrong scenes
+    /// (D-257): a line with a number is never guessed onto anything.
+    OnlyNames,
+}
+
 /// Where one photograph of a drop goes (D-236).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Place {
@@ -1224,63 +1301,143 @@ enum Place {
     Scene(String),
     /// Not copied: the scene its number names holds this very picture.
     Already(String),
+    /// Not copied: the scene its number names holds another one (D-257).
+    Held(String),
+    /// Not copied: an earlier photograph of the drop has this number too.
+    Twice {
+        /// The scene they are both numbered for.
+        scene: String,
+        /// The file that went there.
+        first: String,
+    },
 }
 
 /// The largest number read as a scene's. A photograph called `1734922222.jpg`
 /// is named by a clock, not by an operator counting scenes.
 const MAX_SCENE_NUMBER: usize = 99_999;
 
+/// What a picture made for a scene is called when it is not called by the bare
+/// number: `scene_4.png`, `Image 4.png`. Not `IMG_0004.jpg`, which is a camera
+/// counting its own photographs.
+const SCENE_WORDS: [&str; 8] = [
+    "scene", "image", "picture", "pic", "panel", "page", "shot", "frame",
+];
+
+/// `scene_004` as `004`, and anything else as it is.
+fn without_the_word(stem: &str) -> &str {
+    SCENE_WORDS
+        .iter()
+        .find_map(|word| {
+            stem.get(..word.len())
+                .filter(|start| start.eq_ignore_ascii_case(word))
+                .map(|_| stem[word.len()..].trim_start_matches([' ', '_', '-', '.', '#']))
+        })
+        .unwrap_or(stem)
+}
+
 /// The scene number a file's name is, when the name is a count and nothing
-/// else: `504.jpg`, `0504.txt`.
-fn scene_number(file: &Path) -> Option<usize> {
-    let stem = file.file_stem().and_then(OsStr::to_str)?;
+/// else — `504.jpg`, `0504.txt` — or a count after a word for a scene:
+/// `scene_504.png` (D-257).
+pub(crate) fn scene_number(file: &Path) -> Option<usize> {
+    number_of(without_the_word(file.file_stem().and_then(OsStr::to_str)?))
+}
+
+/// The number a scene's own stem is. Only a bare one: `scene_4` in a project
+/// folder is a name somebody gave it, and the numbers this program adds are
+/// not written that way.
+pub(crate) fn number_of(stem: &str) -> Option<usize> {
     usize::try_from(counted_as(stem)?)
         .ok()
         .filter(|&number| number <= MAX_SCENE_NUMBER)
 }
 
+/// Whether taking the photographs in order would put one of them on a scene
+/// other than the one its number names.
+fn order_contradicts(images: &[PathBuf], in_order: &[Place]) -> bool {
+    images.iter().zip(in_order).any(|(image, place)| {
+        matches!(place, Place::Scene(stem)
+            if scene_number(image).is_some_and(|number| number_of(stem) != Some(number)))
+    })
+}
+
 /// Each photograph on the scene its own number names (D-236), or `None` when
 /// the numbers do not say.
 ///
-/// They say when every photograph is named by a different number, none of
-/// those is a scene with **another** picture on it, and there is something for
-/// the numbers to agree with: a scene waiting for its picture, a scene that
-/// holds this very one, or a numbered line in the same drop with no photograph
-/// of its own. Without that last
-/// condition a folder of `301.jpg … 600.jpg` in an empty project is numbered
-/// from 001, as it always was; without the one before it, a second batch that
-/// counts from 1 again would be read as the first batch, and is appended.
+/// They say when there is something for them to agree with:
+///
+/// - a scene waiting for its picture, or one that holds this very one;
+/// - any scene at all, while others wait for theirs: `1.png` dropped on a
+///   chapter whose first three scenes are done is a new picture 1 (D-257);
+/// - a numbered line in the same drop with no photograph of its own;
+/// - the project's own count, when the lowest number is one it is missing or
+///   the next it would give: `1, 2, 4, 5` into an empty one is a set of five
+///   that is short of a picture, and `8` after seven scenes is the eighth
+///   (D-257).
+///
+/// Without any, a folder of `301.jpg … 600.jpg` in an empty project is numbered
+/// from 001, and a second batch that counts from 1 again is appended to a
+/// project whose scenes all have pictures.
+///
+/// **A number that is believed is never moved on to the next scene.** It used
+/// to be, whenever one photograph of the drop named a full scene, had no
+/// number, or had another's: every picture after it was then one scene out, in
+/// a film that reported success (D-257).
 fn placed_by_number(
     root: &Path,
     images: &[PathBuf],
     existing: &[Existing],
+    in_order: &[Place],
+    past: usize,
     lines_left_over: bool,
 ) -> Option<Vec<Place>> {
-    let numbers = images
-        .iter()
-        .map(|image| scene_number(image))
-        .collect::<Option<Vec<usize>>>()?;
-    let mut seen = std::collections::HashSet::new();
-    if !numbers.iter().all(|number| seen.insert(*number)) {
+    let numbers: Vec<Option<usize>> = images.iter().map(|image| scene_number(image)).collect();
+    let lowest = numbers.iter().flatten().min()?;
+    if numbers.contains(&None) && !order_contradicts(images, in_order) {
         return None;
     }
-    let width = width_for(existing, numbers.iter().copied().max());
-    let mut agreed = lines_left_over && !images.is_empty();
+
+    let some_wait = existing.iter().any(|scene| scene.still.is_none());
+    let last = existing
+        .iter()
+        .filter_map(|scene| number_of(&scene.stem))
+        .max()
+        .unwrap_or(0);
+    let mut agreed =
+        lines_left_over || (*lowest <= last + 1 && numbered_scene(existing, *lowest).is_none());
+    let mut strays = past;
+    let width = width_for(
+        existing,
+        Some(past + numbers.iter().filter(|number| number.is_none()).count()),
+    );
+    let mut first: std::collections::HashMap<usize, &Path> = std::collections::HashMap::new();
     let mut places = Vec::with_capacity(images.len());
     for (image, number) in images.iter().zip(numbers) {
-        places.push(match numbered_scene(existing, number) {
-            None => Place::Scene(format!("{number:0width$}")),
-            Some(scene) => match &scene.still {
-                None => {
-                    agreed = true;
-                    Place::Scene(scene.stem.clone())
-                }
-                Some(still) if same_bytes(&root.join(still), image) => {
-                    agreed = true;
-                    Place::Already(scene.stem.clone())
-                }
-                Some(_) => return None,
-            },
+        let Some(number) = number else {
+            strays += 1;
+            places.push(Place::Scene(format!("{strays:0width$}")));
+            continue;
+        };
+        let scene = numbered_scene(existing, number);
+        let stem = scene.map_or_else(|| format!("{number:0width$}"), |scene| scene.stem.clone());
+        let held = scene.and_then(|scene| scene.still.as_ref());
+        if held.is_some_and(|still| same_bytes(&root.join(still), image)) {
+            agreed = true;
+            places.push(Place::Already(stem));
+            continue;
+        }
+        if let Some(first) = first.get(&number) {
+            places.push(Place::Twice {
+                scene: stem,
+                first: file_name_of(first),
+            });
+            continue;
+        }
+        first.insert(number, image);
+        agreed |= scene.is_some() && some_wait;
+        places.push(if held.is_some() {
+            Place::Held(stem)
+        } else {
+            Place::Scene(stem)
         });
     }
     agreed.then_some(places)
@@ -1307,7 +1464,7 @@ fn numbered_scene(existing: &[Existing], number: usize) -> Option<&Existing> {
     let named = || {
         existing
             .iter()
-            .filter(move |scene| scene_number(Path::new(&scene.stem)) == Some(number))
+            .filter(move |scene| number_of(&scene.stem) == Some(number))
     };
     named()
         .find(|scene| scene.still.is_none())
@@ -1319,7 +1476,7 @@ fn numbered_scene(existing: &[Existing], number: usize) -> Option<&Existing> {
 fn width_for(existing: &[Existing], highest: Option<usize>) -> usize {
     existing
         .iter()
-        .filter(|scene| scene_number(Path::new(&scene.stem)).is_some())
+        .filter(|scene| number_of(&scene.stem).is_some())
         .map(|scene| scene.stem.len())
         .chain(highest.map(digits))
         .max()
@@ -1565,6 +1722,14 @@ fn next_index(root: &Path) -> usize {
 
 fn digits(n: usize) -> usize {
     n.to_string().len()
+}
+
+/// Sort files the way the operator counts them ([`natural_key`]).
+///
+/// Two with one key are told apart by their whole paths, so which comes first
+/// is the same answer whatever order they were handed over in.
+pub(crate) fn in_the_order_of_their_names(files: &mut [PathBuf]) {
+    files.sort_by_cached_key(|path| (natural_key(path), path.clone()));
 }
 
 /// A sort key that counts the way the operator counts.
@@ -2311,10 +2476,61 @@ mod tests {
         );
     }
 
-    /// Numbers that name scenes with **other** pictures on them are a new batch
-    /// counting from 1 again, and go on the end as they always did.
+    /// The reported defect (D-257). Scenes 1 to 3 have their pictures and 4 is
+    /// waiting; picture 1 is made again and dropped in. It was put on scene 4.
     #[test]
-    fn a_second_batch_that_counts_from_one_is_appended() {
+    fn a_new_picture_for_a_done_scene_is_never_put_on_the_next_one() {
+        let temp = Temp::new("made-again");
+        let root = lines(&temp, &["001", "002", "003", "004", "005"]);
+        let first: Vec<PathBuf> = (1..=3)
+            .map(|n| temp.file(&format!("a/{n}.png"), format!("old {n}").as_bytes()))
+            .collect();
+        add_media(&root, &first).expect("the first three");
+        let before = temp.names("film");
+
+        let again = temp.file("b/1.png", b"new 1");
+        let report = add_media(&root, std::slice::from_ref(&again)).expect("the drop");
+
+        assert_eq!(temp.names("film"), before, "{report:?}");
+        assert_eq!(fs::read(root.join("001.png")).expect("001"), b"old 1");
+        assert_eq!(report.held, [(again, "001".to_owned())]);
+        assert!(!report.is_empty(), "there is something to say about it");
+        assert_eq!(
+            report.summary(),
+            "1 photo not added: scene 001 already has another picture"
+        );
+    }
+
+    /// The whole folder again with one picture made anew and the missing ones
+    /// in it. The one new version sent all of them past the end, as other
+    /// scenes' pictures.
+    #[test]
+    fn one_new_version_does_not_move_the_rest_of_the_folder() {
+        let temp = Temp::new("one-anew");
+        let root = lines(&temp, &["001", "002", "003", "004", "005"]);
+        let mut folder: Vec<PathBuf> = (1..=3)
+            .map(|n| temp.file(&format!("a/{n}.png"), format!("old {n}").as_bytes()))
+            .collect();
+        add_media(&root, &folder).expect("the first three");
+
+        temp.file("a/2.png", b"new 2");
+        folder.push(temp.file("a/4.png", b"4"));
+        folder.push(temp.file("a/5.png", b"5"));
+        let report = add_media(&root, &folder).expect("the folder again");
+
+        assert_eq!(temp.names("film").len(), 10, "{report:?}");
+        assert_eq!(fs::read(root.join("002.png")).expect("002"), b"old 2");
+        assert_eq!(fs::read(root.join("004.png")).expect("004"), b"4");
+        assert_eq!(fs::read(root.join("005.png")).expect("005"), b"5");
+        assert_eq!(report.already.len(), 2);
+        assert_eq!(report.held.len(), 1);
+    }
+
+    /// A second batch that counts from 1 again is not told apart from the first
+    /// one made anew. While lines wait, guessing wrong puts pictures on the
+    /// wrong ones, so it is said instead.
+    #[test]
+    fn a_second_batch_that_counts_from_one_is_not_guessed_onto_waiting_lines() {
         let temp = Temp::new("batches");
         let root = lines(&temp, &["001", "002", "003", "004"]);
         add_media(
@@ -2323,15 +2539,274 @@ mod tests {
         )
         .expect("the first batch");
 
-        add_media(
+        let report = add_media(
             &root,
             &[temp.file("b/1.jpg", b"b1"), temp.file("b/2.jpg", b"b2")],
         )
         .expect("the second batch");
 
         assert_eq!(fs::read(root.join("001.jpg")).expect("001"), b"a1");
+        assert_eq!(temp.names("film").len(), 6);
+        assert_eq!(
+            report.summary(),
+            "2 photos not added: scenes 001 and 002 already have other pictures"
+        );
+    }
+
+    /// With no line waiting there is nothing to put the wrong picture on, and
+    /// the batch goes on the end as it always did.
+    #[test]
+    fn a_second_batch_that_counts_from_one_is_appended_when_nothing_waits() {
+        let temp = Temp::new("batches-photos");
+        let root = create_project(&temp.0.join("film")).expect("a new project");
+        for batch in ["a", "b"] {
+            let drop: Vec<PathBuf> = (1..=2)
+                .map(|n| {
+                    temp.file(
+                        &format!("{batch}/{n}.jpg"),
+                        format!("{batch}{n}").as_bytes(),
+                    )
+                })
+                .collect();
+            add_media(&root, &drop).expect("the batch");
+        }
+
+        assert_eq!(fs::read(root.join("001.jpg")).expect("001"), b"a1");
         assert_eq!(fs::read(root.join("003.jpg")).expect("003"), b"b1");
         assert_eq!(fs::read(root.join("004.jpg")).expect("004"), b"b2");
+    }
+
+    /// One photograph with no number in a numbered folder. It made the whole
+    /// folder an order, and past the missing picture every one was wrong.
+    #[test]
+    fn a_photograph_with_no_number_goes_past_the_end_and_moves_nothing() {
+        let temp = Temp::new("a-cover");
+        let root = lines(&temp, &["001", "002", "003", "004"]);
+        let drop: Vec<PathBuf> = ["1", "2", "4", "cover"]
+            .iter()
+            .map(|name| temp.file(&format!("a/{name}.jpg"), name.as_bytes()))
+            .collect();
+
+        add_media(&root, &drop).expect("the drop");
+
+        assert_eq!(fs::read(root.join("004.jpg")).expect("004"), b"4");
+        assert!(!root.join("003.jpg").exists(), "its picture did not come");
+        assert_eq!(fs::read(root.join("005.jpg")).expect("005"), b"cover");
+    }
+
+    /// `3.jpg` beside `3.png`. Both were taken, one after the other, and every
+    /// later picture was one scene out.
+    #[test]
+    fn two_photographs_with_one_number_take_one_scene() {
+        let temp = Temp::new("twins");
+        let root = lines(&temp, &["001", "002", "003"]);
+        let drop: Vec<PathBuf> = ["1.png", "2.png", "2.jpg", "3.png"]
+            .iter()
+            .map(|name| temp.file(&format!("a/{name}"), name.as_bytes()))
+            .collect();
+
+        let report = add_media(&root, &drop).expect("the drop");
+
+        assert_eq!(fs::read(root.join("002.jpg")).expect("002"), b"2.jpg");
+        assert!(!root.join("002.png").exists());
+        assert_eq!(fs::read(root.join("003.png")).expect("003"), b"3.png");
+        assert_eq!(report.skipped.len(), 1);
+        assert!(
+            report.skipped[0].reason.contains("scene 002 too"),
+            "{:?}",
+            report.skipped
+        );
+    }
+
+    /// `scene_4.png` says which scene as plainly as `4.png`.
+    #[test]
+    fn a_word_for_a_scene_before_the_number_is_the_number() {
+        for name in [
+            "scene_4",
+            "Scene 004",
+            "image-4",
+            "Panel.4",
+            "page#04",
+            "SHOT4",
+            "4",
+        ] {
+            assert_eq!(
+                scene_number(Path::new(&format!("{name}.png"))),
+                Some(4),
+                "{name}"
+            );
+        }
+        for name in [
+            "IMG_0004",
+            "scene",
+            "scene four",
+            "scene 4b",
+            "4 scene",
+            "photo",
+            "पृष्ठ 4",
+        ] {
+            assert_eq!(
+                scene_number(Path::new(&format!("{name}.png"))),
+                None,
+                "{name}"
+            );
+        }
+
+        let temp = Temp::new("words");
+        let root = lines(&temp, &["001", "002", "003", "004"]);
+        let drop: Vec<PathBuf> = [1, 2, 4]
+            .iter()
+            .map(|n| temp.file(&format!("a/scene_{n}.png"), format!("{n}").as_bytes()))
+            .collect();
+        add_media(&root, &drop).expect("the drop");
+        assert_eq!(fs::read(root.join("004.png")).expect("004"), b"4");
+        assert!(!root.join("003.png").exists());
+    }
+
+    /// Pictures 1, 2 and 4 into an empty project, and their lines afterwards.
+    /// Picture 4 was called 003 and given line 3.
+    #[test]
+    fn a_missing_picture_leaves_its_number_free_for_its_line() {
+        let temp = Temp::new("pictures-first");
+        let root = create_project(&temp.0.join("film")).expect("a new project");
+        let pictures: Vec<PathBuf> = [1, 2, 4]
+            .iter()
+            .map(|n| temp.file(&format!("a/{n}.png"), format!("picture {n}").as_bytes()))
+            .collect();
+        add_media(&root, &pictures).expect("the pictures");
+        let words: Vec<PathBuf> = (1..=4)
+            .map(|n| temp.file(&format!("b/{n}.txt"), format!("line {n}").as_bytes()))
+            .collect();
+        add_media(&root, &words).expect("the lines");
+
+        for n in [1, 2, 4] {
+            let picture = fs::read_to_string(root.join(format!("{n:03}.png"))).expect("a picture");
+            let line = fs::read_to_string(root.join(format!("{n:03}.txt"))).expect("a line");
+            assert_eq!(
+                (picture, line),
+                (format!("picture {n}"), format!("line {n}"))
+            );
+        }
+        assert!(root.join("003.txt").exists() && !root.join("003.png").exists());
+
+        // And carrying on from where a project ends, with one short again.
+        let later: Vec<PathBuf> = [5, 7]
+            .iter()
+            .map(|n| temp.file(&format!("c/{n}.png"), format!("picture {n}").as_bytes()))
+            .collect();
+        add_media(&root, &later).expect("two more");
+        assert_eq!(fs::read(root.join("007.png")).expect("007"), b"picture 7");
+    }
+
+    /// A photograph with no number is not handed a line that has one, when the
+    /// numbers are what the drop goes by.
+    #[test]
+    fn a_numbered_line_is_not_guessed_onto_a_photograph_without_a_number() {
+        let temp = Temp::new("line-two");
+        let root = create_project(&temp.0.join("film")).expect("a new project");
+        let mut drop: Vec<PathBuf> = ["1.jpg", "3.jpg", "boy.jpg"]
+            .iter()
+            .map(|name| temp.file(&format!("a/{name}"), name.as_bytes()))
+            .collect();
+        drop.extend(
+            (1..=3).map(|n| temp.file(&format!("a/{n}.txt"), format!("line {n}").as_bytes())),
+        );
+
+        add_media(&root, &drop).expect("the drop");
+
+        assert_eq!(fs::read(root.join("002.txt")).expect("line 2"), b"line 2");
+        assert!(!root.join("002.jpg").exists());
+        assert_eq!(fs::read(root.join("004.jpg")).expect("the boy"), b"boy.jpg");
+        assert!(!root.join("004.txt").exists());
+    }
+
+    /// Six hundred random drops on projects that are part done: pictures made
+    /// anew, the same ones again, files with no number, two of one number. No
+    /// scene is ever given a picture numbered for another one, nothing that was
+    /// there changes, and every file is accounted for (D-257).
+    #[test]
+    fn no_drop_puts_a_picture_on_another_ones_scene() {
+        let mut state = 0x51_7c_c1_b7_27_22_0a_95_u64;
+        let mut roll = |sides: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % sides
+        };
+        for round in 0..600 {
+            let temp = Temp::new(&format!("part-done-{round}"));
+            let root = temp.0.join("film");
+            fs::create_dir_all(&root).expect("a project");
+            let mut before = Vec::new();
+            for n in 1..=7 {
+                before.push((format!("{n:03}.txt"), format!("line {n}")));
+                // The last one always waits.
+                if n < 7 && roll(2) == 0 {
+                    before.push((format!("{n:03}.png"), format!("picture {n}")));
+                }
+            }
+            for (name, body) in &before {
+                temp.file(&format!("film/{name}"), body.as_bytes());
+            }
+            let mut drop = Vec::new();
+            // Some of the folder, from anywhere in it.
+            for n in 1 + roll(8)..=8 {
+                let word = ["", "scene_", "Image ", "00"][usize::try_from(roll(4)).unwrap_or(0)];
+                let body = match roll(4) {
+                    0 => continue,
+                    1 => format!("picture {n}"),
+                    _ => format!("a new picture {n}"),
+                };
+                drop.push(temp.file(&format!("in/{word}{n}.png"), body.as_bytes()));
+                if roll(6) == 0 {
+                    let twin = format!("another picture {n}");
+                    drop.push(temp.file(&format!("in/{n}.jpg"), twin.as_bytes()));
+                }
+            }
+            if roll(3) == 0 {
+                drop.push(temp.file("in/a cover.png", b"no number"));
+            }
+            if drop.is_empty() {
+                continue;
+            }
+
+            let report = add_media(&root, &drop).expect("the drop");
+
+            let accounted = report.files().count()
+                + report.skipped.len()
+                + report.already.len()
+                + report.held.len();
+            assert_eq!(accounted, drop.len(), "round {round}: {report:?}");
+            for (name, body) in &before {
+                assert_eq!(
+                    &fs::read_to_string(root.join(name)).expect("still there"),
+                    body,
+                    "round {round}"
+                );
+            }
+            for name in temp.names("film") {
+                let path = Path::new(&name);
+                if kind_of(path) != Some(Kind::Image) {
+                    continue;
+                }
+                let body = fs::read_to_string(root.join(&name)).expect("a picture");
+                let its_own = body
+                    .rsplit_once(' ')
+                    .and_then(|(_, n)| n.parse::<usize>().ok());
+                match its_own {
+                    Some(n) => assert_eq!(
+                        scene_number(path),
+                        Some(n),
+                        "round {round}: {name} holds {body:?} — {drop:?}"
+                    ),
+                    None => assert!(
+                        // Onto a waiting line only where that moved nothing.
+                        !report.by_number || !root.join(path.with_extension("txt")).exists(),
+                        "round {round}: the cover is on a line — {drop:?}"
+                    ),
+                }
+            }
+        }
     }
 
     /// The folder dropped again once the missing pictures were made: the ones

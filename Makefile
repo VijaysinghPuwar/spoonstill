@@ -75,7 +75,9 @@ ui: ## Check the window's JavaScript parses and starts — a webview fails in si
 	  node scripts/ui-smoke.mjs apps/desktop/ui/app.js && \
 	  node scripts/ui-open-race.mjs apps/desktop/ui/app.js && \
 	  node scripts/ui-render-screen.mjs apps/desktop/ui/app.js && \
-	  node scripts/ui-artwork.mjs apps/desktop/ui/app.js && echo "  window scripts OK"; \
+	  node scripts/ui-artwork.mjs apps/desktop/ui/app.js && \
+	  node scripts/ui-pictures.mjs apps/desktop/ui/app.js crates/spoonstill-app/tests/drops.json && \
+	  node scripts/ui-preview.mjs apps/desktop/ui/app.js apps/desktop/tests/motion.hex && echo "  window scripts OK"; \
 	else \
 	  echo "  node is not installed — the window's JavaScript was NOT checked."; \
 	  echo "  brew install node   (or see https://nodejs.org)"; \

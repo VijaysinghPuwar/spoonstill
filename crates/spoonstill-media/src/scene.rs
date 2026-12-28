@@ -15,10 +15,11 @@
 //! interrupted render cannot leave a plausible-looking stub for a later run to
 //! trust and skip.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use spoonstill_core::captions::SubtitleSpec;
+use spoonstill_core::captions::{Highlight, Pose, SubtitleSpec};
 use spoonstill_core::diagnostics::{Diagnostics, Event};
 use spoonstill_core::motion::{Camera, drawn_frames_filter};
 use spoonstill_core::shot::Shot;
@@ -28,7 +29,7 @@ use spoonstill_core::{
 };
 
 use crate::atomic::{ensure_parent, move_into_place, partial_path};
-use crate::caption::{self, WordsImage};
+use crate::caption::{self, Poses, WordsImage};
 use crate::command::{FfmpegCommand, Progress};
 use crate::cut::Cut;
 use crate::draw::Drawer;
@@ -234,10 +235,9 @@ struct Captions {
     pictures: usize,
 }
 
-/// What one moment of a scene's captions draws: the cue, its lit word, and its
-/// size while popping in (as bits, so two moments can be compared). `None` is
-/// nothing at all.
-pub(crate) type Moment = Option<(usize, Option<usize>, u64)>;
+/// What one moment of a scene's captions draws: the cue, its lit word, and where
+/// they are on their way in or out. `None` is nothing at all.
+pub(crate) type Moment = Option<(usize, Option<usize>, Poses)>;
 
 /// Every moment of a scene's captions, in frames: from which frame on each
 /// thing is drawn (D-220).
@@ -247,19 +247,13 @@ pub(crate) type Moment = Option<(usize, Option<usize>, u64)>;
 /// the first frame of each word, and the lit word is the last one whose first
 /// frame has come. Frames are counted by [`first_frame_at`], so a word lights
 /// on the frame a cue of its own would appear on.
+///
+/// A look that pops out as well (D-258) may change on any frame, and is asked
+/// about every one. The looks before it are asked where they always were, which
+/// is not on the frame after a pop: it is left at the size of its last frame, a
+/// part in a thousand off, and a film already made has it so.
 pub(crate) fn moments(spec: &SubtitleSpec, fps: u32) -> Vec<(u64, Moment)> {
     let highlight = spec.theme.highlight();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let pop_frames = highlight.as_ref().map_or(0, |look| {
-        (look.pop_seconds * f64::from(fps)).ceil().max(0.0) as u64
-    });
-    let lights = highlight
-        .as_ref()
-        .is_some_and(|look| look.lights(spec.theme.style().fill));
-    // A phrase is up before it is said (D-248), and until its first word is, no
-    // word of it is the one being said.
-    let waits = highlight.as_ref().is_some_and(|look| look.is_phrase());
-    let reveals = highlight.as_ref().is_some_and(|look| look.reveal);
     let mut moments: Vec<(u64, Moment)> = vec![(0, None)];
     for (index, cue) in spec.cues.iter().enumerate() {
         let first = first_frame_at(cue.start, fps);
@@ -267,42 +261,48 @@ pub(crate) fn moments(spec: &SubtitleSpec, fps: u32) -> Vec<(u64, Moment)> {
         if end <= first {
             continue;
         }
-        // A theme that lights no word draws one picture a cue (D-222).
-        let lit_from: Vec<u64> = if lights {
-            cue.words
-                .iter()
-                .map(|word| first_frame_at(word.start, fps).max(first))
-                .collect()
-        } else {
-            Vec::new()
+        let Some(look) = &highlight else {
+            moments.push((first, Some((index, None, Poses::default()))));
+            moments.push((end, None));
+            continue;
         };
-        let mut changes: Vec<u64> = (first..first + pop_frames).collect();
-        changes.push(first);
-        changes.extend(lit_from.iter().copied());
-        // A revealing line pops each word as it arrives, not the cue.
-        if reveals {
-            for from in &lit_from {
-                changes.extend(*from..*from + pop_frames);
+        let came: Vec<u64> = (cue.words.iter())
+            .map(|word| first_frame_at(word.start, fps).max(first))
+            .collect();
+        // A theme that lights no word draws one picture a cue (D-222).
+        let lights = look.lights(spec.theme.style().fill) && !came.is_empty();
+        let mut changes: Vec<u64> = if look.leaves.is_some() {
+            (first..end).collect()
+        } else {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let pop_frames = (look.pop_seconds * f64::from(fps)).ceil().max(0.0) as u64;
+            let mut changes: Vec<u64> = (first..first + pop_frames).collect();
+            changes.push(first);
+            for from in came.iter().filter(|_| lights) {
+                changes.push(*from);
+                // A revealing line pops each word as it arrives, not the cue.
+                if look.reveal {
+                    changes.extend(*from..*from + pop_frames);
+                }
             }
-        }
+            changes
+        };
         changes.retain(|frame| (first..end).contains(frame));
         changes.sort_unstable();
         changes.dedup();
         for frame in changes {
-            let said = lit_from.iter().rposition(|from| *from <= frame);
-            let lit = if waits || lit_from.is_empty() {
+            let said = came.iter().rposition(|from| *from <= frame);
+            // A phrase is up before it is said (D-248), and until its first word
+            // is, no word of it is the one being said.
+            let lit = if !lights {
+                None
+            } else if look.is_phrase() {
                 said
             } else {
                 Some(said.unwrap_or(0))
             };
-            let since = match (reveals, lit) {
-                (true, Some(newest)) => lit_from[newest],
-                _ => first,
-            };
-            #[allow(clippy::cast_precision_loss)]
-            let age = (frame - since) as f64 / f64::from(fps);
-            let scale = highlight.as_ref().map_or(1.0, |look| look.pop(age));
-            moments.push((frame, Some((index, lit, scale.to_bits()))));
+            let poses = poses(look, frame, first..end, &came, lit, fps);
+            moments.push((frame, Some((index, lit, poses))));
         }
         moments.push((end, None));
     }
@@ -321,6 +321,59 @@ pub(crate) fn moments(spec: &SubtitleSpec, fps: u32) -> Vec<(u64, Moment)> {
     }
     kept.dedup_by(|later, earlier| later.1 == earlier.1);
     kept
+}
+
+/// Where a cue and its words are on their way in or out on `frame`. It is up for
+/// the frames `up`, and its words came on the frames `came`.
+fn poses(
+    look: &Highlight,
+    frame: u64,
+    up: Range<u64>,
+    came: &[u64],
+    lit: Option<usize>,
+    fps: u32,
+) -> Poses {
+    #[allow(clippy::cast_precision_loss)]
+    let seconds = |frames: u64| frames as f64 / f64::from(fps);
+    // A look that also pops out is drawn as it is at the middle of a frame, so
+    // that it is neither nothing on its first nor whole on its last (D-258).
+    // The ones before it are drawn as they are when the frame begins.
+    let into = if look.leaves.is_some() {
+        seconds(1) / 2.0
+    } else {
+        0.0
+    };
+    let arriving = |since: u64| look.arriving(seconds(frame - since) + into);
+    let last_came = came.last().map_or(up.start, |last| (*last).min(up.end));
+    let leaving = look.leaving(seconds(up.end - frame) - into, seconds(up.end - last_came));
+    match lit {
+        // A revealing line pops each word as it arrives, not the cue.
+        Some(newest) if look.reveal => Poses {
+            cue: leaving,
+            words: (came[..=newest].iter().enumerate())
+                .map(|(at, from)| {
+                    // A look with no way out has each word at rest by the next.
+                    if at < newest && look.leaves.is_none() {
+                        Pose::AT_REST
+                    } else {
+                        arriving(*from)
+                    }
+                })
+                .collect(),
+        },
+        Some(said) if look.hop > 0.0 => {
+            let mut words = vec![Pose::AT_REST; said + 1];
+            words[said] = look.hopping(seconds(frame - came[said].min(frame)) + into);
+            Poses {
+                cue: arriving(up.start).and(leaving),
+                words,
+            }
+        }
+        _ => Poses {
+            cue: arriving(up.start).and(leaving),
+            words: Vec::new(),
+        },
+    }
 }
 
 /// A rectangle of the frame, its right and bottom edges not included: where a
@@ -461,7 +514,8 @@ impl Captions {
     ) -> Result<Option<Captions>, MediaError> {
         let moments = moments(spec, output.fps());
         let draw = |moment: &Moment| {
-            moment.and_then(|moment| caption::draw_moment(spec, moment, output).trimmed())
+            let moment = moment.as_ref()?;
+            caption::draw_moment(spec, moment, output).trimmed()
         };
         let mut inked: Option<Place> = None;
         let mut waiting: Vec<Option<WordsImage>> = Vec::with_capacity(moments.len());
@@ -1180,6 +1234,7 @@ pub fn hash_file(path: &Path) -> Result<String, MediaError> {
 mod tests {
     use super::*;
     use crate::strip::read_back;
+    use spoonstill_core::captions::{Cue, Placement, SpokenWord, SubtitleTheme};
 
     /// A scene's captions, drawn in `dir`.
     fn drawn(spec: &SubtitleSpec, output: OutputSpec, dir: &Path) -> Captions {
@@ -1232,8 +1287,6 @@ mod tests {
     /// never share one, and a gap between two is empty.
     #[test]
     fn a_cue_is_up_until_the_next_one_or_until_its_end() {
-        use spoonstill_core::captions::{Cue, Placement, SubtitleTheme};
-
         let cue = |start, end| Cue {
             start,
             end,
@@ -1259,6 +1312,138 @@ mod tests {
             (128, None),
         ];
         assert_eq!(shown, wanted);
+    }
+
+    /// Two captions of three words each, one after the other, `gap` seconds
+    /// from one word to the next and `after` after the last.
+    fn two_captions(theme: SubtitleTheme, gap: f64, after: f64) -> SubtitleSpec {
+        let cue = |start: f64| Cue {
+            start,
+            end: start + 2.0 * gap + after,
+            text: "one two three".to_owned(),
+            words: ["one", "two", "three"]
+                .into_iter()
+                .zip([0.0, gap, 2.0 * gap])
+                .map(|(text, at)| SpokenWord {
+                    text: text.to_owned(),
+                    start: start + at,
+                    end: start + at + gap,
+                })
+                .collect(),
+            breaks: Vec::new(),
+        };
+        SubtitleSpec {
+            theme,
+            placement: Placement::Bottom,
+            lift: 0.0,
+            cues: vec![cue(0.2), cue(0.2 + 2.0 * gap + after)],
+        }
+    }
+
+    /// What is up on `frame`.
+    fn on_frame(moments: &[(u64, Moment)], frame: u64) -> &Moment {
+        &moments.iter().rfind(|(from, _)| *from <= frame).unwrap().1
+    }
+
+    /// D-258. A caption that pops in and out does both inside its own time: it
+    /// is on its way in on its first frame, at rest while it is read, on its way
+    /// out on its last, and the frame after that is the next one's first. On
+    /// none of them is it nothing at all.
+    #[test]
+    fn a_caption_pops_in_and_out_within_its_own_time() {
+        for theme in SubtitleTheme::ALL.into_iter().filter(|t| t.pops_out()) {
+            for fps in [24, 30, 60] {
+                let spec = two_captions(theme, 0.4, 0.7);
+                let moments = moments(&spec, fps);
+                let at = |frame| {
+                    let up = on_frame(&moments, frame).as_ref();
+                    let (cue, _, poses) = up.unwrap_or_else(|| panic!("{theme} {fps}: {frame}"));
+                    let coming = poses.words.first().copied().unwrap_or_default();
+                    (*cue, poses.cue.and(coming))
+                };
+                let first = first_frame_at(spec.cues[0].start, fps);
+                let next = first_frame_at(spec.cues[1].start, fps);
+                assert!(on_frame(&moments, first - 1).is_none(), "{theme} {fps}");
+                for (frame, cue) in [(first, 0), (next - 1, 0), (next, 1)] {
+                    let (own, pose) = at(frame);
+                    assert_eq!(own, cue, "{theme} {fps}: frame {frame}");
+                    assert!(
+                        pose.solid > 0.0 && pose.solid < 0.6,
+                        "{theme} {fps}: frame {frame} {pose:?}"
+                    );
+                }
+                assert_eq!(at((first + next) / 2).1, Pose::AT_REST, "{theme} {fps}");
+            }
+        }
+    }
+
+    /// D-258. The way out is taken from the last word's time and not the
+    /// caption's: a word up for a tenth of a second is read before it goes.
+    #[test]
+    fn a_last_word_said_quickly_is_not_swallowed() {
+        let spec = two_captions(SubtitleTheme::Bounce, 0.4, 0.15);
+        let moments = moments(&spec, 60);
+        let next = first_frame_at(spec.cues[1].start, 60);
+        let cue = |before| on_frame(&moments, next - before).as_ref().unwrap().2.cue;
+        assert!(cue(1).solid < 0.9);
+        // It is up for nine frames, and three of them are the most it may take.
+        assert_eq!(cue(4), Pose::AT_REST);
+    }
+
+    /// The looks from before D-258 are left on the last frame of their pop, a
+    /// part in a thousand off their size. It is not seen, and it is in every
+    /// film made with them: at rest, each of those scenes would be another file.
+    #[test]
+    fn an_older_look_stays_as_its_pop_left_it() {
+        for theme in [
+            SubtitleTheme::Pop,
+            SubtitleTheme::Reveal,
+            SubtitleTheme::Karaoke,
+        ] {
+            let look = theme.highlight().unwrap();
+            let moments = moments(&two_captions(theme, 0.4, 0.7), 30);
+            // The first word is said on frame 6, and the next on frame 18.
+            let (_, _, poses) = on_frame(&moments, 16).as_ref().unwrap();
+            let word = poses.words.first().copied().unwrap_or_default();
+            let left = Pose::sized(look.pop(3.0 / 30.0));
+            assert_ne!(left, Pose::AT_REST, "{theme}");
+            assert_eq!(poses.cue.and(word), left, "{theme}");
+        }
+    }
+
+    /// D-258. In a line that comes up a word at a time each word springs up in
+    /// its own time: said fast, two are on their way at once, and the first is
+    /// not cut short by the second.
+    #[test]
+    fn words_said_fast_spring_up_together() {
+        let spec = two_captions(SubtitleTheme::WordPop, 0.1, 0.7);
+        let moments = moments(&spec, 30);
+        let words = |frame| {
+            let (_, lit, poses) = on_frame(&moments, frame).as_ref().unwrap();
+            assert_eq!(poses.words.len(), lit.unwrap() + 1, "frame {frame}");
+            assert_eq!(poses.cue, Pose::AT_REST, "frame {frame}");
+            poses.words.clone()
+        };
+        // Said on frames 6, 9 and 12, and each a fifth of a second coming.
+        assert_eq!(words(8).len(), 1);
+        let both = words(10);
+        assert!(both.iter().all(|word| *word != Pose::AT_REST), "{both:?}");
+        assert_eq!(words(12)[0], Pose::AT_REST);
+        assert_eq!(words(20), [Pose::AT_REST; 3]);
+    }
+
+    /// D-258. The word being said hops, alone, and once.
+    #[test]
+    fn only_the_word_being_said_hops() {
+        let spec = two_captions(SubtitleTheme::Bounce, 0.4, 0.7);
+        let moments = moments(&spec, 30);
+        // The second word is said on frame 18, and hops until frame 24.
+        let (_, lit, poses) = on_frame(&moments, 21).as_ref().unwrap();
+        assert_eq!(*lit, Some(1));
+        assert_eq!(poses.words[0], Pose::AT_REST);
+        assert!(poses.words[1].below < -0.05, "{poses:?}");
+        let (_, _, landed) = on_frame(&moments, 26).as_ref().unwrap();
+        assert!(landed.words[1].below.abs() < 1e-9, "{landed:?}");
     }
 
     /// D-214. The frame a cue starts on is counted, not compared: a cue at

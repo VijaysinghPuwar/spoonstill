@@ -40,6 +40,12 @@
 # rather than kept as ignores for crates that are not in `Cargo.lock`.
 # Eighteen now. The other seventeen older entries are still not re-read.
 #
+# Re-run 2026-12-28 (v0.1.42), on a commit that changed no dependency: two new.
+# `field-offset` 0.3.6 was yanked and has a fix, so it was **upgraded, not
+# ignored**, to 0.3.8. RUSTSEC-2026-0724 is `zbus`, the first *vulnerability*
+# in this list, Linux only and recorded with the D-Bus stack below. Nineteen
+# now.
+#
 # The two targets this project ships are macOS and Windows (D-071, and the five
 # `target:` entries in .github/workflows/release.yml). There is no Linux build.
 # That is not a reason to ignore a Linux-only advisory forever — it is the
@@ -83,6 +89,14 @@ ignore = [
     "RUSTSEC-2026-0370", # zvariant        unmaintained
     "RUSTSEC-2026-0371", # zbus_names      unmaintained
     "RUSTSEC-2026-0372", # zvariant_derive unmaintained
+    # Not a maintenance notice: another local program can send one message that
+    # stops `zbus` reading from the bus (medium, denial of service). Same path,
+    # and `cargo tree --target <triple> -e normal,build -i zbus` finds it on
+    # x86_64-unknown-linux-gnu alone, checked 2026-12-28. The fix is in zbus
+    # 6.9.0 only, and the newest `tauri-plugin-opener` (2.7.3) still asks for
+    # `^5.9`. Take it out as soon as the opener moves to 6, and before any Linux
+    # build is shipped.
+    "RUSTSEC-2026-0724", # zbus            denial of service
 
     # --- Locked, and never built ----------------------------------------------
     #

@@ -84,6 +84,10 @@ let themesLoaded = false;
 // The last preview asked for, so a burst of clicks paints the last one rather
 // than whichever request happens to come back last.
 let previewToken = 0;
+// The preview that is playing (D-258), and whether it was asked to stand still —
+// which a system asked for less motion has asked already.
+let previewMotion = null;
+let previewPaused = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 // The same net for the destination, which crosses the same boundary and had
 // none (D-185). Coalescing makes two answers overlapping rarer, which makes a
 // stale path on screen harder to notice rather than impossible — and the path
@@ -159,7 +163,28 @@ function show(which) {
   el("home").title = inProject ? "All projects" : "spoonstill";
 }
 
-function setStatus(text) { el("status").textContent = text || ""; }
+function setStatus(text) {
+  el("status").classList.remove("with-buttons");
+  el("status").textContent = text || "";
+}
+
+// A button at the end of what the status line says. The words give way to it:
+// a line too long for the window is cut short, and never its buttons.
+function statusButton(label, run) {
+  const status = el("status");
+  if (!status.classList.contains("with-buttons")) {
+    const said = document.createElement("span");
+    said.textContent = status.textContent;
+    said.title = status.textContent;
+    status.replaceChildren(said);
+    status.classList.add("with-buttons");
+  }
+  const button = document.createElement("button");
+  button.className = "link undo";
+  button.textContent = label;
+  button.addEventListener("click", run);
+  status.appendChild(button);
+}
 
 // Native <button>-matching keyboard activation for non-button controls inside
 // list rows that also carry a separate action button (`Forget`, `▶`).
@@ -1028,6 +1053,7 @@ async function addMedia(files) {
     await load(project.root);
     if (report.changed) sayWithUndo(line);
     else setStatus(line);
+    offerReplace(report.held ?? []);
   } catch (error) {
     setStatus(String(error));
   } finally {
@@ -1101,6 +1127,12 @@ function visible() {
   });
 }
 
+// Where a scene's picture is read from. The version is part of the address, or
+// the webview shows the picture it already has for it: swap 001 and 004 and
+// the files change places while the window goes on showing them where they
+// were (D-257). The file is found by the path alone.
+const pictureAddress = (scene) => `${convertFileSrc(scene.image_path)}?v=${scene.image_version}`;
+
 function drawRows() {
   const broken = new Set(project.problems.filter((p) => p.severity === "error" && p.scene).map((p) => p.scene));
   const rows = el("rows");
@@ -1141,7 +1173,7 @@ function drawRows() {
     // file called <img onerror=…> is a filename, not markup (D-052).
     tr.querySelector(".c-scene").textContent = scene.id;
     if (!scene.waiting) {
-      tr.querySelector(".thumb").src = convertFileSrc(scene.image_path);
+      tr.querySelector(".thumb").src = pictureAddress(scene);
       // A recorded scene names its recording here, beside its picture, so the
       // cell next to it is free for what the recording *says* (D-219).
       const paired = scene.source === "file" && Boolean(scene.audio);
@@ -3215,15 +3247,20 @@ async function pictureChange(command, args) {
   }
 }
 
+// The pictures an import left alone, because the scene each is numbered for
+// has another one (D-257): one button to put them there instead.
+function offerReplace(held) {
+  if (held.length === 0) return;
+  statusButton(
+    held.length === 1 ? `Replace scene ${held[0].scene}'s picture` : `Replace those ${held.length} pictures`,
+    () => guard(pictureChange("replace_pictures", { pictures: held })),
+  );
+}
+
 // What a picture change did, with the way to take it back next to it.
 function sayWithUndo(said) {
-  const status = el("status");
-  status.textContent = said + " ";
-  const button = document.createElement("button");
-  button.className = "link undo";
-  button.textContent = `Undo (${UNDO_KEYS})`;
-  button.addEventListener("click", () => { logUsage("undo", "button"); guard(undoPicture()); });
-  status.appendChild(button);
+  setStatus(said);
+  statusButton(`Undo (${UNDO_KEYS})`, () => { logUsage("undo", "button"); guard(undoPicture()); });
 }
 
 async function undoPicture() {
@@ -3384,6 +3421,16 @@ function showDropTarget(tr) {
   label.style.left = rect.left + 12 + "px";
 }
 
+const fileName = (path) => path.split(/[\\/]/).pop();
+
+// The scene a picture's name says it is for: `4.png`, `scene_004.png`. The
+// rule is `ingest::scene_number`'s, and one table checks both.
+const SCENE_WORD = /^(?:scene|image|picture|pic|panel|page|shot|frame)[ _\-.#]*/i;
+function sceneNumber(path) {
+  const digits = fileName(path).replace(/\.[^.]*$/, "").replace(SCENE_WORD, "");
+  return /^[0-9]+$/.test(digits) && Number(digits) <= 99999 ? Number(digits) : null;
+}
+
 // What dropping the held files on scene `id` would do — said on the label
 // while dragging, and the same rule Rust applies (`picture::set` for one,
 // `picture::fill` for several), so what the label promises is what happens.
@@ -3396,15 +3443,38 @@ function dropPlan(id) {
   const rows = allRows();
   const at = rows.findIndex((row) => row.id === id);
   if (n === 1) {
+    const name = fileName(dragPaths[0]);
     return rows[at]?.waiting
-      ? { ok: true, says: `Put on scene ${id}` }
-      : { ok: true, replaces: true, says: `Replace scene ${id}'s picture — the old one is kept` };
+      ? { ok: true, says: `Put ${name} on scene ${id}` }
+      : { ok: true, replaces: true, says: `Replace scene ${id}'s picture with ${name} — the old one is kept` };
+  }
+  // Numbered from this scene on, each goes to its own number (D-257).
+  const numbers = dragPaths.map(sceneNumber);
+  if (!numbers.includes(null) && new Set(numbers).size === n && Math.min(...numbers) === Number(id)) {
+    const own = numbers.map((number) => rows.find((row) => Number(row.id) === number));
+    const none = own.findIndex((row) => !row);
+    if (none >= 0) return { ok: false, says: `There is no scene ${numbers[none]} for ${fileName(dragPaths[none])}` };
+    const full = own.findIndex((row) => !row.waiting);
+    if (full >= 0) {
+      return { ok: false, says: `${fileName(dragPaths[full])} — scene ${own[full].id} already has a picture` };
+    }
+    const last = own.reduce((a, b) => (Number(a.id) > Number(b.id) ? a : b));
+    const gaps = Number(last.id) - Number(id) + 1 > n;
+    return {
+      ok: true,
+      goes: own.map((row) => row.id),
+      says: `${n} pictures → scenes ${id}–${last.id}${gaps ? ", each on its own number" : ""}`,
+    };
   }
   const targets = rows.slice(at).filter((row) => row.waiting).slice(0, n);
   if (targets.length < n) {
     return { ok: false, says: `${n} pictures — only ${targets.length} scenes from ${id} on need one` };
   }
-  return { ok: true, says: `${n} pictures → scenes ${targets[0].id}–${targets[n - 1].id}` };
+  return {
+    ok: true,
+    goes: targets.map((row) => row.id),
+    says: `${n} pictures → scenes ${targets[0].id}–${targets[n - 1].id}, in the order of their names`,
+  };
 }
 
 function endDrag() {
@@ -3976,9 +4046,8 @@ function drawThemes(focusOption) {
       ? "\u2713 Selected"
       : theme.default
         ? "Default"
-        : theme.wordTimed
-          ? "Word by word"
-          : "";
+        : theme.comesAndGoes
+          || (theme.wordTimed ? "Word by word" : "");
     wireThemeRow(row, theme.id, idx + 1, selected);
     list.append(row);
   });
@@ -4023,24 +4092,27 @@ function resetSubtitles() {
 async function drawPreview() {
   const canvas = el("theme-canvas");
   const token = ++previewToken;
+  previewMotion = null;
+  drawPlay();
+  const asked = {
+    // With nothing typed, the film's own first words: a Hindi project was
+    // shown its subtitles in English (D-236).
+    text: el("subs-text").value.trim() || (project?.scenes.find((s) => s.caption)?.caption ?? ""),
+    // Empty means "no subtitles" — the bare frame, which is what that row
+    // actually produces. A preview showing a caption under a header reading
+    // "Nothing is burned into the picture" contradicts itself.
+    theme: subtitlesOn() ? effectiveTheme() : "",
+    position: el("subs-position").value,
+    shortEdge: 360,
+    // The shape this run will render in (D-143). Scale is free — the themes
+    // are fractions of the frame — but shape is not: the same sentence wraps
+    // to two lines at 16:9 and to four in a Short, and a landscape preview of
+    // a vertical film is wrong about the one thing this chooser is for.
+    aspect: chosenAspect ?? project?.aspect ?? "",
+  };
   let body;
   try {
-    body = await invoke("subtitle_preview", {
-      // With nothing typed, the film's own first words: a Hindi project was
-      // shown its subtitles in English (D-236).
-      text: el("subs-text").value.trim() || (project?.scenes.find((s) => s.caption)?.caption ?? ""),
-      // Empty means "no subtitles" — the bare frame, which is what that row
-      // actually produces. A preview showing a caption under a header reading
-      // "Nothing is burned into the picture" contradicts itself.
-      theme: subtitlesOn() ? effectiveTheme() : "",
-      position: el("subs-position").value,
-      shortEdge: 360,
-      // The shape this run will render in (D-143). Scale is free — the themes
-      // are fractions of the frame — but shape is not: the same sentence wraps
-      // to two lines at 16:9 and to four in a Short, and a landscape preview of
-      // a vertical film is wrong about the one thing this chooser is for.
-      aspect: chosenAspect ?? project?.aspect ?? "",
-    });
+    body = await invoke("subtitle_preview", asked);
   } catch (error) {
     el("subs-note").textContent = String(error);
     return;
@@ -4060,9 +4132,99 @@ async function drawPreview() {
   canvas.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
   el("subs-note").textContent = subtitlesOn()
     ? "Drawn by the renderer, at " + width + "\u00d7" + height +
-      " \u2014 the film gets the same design at its own size."
+      " \u2014 the film gets the same design at its own size, timed to the voice."
     : "No subtitles: this is the frame, untouched. Click any look to see it.";
+  await playPreview(token, asked);
 }
+
+// The same preview, playing (D-258): a look that pops in and out is chosen for
+// how it moves. The still one is there at once and stays if this fails.
+async function playPreview(token, asked) {
+  if (!asked.theme || previewPaused) return;
+  // Somebody typing, or going down the list, is not waiting for this one.
+  await new Promise((rested) => setTimeout(rested, 200));
+  if (token !== previewToken) return;
+  let motion;
+  try {
+    motion = readMotion(await invoke("subtitle_motion", asked));
+  } catch {
+    return;
+  }
+  if (token !== previewToken || previewPaused) return;
+  previewMotion = motion;
+  requestAnimationFrame((now) => playFrom(motion, now));
+}
+
+// `subtitle_motion` in main.rs says what is in it, in this order.
+function readMotion(body) {
+  const bytes = new Uint8Array(body);
+  const numbers = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 0;
+  const number = () => {
+    at += 4;
+    return numbers.getInt32(at - 4, true);
+  };
+  const picture = (width, height) => {
+    if (!width || !height) return null;
+    const drawn = document.createElement("canvas");
+    drawn.width = width;
+    drawn.height = height;
+    const pixels = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + at, width * height * 4);
+    drawn.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
+    at += width * height * 4;
+    return drawn;
+  };
+  const [width, height, fps, frames, count] = [number(), number(), number(), number(), number()];
+  const bare = picture(width, height);
+  const shown = [];
+  while (shown.length < count) {
+    const [from, x, y, wide, tall] = [number(), number(), number(), number(), number()];
+    shown.push({ from, x, y, picture: picture(wide, tall) });
+  }
+  // `up` is the picture on the screen, `played` how far it has got, in
+  // milliseconds, and `player` what is playing it.
+  return { fps, frames, bare, shown, up: null, played: 0, player: null };
+}
+
+// Play `motion` until something else is, it is paused, or the screen is left.
+function playFrom(motion, before) {
+  const step = (now) => {
+    // Paused and played again within a frame, it would have two players.
+    if (motion !== previewMotion || motion.player !== step || previewPaused) return;
+    if (el("pane-subtitles").hidden) {
+      previewMotion = null;
+      return;
+    }
+    // A window that was out of sight goes on from where it was.
+    motion.played += Math.min(now - before, 250);
+    before = now;
+    const frame = Math.floor((motion.played * motion.fps) / 1000) % motion.frames;
+    const up = motion.shown.findLast((one) => one.from <= frame);
+    if (up !== motion.up) {
+      motion.up = up;
+      const screen = el("theme-canvas").getContext("2d");
+      screen.drawImage(motion.bare, 0, 0);
+      if (up?.picture) screen.drawImage(up.picture, up.x, up.y);
+    }
+    requestAnimationFrame(step);
+  };
+  motion.player = step;
+  step(before);
+}
+
+function drawPlay() {
+  el("subs-play").hidden = !subtitlesOn();
+  el("subs-play").textContent = previewPaused ? "Play" : "Pause";
+}
+
+el("subs-play").addEventListener("click", () => {
+  previewPaused = !previewPaused;
+  drawPlay();
+  if (previewPaused) return;
+  const motion = previewMotion;
+  if (motion) requestAnimationFrame((now) => playFrom(motion, now));
+  else drawPreview();
+});
 
 // Two theme switches, one setting: the one in the title bar is always to hand,
 // the one on Settings is where someone goes looking for it.

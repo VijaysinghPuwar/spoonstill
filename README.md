@@ -31,8 +31,8 @@ command-line tool, `still`. Both run the same engine.
   scene: from a face to what they are thinking, from one person to another, out
   to the whole room, with depth. A page of comic panels is read panel by panel,
   and a small picture set into a corner of a drawing is gone into.
-- **Subtitles**: 22 styles, 9 of them timed word by word, and an optional
-  `.srt`.
+- **Subtitles**: 28 styles, 11 of them timed word by word and 6 that pop or
+  fade in and out, and an optional `.srt`.
 - **Output**: H.264 and AAC in MP4, at 16:9, 9:16 or 1:1, from 720p to 4K.
 - **Caching**: scenes render in parallel and are cached by content, so a
   second render only encodes what changed.
@@ -170,8 +170,10 @@ still import-chapter holiday chapter.txt --apply   # split a chapter into text s
 
 Removed scenes and replaced pictures go to `removed/`. A numbered picture goes
 onto the scene with that number (`17.jpg` onto `0017.txt`), and a folder dropped
-twice adds only what is new. Audio goes onto the scene its name gives (`017.mp3`
-onto scene 017), or else onto the next scene that has no narration.
+twice adds only what is new. If that scene already has another picture, yours is
+not added until you say so: press *Replace* in the window, or use `still add
+--replace`. Audio goes onto the scene its name gives (`017.mp3` onto scene 017),
+or else onto the next scene that has no narration.
 
 ## Voices
 
@@ -234,13 +236,22 @@ still render holiday --no-subtitles --srt        # clean picture, .srt beside th
 | | Styles |
 |---|---|
 | Static | `classic` (default), `episode`, `boxed`, `band`, `card`, `punch`, `minimal`, `recap`, `bold`, `glow`, `pill`, `stranger`, `system` |
-| Word by word | `follow`, `karaoke`, `pop`, `reveal`, `wordbox`, `storyglow`, `storybook`, `cinematic`, `lyric` |
+| A few words at a time | `storyglow` |
+| Word by word | `follow`, `karaoke`, `pop`, `reveal`, `wordbox`, `storybook`, `cinematic`, `lyric` |
+| Pop in and out | `bounce`, `wordpop`, `comic`, `bubble`, `slam`, `float` (fades) |
 
 `still subtitles` describes each one. `episode` and `follow` are made for long
 narrated films: a whole phrase at a time on one or two lines, in quiet white
 that does not move. In `follow` the word being said turns pale gold. When a
 picture has a sign or a status window where they would be, both sit just above
 it, so that neither covers the other.
+
+The six that pop spring up as the words are said and are gone just before the
+next ones come: `bounce` hops each word in yellow, `wordpop` brings up one word
+at a time, `comic` is slanted comic lettering for manga and manhwa, `bubble` is
+a speech balloon, `slam` is a huge word or two at a time, and `float` is the
+quiet one, for long films. They keep off writing in the picture too. In the
+window, the Subtitles screen plays the look you choose.
 
 - The words come from the scene's text: the `.txt` it speaks, a `.txt` beside
   a recording, or the `caption` column. Recordings are not transcribed.
@@ -584,13 +595,13 @@ scripts; the app updating itself on both systems; and, on macOS, the
 
 | | |
 |---|---|
-| Rust | **~101,200 lines** across 6 crates and the Tauri app |
-| UI | ~6,400 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1347 `#[test]` functions** and 28 integration suites |
+| Rust | **~103,500 lines** across 6 crates and the Tauri app |
+| UI | ~6,600 lines of hand-written HTML, CSS and JS; no framework, no build step |
+| Tests | **1377 `#[test]` functions** and 28 integration suites |
 
 | Document | |
 |---|---|
-| [`decisions.md`](decisions.md) | 223 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 225 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones and their exit gates. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks, with commands to reproduce them. |
 | [`PROCESS.md`](PROCESS.md) | How changes are made and proven. |
@@ -602,7 +613,7 @@ No licence has been chosen for spoonstill's own code yet. Until one is, all
 rights are reserved by the author.
 
 The fonts built into the binary (Inter, Noto Sans Devanagari, Montserrat,
-Fraunces, Bebas Neue, Orbitron) are under the SIL Open Font License. Their
+Fraunces, Bebas Neue, Orbitron, Bangers) are under the SIL Open Font License. Their
 notices ship with every release in
 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md), and `still licences`
 prints them.

@@ -816,6 +816,8 @@ fn every_fallible_window_command_is_written_down() {
         "resolve_output",
         // Draws a caption on a canvas in memory (D-106).
         "subtitle_preview",
+        // The same, for as long as a preview plays (D-258).
+        "subtitle_motion",
         // Reads this machine's own settings file, already reported on screen.
         "activity_log",
         // Sets a flag on a running render (D-045); the render logs the rest.

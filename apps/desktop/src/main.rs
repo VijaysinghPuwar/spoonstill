@@ -68,6 +68,10 @@ struct SceneView {
     /// `asset:` URL; the directory is granted to the asset protocol when the
     /// project opens, and never before.
     image_path: String,
+    /// Which picture is at that path now ([`file_version`]). A picture that is
+    /// moved, swapped or replaced leaves another under the same name, and the
+    /// webview goes on showing the one it already has for an address (D-257).
+    image_version: String,
     /// The words to be spoken, for a `tts` scene. Empty otherwise.
     narration: String,
     /// The supplied recording's filename, for a `file` scene. Empty otherwise.
@@ -89,6 +93,26 @@ struct SceneView {
     /// because a provider that is not installed is still a row the grid must
     /// be able to mark.
     renderable: bool,
+}
+
+/// Something that is different when the file at a path is a different one.
+///
+/// Its length and the moment it was written, which a rename takes with it; and
+/// on a Mac the file's own number, for two of one size made in one instant.
+fn file_version(path: &std::path::Path) -> String {
+    let Ok(about) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let written = about
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&about);
+    #[cfg(not(unix))]
+    let number = 0;
+    format!("{:x}-{written:x}-{number:x}", about.len())
 }
 
 /// A scene that has words but no picture yet (D-193).
@@ -725,9 +749,19 @@ struct IngestView {
     orphans: usize,
     /// Scenes this drop left waiting for a picture (D-236).
     waiting: usize,
+    /// Pictures whose own scene has another one, so they were not added
+    /// (D-257). What the window offers to replace.
+    held: Vec<HeldPicture>,
     /// Whether it put anything in the project, which is whether there is
     /// something to undo.
     changed: bool,
+}
+
+/// A picture, and the scene its number names. Goes to the page and comes back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HeldPicture {
+    path: String,
+    scene: String,
 }
 
 /// One photo, and what came in with it.
@@ -1158,6 +1192,7 @@ async fn validate_project_inner(
                     source: edited.source,
                     image: relative(&scene.image, &project.root),
                     image_path: scene.image.display().to_string(),
+                    image_version: file_version(&scene.image),
                     audio: scene
                         .audio
                         .as_ref()
@@ -1672,6 +1707,14 @@ async fn add_media_inner(
             summary: report.summary(),
             orphans: report.audio_without_image + report.script_without_image,
             waiting: report.waiting_scenes(),
+            held: report
+                .held
+                .iter()
+                .map(|(path, scene)| HeldPicture {
+                    path: path.display().to_string(),
+                    scene: scene.clone(),
+                })
+                .collect(),
             changed: change.is_some(),
         };
         Ok::<_, String>((view, change))
@@ -1865,15 +1908,41 @@ async fn fill_pictures(
             &sources,
             &spoonstill_app::ProbeCheck::from_env(),
         )
-        .map(|filled| {
-            let said = filled.summary();
-            let change = (!filled.placed.is_empty())
-                .then_some(spoonstill_app::picture::Change::Placed(filled.placed));
-            (said, change)
-        })
+        .map(what_was_put)
     })
     .await;
     journalled_said("fill_pictures", Some(&named), outcome)
+}
+
+/// Several pictures put down, as the window says it and as Undo takes it back.
+fn what_was_put(
+    filled: spoonstill_app::picture::Filled,
+) -> (String, Option<spoonstill_app::picture::Change>) {
+    let said = filled.summary();
+    let change = (!filled.placed.is_empty())
+        .then_some(spoonstill_app::picture::Change::Placed(filled.placed));
+    (said, change)
+}
+
+/// Replace the pictures an import left alone because their scenes had one
+/// (D-257). One change, so one Undo; the old ones go to `removed/`.
+#[tauri::command]
+async fn replace_pictures(
+    session: State<'_, Session>,
+    root: String,
+    pictures: Vec<HeldPicture>,
+) -> Result<String, String> {
+    let named = PathBuf::from(&root);
+    let outcome = picture_inner(&session, root, move |root| {
+        let pairs: Vec<(PathBuf, String)> = pictures
+            .into_iter()
+            .map(|held| (PathBuf::from(held.path), held.scene))
+            .collect();
+        spoonstill_app::picture::put(root, &pairs, &spoonstill_app::ProbeCheck::from_env())
+            .map(what_was_put)
+    })
+    .await;
+    journalled_said("replace_pictures", Some(&named), outcome)
 }
 
 /// Take a scene's picture off, into `removed/` (D-194).
@@ -2284,6 +2353,7 @@ fn cameras() -> Vec<ThemeView> {
             description: camera.description().to_owned(),
             default: camera == spoonstill_core::Camera::default(),
             word_timed: false,
+            comes_and_goes: String::new(),
         })
         .collect()
 }
@@ -2298,6 +2368,7 @@ fn artworks() -> Vec<ThemeView> {
             description: artwork.description().to_owned(),
             default: artwork == spoonstill_core::Artwork::default(),
             word_timed: false,
+            comes_and_goes: String::new(),
         })
         .collect()
 }
@@ -2312,6 +2383,7 @@ fn subtitle_themes() -> Vec<ThemeView> {
             description: choice.description.to_owned(),
             default: choice.default,
             word_timed: choice.word_timed,
+            comes_and_goes: choice.comes_and_goes.to_owned(),
         })
         .collect()
 }
@@ -2426,6 +2498,59 @@ async fn subtitle_preview(
     Ok(tauri::ipc::Response::new(body))
 }
 
+/// The same preview, playing (D-258): the photograph, and what the film lays
+/// over it on every frame that changes.
+///
+/// Raw, for the reason [`subtitle_preview`] is. Little-endian 32-bit numbers:
+/// width, height, frames a second, how many frames before it starts again, and
+/// how many pictures there are; the photograph; then each picture as the frame
+/// it goes up on, its left and top edges on the frame (which can be negative),
+/// its width and height, and its pixels.
+#[tauri::command]
+async fn subtitle_motion(
+    text: String,
+    theme: String,
+    position: String,
+    short_edge: u32,
+    aspect: Option<String>,
+) -> Result<tauri::ipc::Response, String> {
+    let motion = tauri::async_runtime::spawn_blocking(move || {
+        spoonstill_app::subtitles::motion(
+            &text,
+            &theme,
+            &position,
+            short_edge,
+            aspect.as_deref().unwrap_or_default(),
+        )
+    })
+    .await
+    .map_err(|e| format!("the preview thread failed: {e}"))??;
+    Ok(tauri::ipc::Response::new(motion_as_bytes(&motion)))
+}
+
+fn motion_as_bytes(motion: &spoonstill_app::subtitles::Motion) -> Vec<u8> {
+    // A preview is a few hundred frames of a few hundred pixels.
+    let frames = |count: u64| u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes();
+    #[allow(clippy::cast_possible_truncation)]
+    let edge = |at: i64| (at as i32).to_le_bytes();
+    let mut body = Vec::new();
+    body.extend(motion.bare.width.to_le_bytes());
+    body.extend(motion.bare.height.to_le_bytes());
+    body.extend(motion.fps.to_le_bytes());
+    body.extend(frames(motion.frames));
+    body.extend(frames(motion.shown.len() as u64));
+    body.extend(&motion.bare.rgba);
+    for shown in &motion.shown {
+        body.extend(frames(shown.from));
+        body.extend(edge(shown.x));
+        body.extend(edge(shown.y));
+        body.extend(shown.picture.width.to_le_bytes());
+        body.extend(shown.picture.height.to_le_bytes());
+        body.extend(&shown.picture.rgba);
+    }
+    body
+}
+
 /// One theme in the window's list.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2434,6 +2559,8 @@ struct ThemeView {
     description: String,
     default: bool,
     word_timed: bool,
+    /// How a subtitle look's captions come and go; empty where they only change.
+    comes_and_goes: String,
 }
 
 /// Why a render made no film: what the screen says, and what it folds away
@@ -3083,6 +3210,7 @@ fn main() {
             import_chapter,
             set_picture,
             fill_pictures,
+            replace_pictures,
             remove_picture,
             move_picture,
             undo_picture,
@@ -3100,6 +3228,7 @@ fn main() {
             voice_kit,
             output_formats,
             subtitle_preview,
+            subtitle_motion,
             render_project,
             cancel_render,
             open_film,
@@ -3120,6 +3249,66 @@ mod tests {
     /// The window holds a folder and a file name in two boxes and this is the
     /// only thing that puts them back together, so it is the only thing that
     /// can refuse a name that would escape the folder the operator chose.
+    /// What `subtitle_motion` sends is what the page reads: the file is what
+    /// `scripts/ui-preview.mjs` plays through the page's own script (D-258).
+    #[test]
+    fn a_preview_that_plays_is_sent_as_the_page_reads_it() {
+        use spoonstill_app::subtitles::{Motion, Preview, Shown};
+
+        let picture = |width: u32, height: u32, grey: u8| Preview {
+            width,
+            height,
+            rgba: [grey, grey, grey, 255].repeat((width * height) as usize),
+        };
+        let shown = |from, x, y, picture| Shown {
+            from,
+            x,
+            y,
+            picture,
+        };
+        let motion = Motion {
+            bare: picture(2, 1, 9),
+            fps: 10,
+            frames: 12,
+            shown: vec![
+                shown(0, 0, 0, picture(0, 0, 0)),
+                shown(2, -1, 3, picture(1, 1, 20)),
+                shown(5, 2, 1, picture(1, 2, 30)),
+                shown(8, 0, 0, picture(0, 0, 0)),
+            ],
+        };
+        let sent: String = (motion_as_bytes(&motion).iter())
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let read: String = include_str!("../tests/motion.hex")
+            .split_whitespace()
+            .collect();
+        assert_eq!(sent, read);
+    }
+
+    /// Two pictures change places: each path holds the other one, whatever
+    /// their names, sizes and dates, and the page has to be told (D-257).
+    #[test]
+    fn a_path_with_another_picture_on_it_is_another_version() {
+        let dir = std::env::temp_dir().join(format!("spoonstill-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let [one, four, aside] = ["001.png", "004.png", "aside"].map(|name| dir.join(name));
+        std::fs::write(&one, "first").expect("a picture");
+        std::fs::write(&four, "the fourth").expect("a picture");
+        let before = [file_version(&one), file_version(&four)];
+        assert_eq!(before, [file_version(&one), file_version(&four)]);
+
+        for (from, to) in [(&one, &aside), (&four, &one), (&aside, &four)] {
+            std::fs::rename(from, to).expect("a rename");
+        }
+
+        let [a, b] = before;
+        assert_eq!([file_version(&one), file_version(&four)], [b, a]);
+        assert_ne!(file_version(&one), file_version(&four));
+        assert_eq!(file_version(&dir.join("missing")), "");
+        std::fs::remove_dir_all(&dir).expect("cleaned");
+    }
+
     #[test]
     fn a_name_that_is_a_path_is_refused() {
         let dir = std::env::temp_dir().display().to_string();
