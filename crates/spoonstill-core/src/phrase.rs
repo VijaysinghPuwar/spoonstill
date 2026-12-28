@@ -58,6 +58,13 @@ impl Script {
     /// wrap is not where a caption should.
     #[must_use]
     pub fn new(text: &str) -> Script {
+        Script::within(text, false)
+    }
+
+    /// Read a line that may begin inside a quotation somebody opened before it,
+    /// where the first straight mark closes one.
+    #[must_use]
+    pub fn within(text: &str, quotation: bool) -> Script {
         let mut script = Script {
             text: String::with_capacity(text.len()),
             words: Vec::new(),
@@ -65,7 +72,7 @@ impl Script {
             costs: Vec::new(),
         };
         // Whether a straight quotation mark is open: the next one closes it.
-        let mut quoting = false;
+        let mut quoting = quotation;
         for (index, token) in text.split_whitespace().enumerate() {
             for (at, part) in parts(token, &mut quoting).into_iter().enumerate() {
                 if (at == 0 && index > 0) || part.lacks_a_space {
@@ -181,6 +188,9 @@ impl Script {
                 eased(self.costs[end - 1], pause)
             };
             for start in (0..end).rev() {
+                if (room.voices).is_some_and(|voices| voices[start] != voices[end - 1]) {
+                    break;
+                }
                 let (length, up) = (
                     runs.length(start..end),
                     said.gone[end - 1] - said.begins[start],
@@ -257,7 +267,12 @@ impl Script {
                 stops * TWO_HALVES
             };
         }
-        cost += runs.marks(start..end) * (ACROSS_A_MARK / room.chars as f64).min(CUE / 2.0);
+        cost += runs.marks(start..end)
+            * if room.voices.is_some() {
+                ACROSS_A_CLAUSE
+            } else {
+                (ACROSS_A_MARK / room.chars as f64).min(CUE / 2.0)
+            };
 
         // The pieces of one sentence are best alike, and none a stub.
         if !whole {
@@ -397,6 +412,9 @@ pub struct Room<'a> {
     /// Whether that is a rule, kept even if the cue has to run long, rather
     /// than a wish.
     pub strict: bool,
+    /// Whose each word is, for a look that shows it: no cue has two in it, and
+    /// few run on through a comma.
+    pub voices: Option<&'a [bool]>,
 }
 
 /// When the words are said, in seconds: an entry a word.
@@ -545,6 +563,9 @@ const TWO_HALVES: f64 = 3.0;
 /// Reading on through a comma, in a cue of so many characters: nothing much in
 /// a whole phrase, and half the point of a cue of three words.
 const ACROSS_A_MARK: f64 = 8.0;
+/// And in the look that shows whose the words are, where a cue is a clause: the
+/// film it is made after has none that runs on through a comma (D-259).
+const ACROSS_A_CLAUSE: f64 = 0.9;
 /// The most a piece of a sentence pays for being shorter than it might be.
 const UNEVEN: f64 = 0.5;
 /// A piece of a sentence shorter than this many characters is a stub.
@@ -2432,6 +2453,7 @@ mod tests {
             lines: None,
             least: 0.0,
             strict: false,
+            voices: None,
         }
     }
 
@@ -2630,6 +2652,7 @@ mod tests {
                 .collect();
             let script = Script::new(&line.join(" "));
             let widths = typewriter(&script, 12 + draw(40));
+            let voices: Vec<bool> = (0..script.len()).map(|_| draw(4) == 0).collect();
             let room = Room {
                 words: 2 + draw(18),
                 chars: 10 + draw(70),
@@ -2637,6 +2660,7 @@ mod tests {
                 lines: [None, Some((1 + draw(2), &widths))][draw(2)],
                 least: [0.0, 1.0, 3.0][draw(3)],
                 strict: draw(2) == 0,
+                voices: [None, Some(&voices[..])][draw(2)],
             };
             let at: Vec<f64> = (0..=script.len())
                 .map(|word| 0.4 * f64::from(u32::try_from(word).expect("a word")))
@@ -2655,7 +2679,14 @@ mod tests {
             for cue in cues {
                 assert!(!cue.is_empty());
                 let alone = Script::new(script.said(cue.clone()));
-                assert_eq!(alone.words(), script.words()[cue], "{line:?}");
+                assert_eq!(alone.words(), script.words()[cue.clone()], "{line:?}");
+                if let Some(voices) = room.voices {
+                    assert!(
+                        voices[cue.clone()]
+                            .iter()
+                            .all(|own| *own == voices[cue.start])
+                    );
+                }
             }
         }
     }

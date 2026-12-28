@@ -103,6 +103,7 @@ fn one_cue(text: &str, start: f64, end: f64, theme: SubtitleTheme) -> SubtitleSp
             end,
             words: Vec::new(),
             breaks: Vec::new(),
+            aloud: false,
         }],
     }
 }
@@ -164,6 +165,7 @@ fn consecutive_cues_tile_without_a_seam() {
                 end: 1.5,
                 words: Vec::new(),
                 breaks: Vec::new(),
+                aloud: false,
             },
             Cue {
                 text: "Second half, which is a good deal longer than the first.".into(),
@@ -171,6 +173,7 @@ fn consecutive_cues_tile_without_a_seam() {
                 end: NARRATION,
                 words: Vec::new(),
                 breaks: Vec::new(),
+                aloud: false,
             },
         ],
     };

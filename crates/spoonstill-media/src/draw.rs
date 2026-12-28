@@ -29,8 +29,10 @@ use spoonstill_core::geometry::{Fit, OutputSpec, SourceGeometry};
 use spoonstill_core::living::{self, Living};
 use spoonstill_core::motion;
 use spoonstill_core::shot::{Light, Shot};
+use spoonstill_core::story::Beat;
 use spoonstill_core::window::Window;
 
+use crate::backdrop::{Backdrop, Edges};
 use crate::command::FfmpegCommand;
 use crate::error::MediaError;
 use crate::light;
@@ -125,6 +127,37 @@ impl Canvas {
             y: spare(y, width),
             u: spare(u, width / 2),
             v: spare(v, width / 2),
+        }
+    }
+
+    /// The luma and both colours, each with its size, without the spare pixels.
+    pub(crate) fn planes(&self) -> [(&[u8], usize, usize); 3] {
+        let (w, h) = (self.width, self.height);
+        let half = (w / 2, h / 2);
+        [(&self.y, (w, h)), (&self.u, half), (&self.v, half)]
+            .map(|(plane, (w, h))| (&plane[..w * h], w, h))
+    }
+
+    /// Draw what is at the edge of a part of it out to the edge of all of it, so
+    /// that a pixel sampled across that edge has the picture on both sides. The
+    /// part begins and ends on even pixels.
+    fn drawn_out(&mut self, (x, y, w, h): (usize, usize, usize, usize)) {
+        let all = (self.width, self.height);
+        let halves = |(a, b): (usize, usize)| (a / 2, b / 2);
+        for (plane, (wide, high), (x, y), (w, h)) in [
+            (&mut self.y, all, (x, y), (w, h)),
+            (&mut self.u, halves(all), halves((x, y)), halves((w, h))),
+            (&mut self.v, halves(all), halves((x, y)), halves((w, h))),
+        ] {
+            for line in plane.chunks_exact_mut(wide).take(high).skip(y).take(h) {
+                let (first, last) = (line[x], line[x + w - 1]);
+                line[..x].fill(first);
+                line[x + w..].fill(last);
+            }
+            for row in (0..y).chain(y + h..high) {
+                let edge = row.clamp(y, y + h - 1) * wide;
+                plane.copy_within(edge..edge + wide, row * wide);
+            }
         }
     }
 
@@ -365,6 +398,20 @@ pub(crate) struct Drawer {
     /// The corners of the panels of a page, on the canvas, in the order the
     /// shot counts them in (D-255).
     panels: Vec<Vec<(f64, f64)>>,
+    /// What is behind the picture and stays there, for a Story shot (D-259).
+    /// What is behind any other is part of its canvas.
+    backdrop: Option<Backdrop>,
+    /// What the picture does once in the scene.
+    beat: Option<Beat>,
+}
+
+/// How a still is made into what a shot is drawn from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Finish {
+    /// Graded, and with what is around it on the canvas: the Recap camera's.
+    Graded,
+    /// As it is, over a background that stays: the Story camera's (D-259).
+    AsItIs,
 }
 
 impl Drawer {
@@ -377,7 +424,7 @@ impl Drawer {
         tools: &Tools,
         image: &Path,
         source: SourceGeometry,
-        (output, fit): (OutputSpec, Fit),
+        (output, fit, finish): (OutputSpec, Fit, Finish),
         shot: Shot,
         living_shot: Option<&LivingShot>,
     ) -> Result<Drawer, MediaError> {
@@ -394,10 +441,27 @@ impl Drawer {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let even = |v: f64| ((v / 2.0).ceil() as u32 * 2).max(2);
         let (cw, ch) = (even(out_w * scale), even(out_h * scale));
-        let filter = motion::drawn_canvas_filter(source, output, fit, cw, ch);
-        let first = canvas(tools, image, &filter, cw, ch)?;
+        let filter = match finish {
+            Finish::Graded => motion::drawn_canvas_filter(source, output, fit, cw, ch),
+            Finish::AsItIs => motion::picture_canvas_filter(source, output, fit, cw, ch),
+        };
+        let mut first = canvas(tools, image, &filter, cw, ch)?;
 
         let panel = source.panel(&output, fit);
+        let backdrop = (finish == Finish::AsItIs).then(|| {
+            let part = panel.map_or((0, 0, cw, ch), |panel| panel.pixels(cw, ch));
+            let (x, y, w, h) = part;
+            first.drawn_out((x as usize, y as usize, w as usize, h as usize));
+            let (across, down) = (f64::from(cw), f64::from(ch));
+            let picture = [
+                f64::from(x) / across,
+                f64::from(y) / down,
+                f64::from(x + w) / across,
+                f64::from(y + h) / down,
+            ];
+            let size = (output.width() as usize, output.height() as usize);
+            Backdrop::behind(&first, picture, size)
+        });
         let (num, den) = source.sar();
         let wide = f64::from(source.width()) * f64::from(num) / f64::from(den);
         let high = f64::from(source.height());
@@ -442,7 +506,20 @@ impl Drawer {
                 }
             }),
             panels: Vec::new(),
+            backdrop,
+            beat: None,
         })
+    }
+
+    /// The same, doing something once on the way (D-259).
+    pub(crate) fn with_beat(mut self, beat: Option<Beat>) -> Drawer {
+        self.beat = beat;
+        self
+    }
+
+    /// How much of the frame is white, `seconds` into the shot.
+    pub(crate) fn white(&self, seconds: f64) -> f64 {
+        self.beat.map_or(0.0, |beat| beat.white(seconds))
     }
 
     /// The same, of a page: these are the corners of its panels, on the canvas.
@@ -481,7 +558,7 @@ impl Drawer {
         let angle = self.living.angle(share);
         #[allow(clippy::cast_precision_loss)]
         let (w, h) = (self.out_w as f64, self.out_h as f64);
-        View {
+        let view = View {
             // The turned frame's corners are then where the straight one's were.
             window: Window {
                 w: window.w / living::turn_cover(angle, w / h),
@@ -490,7 +567,14 @@ impl Drawer {
             angle,
             depth: self.living.at(&window, share, w),
             light: self.shot.light(seconds),
-        }
+        };
+        let Some(pose) = self.beat.and_then(|beat| beat.pose(seconds)) else {
+            return view;
+        };
+        let mut view = view.zoomed(pose.zoom, (0.5, 0.5));
+        view.window.x -= pose.aside.0 * view.window.w;
+        view.window.y -= pose.aside.1 * view.window.w;
+        view
     }
 
     /// Draw the frame `seconds` into the shot, as `yuv420p`: what the shutter
@@ -694,6 +778,17 @@ impl Drawer {
         for (y, (cb, cr)) in (cb.chunks_exact_mut(half).zip(cr.chunks_exact_mut(half))).enumerate()
         {
             rows.draw(y / 2, CHROMA_FX[y % 2], CHROMA_FX, scratch, [cb, cr]);
+        }
+        if let Some(backdrop) = &self.backdrop {
+            let [left, top, right, bottom] = backdrop.picture();
+            let edges = |view: &View| -> Edges {
+                let (a, b) = (
+                    self.seen_at(view, (left, top)),
+                    self.seen_at(view, (right, bottom)),
+                );
+                [a.0, a.1, b.0, b.1]
+            };
+            backdrop.around(out, edges(from), edges(to));
         }
         if !self.panels.is_empty() {
             let view = from.halfway(to);
@@ -1002,6 +1097,8 @@ pub(crate) mod made {
             crop: [0.0, 0.0, 1.0, 1.0],
             panels: Vec::new(),
             beside: None,
+            backdrop: None,
+            beat: None,
         }
     }
 
@@ -1752,6 +1849,76 @@ mod tests {
                 );
             }
             println!("{what}: {:.2} ms", started.elapsed().as_secs_f64() * 25.0);
+        }
+    }
+
+    /// D-259. What is behind a Story picture stays where it is, frame after
+    /// frame, while the picture comes closer over it; and no pixel of the
+    /// picture's edge is darker or brighter than what is on its two sides.
+    #[test]
+    fn a_picture_comes_closer_over_a_background_that_stays() {
+        let (w, h) = (640, 360);
+        // A bright picture down the middle of a canvas: what is beside it is
+        // drawn out from its edge.
+        let mut canvas = picture(
+            (w, h),
+            |x, y| 150 + ((x / 7 + y / 5) % 40) as u8,
+            |_, _| (110, 150),
+        );
+        canvas.drawn_out((220, 0, 200, h));
+        assert_eq!(canvas.y[0], canvas.y[220], "as its edge is");
+        assert_eq!(canvas.y[w - 1], canvas.y[419]);
+        let part = [220.0 / 640.0, 0.0, 420.0 / 640.0, 1.0];
+        let size = (w, h);
+        let backdrop = Backdrop::behind(&canvas, part, size);
+        let push = shot(Window::WHOLE, Window::close(1.3, (0.5, 0.5)), 2.0);
+        let mut drawer = drawer(canvas, size, push);
+        drawer.backdrop = Some(backdrop);
+        let film: Vec<Vec<u8>> = (0..60)
+            .map(|i| frame(&drawer, f64::from(i) / 30.0))
+            .collect();
+        let edge = |at: usize| {
+            let zoom = drawer.shot.at(at as f64 / 30.0).zoom();
+            320.0 - 100.0 * zoom
+        };
+        for (at, frame) in film.iter().enumerate() {
+            for y in [3, h / 2, h - 4] {
+                let (row, first) = (&frame[y * w..][..w], &film[0][y * w..][..w]);
+                let until = edge(at.max(1) + 1) as usize - 2;
+                assert_eq!(row[..until], first[..until], "row {y} of frame {at}");
+                assert_eq!(
+                    row[w - until..],
+                    first[w - until..],
+                    "row {y} of frame {at}"
+                );
+            }
+        }
+        // Out of focus: next to nothing between one pixel and the next, where
+        // the picture has a pattern.
+        let row = &film[0][(h / 2) * w..][..w];
+        let rough = |part: &[u8]| part.windows(2).map(|two| two[0].abs_diff(two[1])).max();
+        assert!(rough(&row[..200]) <= Some(1) && rough(&row[230..400]) > Some(3));
+    }
+
+    /// D-259. A picture that has the frame's shape has no background to show,
+    /// and is drawn as it would be without one.
+    #[test]
+    fn a_picture_that_fills_the_frame_shows_no_background() {
+        let size = (320, 180);
+        let made = || {
+            picture(
+                size,
+                |x, y| 60 + ((x + 2 * y) % 90) as u8,
+                |_, _| (110, 150),
+            )
+        };
+        let push = shot(Window::WHOLE, Window::close(1.2, (0.4, 0.6)), 2.0);
+        let plain = drawer(made(), size, push);
+        let mut backed = drawer(made(), size, push);
+        backed.backdrop = Some(Backdrop::behind(&made(), [0.0, 0.0, 1.0, 1.0], size));
+        for i in [0, 7, 59] {
+            let t = f64::from(i) / 30.0;
+            assert_eq!(frame(&plain, t), frame(&backed, t), "frame {i}");
         }
     }
 }

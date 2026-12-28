@@ -51,6 +51,7 @@ use spoonstill_core::motion::seen_at;
 use spoonstill_core::panels::{Artwork, Page, Panel as PagePanel, Spot};
 use spoonstill_core::project::{AudioSource, MotionRequest, Problem, ProblemKind};
 use spoonstill_core::shot::{self, Shot};
+use spoonstill_core::story::{self, Beat, Told};
 use spoonstill_core::transition::{self, Drawn, Meeting};
 use spoonstill_core::window::Window;
 use spoonstill_core::{
@@ -144,7 +145,8 @@ pub struct RenderProjectOptions {
     /// and `Some(true)` draw them wherever the kit can read a picture's
     /// depth; `Some(false)` keeps every shot a flat move.
     pub living: Option<bool>,
-    /// Drawn transitions under the Recap camera, for this run (D-254): `None`
+    /// Drawn transitions under the Recap camera, and the Story camera's effects
+    /// (D-259), for this run (D-254): `None`
     /// and `Some(true)` draw one on a cut that has a reason for it;
     /// `Some(false)` makes every cut a plain one.
     pub transitions: Option<bool>,
@@ -1464,13 +1466,12 @@ fn prune(
 /// cache key is computed — so switching voices is a cache miss, as it must be,
 /// and switching back is a hit (D-043).
 /// Whether this render can start a model on this computer beside its scene
-/// workers: an on-computer voice for any scene, or the Recap camera, whose
-/// living pictures read depth with the same kit (D-225). Asked after the
+/// workers: an on-computer voice for any scene, or a camera that is planned, which
+/// has the same kit look at the pictures (D-225, D-259). Asked after the
 /// overrides, so it sees the provider each scene will actually use.
 fn runs_a_local_model(project: &crate::import::Project, options: &RenderProjectOptions) -> bool {
-    let recap =
-        options.camera.unwrap_or(project.settings.camera) == spoonstill_core::motion::Camera::Recap;
-    recap
+    let camera = options.camera.unwrap_or(project.settings.camera);
+    camera.is_planned()
         || project.scenes.iter().any(|scene| {
             matches!(
                 &scene.spec.source,
@@ -2572,6 +2573,19 @@ fn plan_scene(
     // re-renders nothing.
     let burn = options.subtitles.unwrap_or(project.settings.subtitles);
     let subtitles = captions.clone().filter(|_| burn);
+    // A Story picture moves as its caption changes (D-259), which is only known
+    // now, and only happens where there is one to be seen.
+    let mut beat = None;
+    let mut closes = false;
+    if let Some(told) = cuts.and_then(|cuts| cuts.told.get(index)) {
+        let cues = subtitles.iter().flat_map(|spec| &spec.cues);
+        let changes: Vec<f64> = cues.map(|cue| cue.start).collect();
+        let seconds = timing::duration_for_frames(frames, output.fps());
+        motion.shot = (motion.shot).map(|shot| shot.begun_at(&changes, story::WITH_THE_WORDS));
+        let planned = told.shot.seconds();
+        beat = (told.beat).and_then(|beat| beat.lasting(planned, seconds, &changes));
+        closes = told.closes;
+    }
     // Drawn only under a planned Recap shot; anywhere else the map is unused
     // and must not key the segment.
     let living = living.filter(|_| motion.shot.is_some());
@@ -2588,6 +2602,7 @@ fn plan_scene(
         living_key.as_deref(),
         place_key(project, scene).as_deref(),
         lit_key(&panels).as_deref(),
+        told_key(beat, closes).as_deref(),
     );
 
     Ok(Plan {
@@ -2618,6 +2633,8 @@ fn plan_scene(
             transition: transition.map(|(cut, _)| cut),
             living,
             panels,
+            beat,
+            closes,
             source_geometry: scene.geometry,
             narration_duration: Some(narration),
         },
@@ -2659,6 +2676,10 @@ struct Cuts {
     /// How each scene's picture measures, with the part of it that this film
     /// keeps when it crops. Empty for a film with no shots.
     places: Vec<Option<SourceGeometry>>,
+    /// How each scene is told, in a film under the Story camera (D-259); empty
+    /// in any other. Its shots and cuts are in `shots` and `kinds` as well, as
+    /// any film's are.
+    told: Vec<Told>,
 }
 
 impl Cuts {
@@ -2684,6 +2705,19 @@ impl Cuts {
 /// What draws a planned shot and the transition into it, as their segment's key
 /// has it. The number goes up when the same plan would be drawn differently.
 const DRAWN: &str = "reel-1";
+
+/// The same for a shot the Story camera has (D-259), which is drawn as it is and
+/// over a background that stays.
+const STORY_DRAWN: &str = "story-1";
+
+/// What else happens in a scene the Story camera tells, for its segment's key;
+/// `None` for one where nothing does.
+fn told_key(beat: Option<Beat>, closes: bool) -> Option<String> {
+    let beat = beat.map(|beat| beat.descriptor());
+    let closes = closes.then(|| format!("closes:{:.3}", story::CLOSING));
+    let both: Vec<String> = beat.into_iter().chain(closes).collect();
+    (!both.is_empty()).then(|| both.join("+"))
+}
 
 /// How a scene's picture is drawn when it is a panel (D-240), as its segment's
 /// key has it. The number goes up when a panel would be drawn differently.
@@ -2751,8 +2785,8 @@ fn panel_of(project: &Project, scene: &ResolvedScene) -> Option<Panel> {
     scene.geometry?.panel(&settings.output_spec, settings.fit)
 }
 
-/// What this run's scenes need decided first: the shots and cuts of a Recap
-/// film, and where the writing is for a look that keeps clear of it. `None` for
+/// What this run's scenes need decided first: the shots and cuts of a Recap or
+/// a Story film, and where the writing is for a look that keeps clear of it. `None` for
 /// a film that needs neither, which is drawn as it always was.
 #[allow(clippy::too_many_arguments)]
 fn plan_cuts(
@@ -2766,17 +2800,17 @@ fn plan_cuts(
     log: &dyn Diagnostics,
     on_event: &(dyn Fn(FilmEvent) + Sync),
 ) -> Option<Cuts> {
-    let recap = options.camera.unwrap_or(project.settings.camera) == Camera::Recap;
+    let camera = options.camera.unwrap_or(project.settings.camera);
     let keeps_clear = options.subtitles.unwrap_or(project.settings.subtitles)
         && options
             .subtitle_theme
             .unwrap_or(project.settings.subtitle_theme)
             .steps_aside();
-    if !recap && !keeps_clear {
+    if !camera.is_planned() && !keeps_clear {
         return None;
     }
     let seen = pictures_seen(project, image_hashes, tools, cancel, log, on_event);
-    if !recap {
+    if !camera.is_planned() {
         let writing = (project.scenes.iter().zip(&seen))
             .map(|(scene, seen)| on_the_frame(project, scene, &seen.rows))
             .collect();
@@ -2786,7 +2820,8 @@ fn plan_cuts(
         });
     }
 
-    let lives = options.living.unwrap_or(true);
+    // A Story picture is one picture, and only comes closer.
+    let lives = camera == Camera::Recap && options.living.unwrap_or(true);
     let looked = pictures_looked_at(project, lives, image_hashes, tools, cancel, log, on_event);
     // A still that cannot be read has no name here; its scene fails on its own,
     // with its own message, later.
@@ -2885,8 +2920,26 @@ fn plan_cuts(
             }
         })
         .collect();
-    let shots = direct(&scenes);
+    let same = |k: usize| !pictures[k].is_empty() && pictures[k] == pictures[k - 1];
+    let transitions = options.transitions.unwrap_or(true);
+    if camera == Camera::Story {
+        let again: Vec<bool> = (0..scenes.len()).map(|k| k > 0 && same(k)).collect();
+        let told = story::tell(&scenes, &again, transitions);
+        let cuts = Cuts {
+            kinds: told.iter().map(|told| told.opens).collect(),
+            shots: told.iter().map(|told| told.shot).collect(),
+            living: vec![None; told.len()],
+            writing,
+            faces: faces_of(&scenes),
+            panels: vec![Vec::new(); told.len()],
+            places: film.iter().map(|scene| scene.geometry).collect(),
+            told,
+        };
+        record_plan(project, &scenes, &looked, &cuts, artwork, log);
+        return Some(cuts);
+    }
 
+    let shots = direct(&scenes);
     let moved = look::somewhere_else(&places);
     // Whether any writing is on the screen when the camera is there.
     let read = |k: usize, at: Window| {
@@ -2902,7 +2955,7 @@ fn plan_cuts(
             energies: (scenes[k - 1].energy, scenes[k].energy),
             passage: weighs(k, Accent::Passage),
             moved: moved[k],
-            same: !pictures[k].is_empty() && pictures[k] == pictures[k - 1],
+            same: same(k),
             blow: scenes[k].blow,
             to_read: scenes[k].to_read,
             thought: scenes[k - 1].bubble,
@@ -2912,7 +2965,7 @@ fn plan_cuts(
             seed: moments[k].seed,
         })
         .collect();
-    let drawn = if options.transitions.unwrap_or(true) {
+    let drawn = if transitions {
         transition::plan(&meetings)
     } else {
         vec![None; meetings.len()]
@@ -2959,21 +3012,24 @@ fn plan_cuts(
             })
         })
         .collect();
-    let faces = scenes
-        .iter()
-        .map(|scene| scene.heads.iter().map(Area::face).collect())
-        .collect();
     let cuts = Cuts {
         kinds,
         shots,
         living,
         writing,
-        faces,
+        faces: faces_of(&scenes),
         panels,
         places: film.iter().map(|scene| scene.geometry).collect(),
+        told: Vec::new(),
     };
     record_plan(project, &scenes, &looked, &cuts, artwork, log);
     Some(cuts)
+}
+
+/// Where the faces are in each scene's picture.
+fn faces_of(scenes: &[Scene]) -> Vec<Vec<Area>> {
+    let faces = |scene: &Scene| scene.heads.iter().map(Area::face).collect();
+    scenes.iter().map(faces).collect()
 }
 
 /// A scene with the part of its picture that a film with `fit: crop` keeps
@@ -3105,6 +3161,19 @@ fn record_plan(
         );
         last = index;
     }
+    for (index, (scene, told)) in project.scenes.iter().zip(&cuts.told).enumerate() {
+        let Some(beat) = told.beat else {
+            continue;
+        };
+        log.record(
+            &Event::info("render", "beat planned")
+                .with("scene", scene.spec.id.as_str().to_owned())
+                .with("scene_index", index.to_string())
+                .with("kind", beat.descriptor())
+                .with("because", beat.because),
+        );
+    }
+    let beats = cuts.told.iter().filter_map(|told| told.beat);
     let of_scenes = |wanted: fn(&Scene) -> bool| {
         let some = scenes.iter().filter(|scene| wanted(scene));
         some.count().to_string()
@@ -3131,6 +3200,7 @@ fn record_plan(
                         .map(|drawn| drawn.map_or("cut", |drawn| drawn.kind.as_str())),
                 ),
             )
+            .with("beats", how_often(beats.map(|beat| beat.jolt.as_str())))
             .with("artwork", artwork.as_str())
             .with("pages", of_scenes(|scene| !scene.page.is_empty()))
             .with("living", living().count().to_string())
@@ -4052,6 +4122,26 @@ fn captions_for(
 
     let narration = audio.duration;
     let output = project.settings.output_spec;
+    // A speech cut over several scenes has its marks in the first and the last
+    // (D-259).
+    let at = usize::try_from(index)
+        .unwrap_or(usize::MAX)
+        .min(project.scenes.len());
+    let said = |scenes: &'_ ResolvedScene| scenes.spec.caption.clone().unwrap_or_default();
+    let inside = theme.highlight().is_some_and(|look| look.aloud.is_some()) && {
+        let near = spoonstill_core::dialogue::SCENES_OF_ONE_SPEECH;
+        let before: Vec<String> = project.scenes[..at]
+            .iter()
+            .rev()
+            .take(near)
+            .map(said)
+            .collect();
+        let after: Vec<String> = project.scenes[at..].iter().take(near).map(said).collect();
+        spoonstill_core::dialogue::goes_on(
+            before.iter().map(String::as_str),
+            after.iter().map(String::as_str),
+        )
+    };
     let chosen = options
         .subtitle_placement
         .unwrap_or(project.settings.subtitle_placement);
@@ -4086,8 +4176,9 @@ fn captions_for(
         } else {
             None
         };
-        let timed = spoonstill_media::caption::cut(
+        let timed = spoonstill_media::caption::cut_inside(
             text,
+            inside,
             narration,
             theme,
             output,
@@ -4348,6 +4439,7 @@ fn segment_key(
     living: Option<&str>,
     panel: Option<&str>,
     lit: Option<&str>,
+    told: Option<&str>,
 ) -> u64 {
     let geometry = format!("{}x{}@{}", output.width(), output.height(), output.fps());
     // D-162. A hardware encoder produces different bytes from the same inputs,
@@ -4365,7 +4457,13 @@ fn segment_key(
     // reorder used to render every Recap scene again.
     let motion_text = motion.shot.map_or_else(
         || format!("{}:{:016x}", motion.descriptor(), motion.seed),
-        |shot| format!("shot:{DRAWN}:{}", shot.descriptor()),
+        |shot| {
+            let drawn = match motion.camera {
+                Camera::Story => STORY_DRAWN,
+                Camera::Classic | Camera::Recap => DRAWN,
+            };
+            format!("shot:{drawn}:{}", shot.descriptor())
+        },
     );
 
     // Each subtitle field stays its own field (D-118). They used to be joined
@@ -4424,6 +4522,11 @@ fn segment_key(
     if let Some(lit) = lit {
         fields.push(b"lit");
         fields.push(lit.as_bytes());
+    }
+    // D-259. Likewise only a scene of a Story film that something happens in.
+    if let Some(told) = told {
+        fields.push(b"told");
+        fields.push(told.as_bytes());
     }
 
     // Length-prefixed, not separated: this list ends with an operator's own
@@ -5091,6 +5194,7 @@ mod tests {
             end,
             words: Vec::new(),
             breaks: Vec::new(),
+            aloud: false,
         }
     }
 
@@ -5848,6 +5952,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         assert_ne!(
@@ -5863,7 +5968,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             ),
             "a different narration — the one input whose absence let a re-recorded \
              line reuse the old segment (D-107)"
@@ -5882,7 +5988,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             ),
             "the same scene must key the same, or nothing is ever reused"
         );
@@ -5900,7 +6007,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             ),
             "different image"
         );
@@ -5917,7 +6025,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             ),
             "one more frame"
         );
@@ -5934,7 +6043,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             ),
             "a different move"
         );
@@ -5951,7 +6061,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             ),
             "a different aspect"
         );
@@ -5972,7 +6083,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             ),
             "a different preset"
         );
@@ -5993,6 +6105,7 @@ mod tests {
                 None,
                 None,
                 lit_key(panels).as_deref(),
+                None,
             )
         };
         assert_eq!(lit(&[]), base, "a picture without panels keeps its key");
@@ -6026,6 +6139,7 @@ mod tests {
                     crf: 18,
                     encoder,
                 },
+                None,
                 None,
                 None,
                 None,
@@ -6127,7 +6241,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
             ),
             0x342b_94f3_2103_9a02,
             "the segment cache key changed — every project on every disk \
@@ -6196,6 +6311,7 @@ mod tests {
             end: 2.0,
             words: Vec::new(),
             breaks: Vec::new(),
+            aloud: false,
         };
 
         // Two cues, against one cue whose text carries the separator and then
@@ -6226,6 +6342,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         };
         assert_ne!(
@@ -6247,6 +6364,7 @@ mod tests {
             MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center),
             output(),
             &EncodeSettings::default(),
+            None,
             None,
             None,
             None,
@@ -8275,5 +8393,220 @@ mod tests {
             "a line let through and the next refused is not news"
         );
         assert!(worth_announcing(told, 2, t0 + ANNOUNCE_AT_MOST_EVERY));
+    }
+
+    // ------------------------------------------------------------- D-259
+
+    fn story(root: &Path) -> RenderProjectOptions {
+        RenderProjectOptions {
+            camera: Some(Camera::Story),
+            ..RenderProjectOptions::for_project(root)
+        }
+    }
+
+    /// A film under the Story camera: slow pushes, and an effect where the line
+    /// has a reason, which is in the log. `--transitions off` leaves every
+    /// picture as it was and takes the effects out; and it is never graded or
+    /// given depth, whatever the kit can do.
+    #[test]
+    fn a_story_film_is_told_and_the_plan_is_written_down() {
+        let root = scratch("told");
+        let mut lines = vec![PLAIN; 40];
+        lines[14] = "Three weeks later, the river froze from bank to bank and nobody could fish.";
+        lines[27] = "The powder store exploded, and the roof came down in the lane.";
+        lines[34] = "Meanwhile, the ferry had reached the island and tied up.";
+        let project = a_film(&root, &lines, somebody, &[]);
+        let log = Recorded::default();
+        let cuts = cuts_of(&project, &story(&root), &log);
+
+        assert_eq!(cuts.told.len(), 40);
+        let opens: Vec<(usize, Transition)> = (cuts.kinds.iter().enumerate())
+            .filter_map(|(at, drawn)| Some((at, drawn.as_ref()?.kind)))
+            .collect();
+        assert_eq!(opens, [(14, Transition::Dawn), (34, Transition::Glide)]);
+        let beats: Vec<usize> = (0..40).filter(|k| cuts.told[*k].beat.is_some()).collect();
+        assert_eq!(beats, [0, 27]);
+        let closes: Vec<usize> = (0..40).filter(|k| cuts.told[*k].closes).collect();
+        assert_eq!(closes, [13]);
+        assert!(cuts.shots.iter().all(|shot| shot.kind == ShotKind::Creep));
+        assert!(cuts.living.iter().all(Option::is_none));
+
+        let events = log.0.lock().expect("the log");
+        let field = |message: &str, scene: Option<&str>, name: &str| -> String {
+            let value = |event: &Event, name: &str| {
+                let found = event.fields.iter().find(|(key, _)| key == name);
+                found.map(|(_, value)| value.clone())
+            };
+            let of = events.iter().find(|event| {
+                let own = value(event, "scene");
+                event.message == message && scene.is_none_or(|id| own.as_deref() == Some(id))
+            });
+            value(of.expect(message), name).expect(name)
+        };
+        assert!(field("beat planned", Some("028"), "kind").starts_with("flash@"));
+        assert_eq!(
+            field("beat planned", Some("028"), "because"),
+            "something goes off"
+        );
+        assert_eq!(
+            field("transition planned", Some("015"), "because"),
+            "time has passed"
+        );
+        assert_eq!(field("film planned", None, "beats"), "bounce 1, flash 1");
+
+        let quiet = &spoonstill_core::diagnostics::Noop;
+        let options = RenderProjectOptions {
+            transitions: Some(false),
+            ..story(&root)
+        };
+        let plain = cuts_of(&project, &options, quiet);
+        assert_eq!(plain.shots, cuts.shots);
+        assert!(plain.kinds.iter().all(Option::is_none));
+        assert!(
+            plain
+                .told
+                .iter()
+                .all(|told| told.beat.is_none() && !told.closes)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Where a scene is in the film decides none of its segment's name but for
+    /// what happens on its cuts, so a film told again draws only what changed.
+    #[test]
+    fn a_story_segment_is_named_for_what_is_drawn_in_it() {
+        let root = scratch("told-keys");
+        let quiet = &spoonstill_core::diagnostics::Noop;
+        let audio = ResolvedAudio {
+            path: root.join("n.wav"),
+            key: 7,
+            duration: 4.0,
+            reused: true,
+            kind: "silent",
+        };
+        let names = |lines: &[&str], options: &RenderProjectOptions| -> Vec<PathBuf> {
+            let project = a_film(&root, lines, somebody, &[]);
+            let cuts = cuts_of(&project, options, quiet);
+            let name = |(index, scene)| {
+                let plan = plan_scene(
+                    &project,
+                    options,
+                    "p",
+                    index,
+                    scene,
+                    &audio,
+                    0,
+                    &root,
+                    project.settings.output_spec,
+                    &EncodeSettings::default(),
+                    &ImageHashes::default(),
+                    Some(&cuts),
+                    &Cancel::new(),
+                    quiet,
+                );
+                plan.expect("a plan").request.out
+            };
+            project.scenes.iter().enumerate().map(name).collect()
+        };
+        let mut lines = vec![PLAIN; 20];
+        let before = names(&lines, &story(&root));
+        assert_eq!(names(&lines, &story(&root)), before);
+        let all: std::collections::BTreeSet<&PathBuf> = before.iter().collect();
+        assert_eq!(all.len(), 20);
+        // An explosion in one scene is drawn in that scene and no other.
+        lines[15] = "The powder store exploded and fell.";
+        let after = names(&lines, &story(&root));
+        let changed: Vec<usize> = (0..20).filter(|k| before[*k] != after[*k]).collect();
+        assert_eq!(changed, [15]);
+        // Going through black is drawn in both.
+        lines[15] = "Three weeks later, the river froze from bank to bank.";
+        let after = names(&lines, &story(&root));
+        let changed: Vec<usize> = (0..20).filter(|k| before[*k] != after[*k]).collect();
+        assert_eq!(changed, [14, 15]);
+        // And no other camera draws what this one does.
+        let other = names(&vec![PLAIN; 20], &recap(&root));
+        assert!(before.iter().zip(&other).all(|(a, b)| a != b));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One shot under two cameras is two segments: one is graded and carries its
+    /// own background with it, the other is not and does not. And the Recap one
+    /// keeps the key it had before there was a Story camera, a number taken from
+    /// the code of v0.1.42.
+    #[test]
+    fn one_shot_is_not_one_segment_under_two_cameras() {
+        let key = |camera| {
+            let shot = a_slide(3.0);
+            let motion = MotionSpec {
+                shot: Some(shot),
+                ..MotionSpec::new(MotionKind::ZoomIn, 0.1, Anchor::Center).with_camera(camera)
+            };
+            segment_key(
+                "aaaaaaaaaaaaaaaa",
+                7,
+                90,
+                motion,
+                OutputSpec::new(Aspect::Landscape16x9, 1080, 30).expect("1080p"),
+                &EncodeSettings::default(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        assert_ne!(key(Camera::Story), key(Camera::Recap));
+        assert_eq!(key(Camera::Recap), 0xc750_cd1e_2bb5_a691);
+    }
+
+    /// Somebody who speaks for three scenes is white in all of them, and the
+    /// scene after is told.
+    #[test]
+    fn a_speech_over_several_scenes_stays_the_speakers() {
+        let root = scratch("one-speech");
+        let lines = [
+            "He opened the letter. \"We are well,\" it said. \"The boat is sold.",
+            "We have taken a house by the mill.",
+            "Come before the ice does.\"",
+            "He put the kettle on.",
+        ];
+        let scenes = (lines.iter().enumerate())
+            .map(|(at, line)| spoken_scene(&format!("{:03}", at + 1), line, "edge"))
+            .collect();
+        let project = project_of(&root, scenes);
+        let options = RenderProjectOptions {
+            subtitles: Some(true),
+            subtitle_theme: Some(SubtitleTheme::Dialogue),
+            ..RenderProjectOptions::for_project(&root)
+        };
+        // Silent: there is no sound to listen to, and none is looked for.
+        let audio = ResolvedAudio {
+            path: root.join("there-is-no-such-file.wav"),
+            key: 7,
+            duration: 4.0,
+            reused: true,
+            kind: "silent",
+        };
+        let whose = |at: u32| -> Vec<bool> {
+            let spec = captions_for(
+                &project,
+                &options,
+                &project.scenes[at as usize],
+                &audio,
+                &[],
+                at,
+                &Cancel::new(),
+                &spoonstill_core::diagnostics::Noop,
+            );
+            let spec = spec.expect("timed").expect("it has words");
+            spec.cues.iter().map(|cue| cue.aloud).collect()
+        };
+        let first = whose(0);
+        assert!(!first[0] && first[first.len() - 1], "{first:?}");
+        assert!(whose(1).iter().all(|aloud| *aloud));
+        assert!(whose(2).iter().all(|aloud| *aloud));
+        assert!(whose(3).iter().all(|aloud| !aloud));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

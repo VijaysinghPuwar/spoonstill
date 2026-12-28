@@ -186,7 +186,7 @@ impl Tour<'_> {
 
     /// When the camera is at every part but the first, which is when what is told
     /// of it begins; `None` when there is no time to have seen them all.
-    fn meets(&self, parts: &[Area], ways: &[f64]) -> Option<Vec<f64>> {
+    pub(crate) fn meets(&self, parts: &[Area], ways: &[f64]) -> Option<Vec<f64>> {
         let many = parts.len();
         let needs = |at: usize| {
             let way = ways.get(at).copied().unwrap_or(0.0);
@@ -248,7 +248,7 @@ impl Tour<'_> {
 
     /// The window on a part: all of it, or closer when nobody's head and nothing
     /// written in it is cut by that or gets under the captions.
-    fn on(&self, part: &Area) -> Window {
+    pub(crate) fn on(&self, part: &Area) -> Window {
         let (wide, high) = (part.right - part.left, part.height());
         let (x, y) = part.middle();
         let least = 1.0 / self.most.max(1.0);

@@ -199,7 +199,7 @@ struct RawSettings {
     subtitles: Option<RawSubtitles>,
     /// `v1` or `v2` (D-153). Absent is `v1`.
     motion_seed: Option<String>,
-    /// `classic` or `recap` (D-220). Absent is `classic`.
+    /// `classic`, `recap` or `story` (D-220, D-259). Absent is `classic`.
     camera: Option<String>,
     artwork: Option<String>,
     /// `blur` or `crop` (D-240). Absent is `blur`.
@@ -563,7 +563,7 @@ fn resolve(raw: RawSettings) -> (Settings, Vec<Problem>) {
             None => problems.push(Problem::in_project(ProblemKind::UnusableSetting {
                 field: "camera",
                 value: camera,
-                expected: "classic or recap",
+                expected: "classic, recap or story",
             })),
         }
     }
@@ -812,19 +812,23 @@ mod tests {
         assert!(found[0].contains("2160p"), "{found:?}");
     }
 
-    /// D-220. Absent is the plain camera, both names are read in any case,
-    /// and a misspelling is a problem that names the two there are — never a
+    /// D-220. Absent is the plain camera, every name is read in any case, and
+    /// a misspelling is a problem that names the ones there are — never a
     /// quiet fall back to the look nobody asked for.
     #[test]
-    fn the_camera_is_classic_unless_recap_is_spelled_out() {
+    fn the_camera_is_classic_unless_another_is_spelled_out() {
         assert_eq!(settings("fps: 30\n").camera, Camera::Classic);
         assert_eq!(settings("camera: recap\n").camera, Camera::Recap);
         assert_eq!(settings("camera: \"  Recap \"\n").camera, Camera::Recap);
         assert_eq!(settings("camera: classic\n").camera, Camera::Classic);
+        for camera in Camera::ALL {
+            let text = format!("camera: {}\n", camera.as_str().to_uppercase());
+            assert_eq!(settings(&text).camera, camera);
+        }
         let found = problems("camera: recapp\n");
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(
-            found[0].contains("recapp") && found[0].contains("classic or recap"),
+            found[0].contains("recapp") && found[0].contains("classic, recap or story"),
             "{found:?}"
         );
         let (settings, _) = parse("camera: recapp\n").expect("parses");

@@ -700,6 +700,10 @@ button.big { padding: 10px 24px; font-size: 14px; min-width: 230px; }
 /* The same button in a problem row, where the row is already tight. */
 .problems .fix-said { display: block; width: 100%; margin-top: 4px; }
 button.small { padding: 3px 9px; font-size: 11px; }
+/* What goes with the choice above it (D-259): as wide as its words, and apart
+   from the next field's label. */
+button.paired { margin: 8px 0 12px; }
+button.paired[hidden] { display: none; }
 
 .tally { margin: 0; padding: 0; list-style: none; }
 .tally li { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--line); }

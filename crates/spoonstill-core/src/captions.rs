@@ -41,6 +41,7 @@ use core::fmt;
 use std::ops::Range;
 
 use crate::chapter::{ends_clause, ends_sentence};
+use crate::dialogue;
 use crate::geometry::OutputSpec;
 use crate::hindi;
 use crate::lettering::Area;
@@ -141,6 +142,10 @@ pub enum Weight {
     /// Bangers: the slanted brush capitals of a comic's own lettering, with
     /// Inter Bold and Noto Sans Devanagari behind it (D-258).
     Comic,
+    /// Noto Sans Black: heavy, upright and open, for a line of capitals that is
+    /// read in a second, with Inter Bold and Noto Sans Devanagari behind it
+    /// (D-259).
+    Humanist,
 }
 
 impl Weight {
@@ -157,6 +162,7 @@ impl Weight {
             Weight::Condensed => "condensed",
             Weight::Tech => "tech",
             Weight::Comic => "comic",
+            Weight::Humanist => "humanist",
         }
     }
 }
@@ -342,6 +348,10 @@ pub enum SubtitleTheme {
     /// Whole phrases that rise into place as they fade in, and float off as
     /// they fade out: the quiet way in and out, for a long film (D-258).
     Float,
+    /// One line of capitals at a time, white where somebody in the story is
+    /// talking and yellow where it is told, with no movement at all: the
+    /// captions of a long manhwa recap (D-259).
+    Dialogue,
 }
 
 /// What captions have to keep clear of at one moment, as places on the frame.
@@ -358,10 +368,11 @@ impl SubtitleTheme {
     ///
     /// [`SubtitleTheme::Classic`] is first because it is the default, and the
     /// two made for a long narrated film come next.
-    pub const ALL: [SubtitleTheme; 28] = [
+    pub const ALL: [SubtitleTheme; 29] = [
         SubtitleTheme::Classic,
         SubtitleTheme::Episode,
         SubtitleTheme::Follow,
+        SubtitleTheme::Dialogue,
         SubtitleTheme::Float,
         SubtitleTheme::Bounce,
         SubtitleTheme::WordPop,
@@ -421,6 +432,7 @@ impl SubtitleTheme {
             SubtitleTheme::Bubble => "bubble",
             SubtitleTheme::Slam => "slam",
             SubtitleTheme::Float => "float",
+            SubtitleTheme::Dialogue => "dialogue",
         }
     }
 
@@ -508,6 +520,9 @@ impl SubtitleTheme {
             }
             SubtitleTheme::Float => {
                 "Whole phrases that rise and fade in, then float away; keeps off writing in the picture. For long episodes."
+            }
+            SubtitleTheme::Dialogue => {
+                "One still line of capitals: white for what is in quotation marks, yellow for the telling. Goes with the story camera."
             }
         }
     }
@@ -1258,6 +1273,32 @@ impl SubtitleTheme {
                 max_lines: 2,
                 max_chars: 76,
             },
+            SubtitleTheme::Dialogue => ThemeStyle {
+                weight: Weight::Humanist,
+                size: 0.0455,
+                line_spacing: 1.2,
+                tracking: 0.0,
+                uppercase: true,
+                word_gap: 0.0,
+                fill: Rgba::new(251, 235, 6, 255),
+                outline: Rgba::new(0, 0, 0, 255),
+                outline_width: 0.07,
+                shadow: Rgba::new(0, 0, 0, 170),
+                shadow_offset: 0.03,
+                shadow_spread: 0.07,
+                shadow_blur: 0.05,
+                backdrop: Backdrop::None,
+                backdrop_fill: Rgba::NONE,
+                backdrop_border: Rgba::NONE,
+                backdrop_border_width: 0.0,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                radius: 0.0,
+                margin: 0.07,
+                max_width: 0.88,
+                max_lines: 1,
+                max_chars: 30,
+            },
             SubtitleTheme::System => ThemeStyle {
                 weight: Weight::Tech,
                 size: 0.043,
@@ -1400,7 +1441,10 @@ impl SubtitleTheme {
     /// other stays where it was put, as it always has.
     #[must_use]
     pub const fn steps_aside(self) -> bool {
-        matches!(self, SubtitleTheme::Episode | SubtitleTheme::Follow) || self.pops_out()
+        matches!(
+            self,
+            SubtitleTheme::Episode | SubtitleTheme::Follow | SubtitleTheme::Dialogue
+        ) || self.pops_out()
     }
 
     /// Whether a caption of this look leaves the way it came, rather than be
@@ -1710,6 +1754,16 @@ impl SubtitleTheme {
                 }),
                 ..Highlight::PLAIN
             }),
+            // D-259: nothing lights and nothing moves. What it shows is who.
+            SubtitleTheme::Dialogue => Some(Highlight {
+                fill: SubtitleTheme::Dialogue.style().fill,
+                aloud: Some(Rgba::new(254, 254, 254, 255)),
+                words: 7,
+                chars: 30,
+                capitals: true,
+                bare: true,
+                ..Highlight::PLAIN
+            }),
             _ => None,
         }
     }
@@ -1774,6 +1828,12 @@ pub struct Highlight {
     /// Most lines a cue is drawn on. A look of one line draws a cue too wide
     /// for the frame smaller; a look of two never needs to (D-248).
     pub lines: usize,
+    /// The colour of a cue somebody in the story is saying, for a look that
+    /// tells it from the narration ([`crate::dialogue`]). No cue has both in it.
+    pub aloud: Option<Rgba>,
+    /// Whether a cue ends without a dash or a trailing-off too, and not only
+    /// without its comma or full stop.
+    pub bare: bool,
 }
 
 impl Highlight {
@@ -1797,6 +1857,8 @@ impl Highlight {
         boxed: None,
         ahead: None,
         lines: 1,
+        aloud: None,
+        bare: false,
     };
 
     /// Whether a cue is a whole phrase to be read, on one line or two, rather
@@ -2081,6 +2143,9 @@ pub struct Cue {
     /// Empty for a cue of one line, and for one the renderer's own even wrap
     /// already breaks in the best place.
     pub breaks: Vec<usize>,
+    /// Whether somebody in the story is saying it, where the look shows that
+    /// ([`Highlight::aloud`]); never for any other.
+    pub aloud: bool,
 }
 
 impl Cue {
@@ -2190,6 +2255,7 @@ pub fn timed(text: &str, seconds: f64, budget: usize, speech: Option<&Speech>) -
             end: window[1],
             words: Vec::new(),
             breaks: Vec::new(),
+            aloud: false,
         })
         .collect();
     Timed { cues, on_pauses }
@@ -2210,6 +2276,11 @@ const PHRASE_TAIL_SECONDS: f64 = 1.0;
 /// And is up from a narration's first frame when its first word comes this
 /// soon, rather than arrive a moment after the picture did.
 const PHRASE_HEAD_SECONDS: f64 = 0.4;
+
+/// The least time a line of a look that shows who is talking is up, where there
+/// is time beside it to be had. *He said* between two halves of a sentence is
+/// said in a third of a second, and has to be a line of its own there.
+const LEAST_BETWEEN_VOICES: f64 = 0.45;
 
 /// How wide a look's words come out on the frame they will be drawn on, where
 /// the widest line the look allows is 1 (D-248).
@@ -2244,23 +2315,29 @@ pub trait Measure {
 ///
 /// **A whole phrase** ([`Highlight::is_phrase`]) is up [`LEAD_SECONDS`] before
 /// its first word, as every other caption is, and stays a moment longer after
-/// the last: it is read, and reading does not stop when the voice does.
+/// the last: it is read, and reading does not stop when the voice does. So is
+/// a line of a look that shows who is talking ([`Highlight::aloud`]), whose cues
+/// change with the speaker; `inside` is whether the text begins in the middle of
+/// what somebody is saying ([`dialogue::goes_on`]), and is nothing to any other.
 #[must_use]
 pub fn word_timed(
     text: &str,
+    inside: bool,
     seconds: f64,
     highlight: &Highlight,
     measure: &dyn Measure,
     heard: Option<&[SpokenWord]>,
     speech: Option<&Speech>,
 ) -> Timed {
-    let script = Script::new(text);
+    let inside = inside && highlight.aloud.is_some();
+    let script = Script::within(text, inside);
     if script.is_empty() || !seconds.is_finite() || seconds <= 0.0 {
         return Timed {
             cues: Vec::new(),
             on_pauses: 0,
         };
     }
+    let voices = (highlight.aloud).map(|_| dialogue::said_aloud(&script, inside));
     let (mut times, counted) = match heard {
         Some(heard) if heard.len() == script.tokens() => {
             (each_part(&script, heard, speech), heard.len())
@@ -2285,7 +2362,7 @@ pub fn word_timed(
         floor = start;
     }
 
-    let phrase = highlight.is_phrase();
+    let phrase = highlight.is_phrase() || voices.is_some();
     let lead = if phrase { LEAD_SECONDS } else { 0.0 };
     let begins: Vec<f64> = times
         .iter()
@@ -2317,6 +2394,7 @@ pub fn word_timed(
             lines: Some((highlight.lines, &widths)),
             least: MIN_CUE_SECONDS,
             strict: false,
+            voices: voices.as_deref(),
         },
         &Said {
             begins: &begins,
@@ -2324,7 +2402,7 @@ pub fn word_timed(
             pauses: &stops_after(&times, speech),
         },
     );
-    let cues = pieces
+    let mut cues: Vec<Cue> = pieces
         .into_iter()
         .map(|piece| Cue {
             text: script.said(piece.clone()).to_owned(),
@@ -2338,14 +2416,37 @@ pub fn word_timed(
                     end: times[at].1,
                 })
                 .collect(),
+            aloud: voices.as_ref().is_some_and(|voices| voices[piece.start]),
             breaks: script
                 .set(piece, highlight.lines, &widths)
                 .map_or_else(Vec::new, |set| set.breaks),
         })
         .collect();
+    if voices.is_some() {
+        give_time(&mut cues);
+    }
     Timed {
         cues,
         on_pauses: counted,
+    }
+}
+
+/// Let every cue be up for [`LEAST_BETWEEN_VOICES`] where the one after it, or
+/// the one before, has time to spare.
+fn give_time(cues: &mut [Cue]) {
+    let spare = |cue: &Cue| (cue.duration() - LEAST_BETWEEN_VOICES).max(0.0);
+    for at in 0..cues.len() {
+        let short = |cues: &[Cue]| (LEAST_BETWEEN_VOICES - cues[at].duration()).max(0.0);
+        if at + 1 < cues.len() {
+            let more = short(cues).min(spare(&cues[at + 1]));
+            cues[at].end += more;
+            cues[at + 1].start = cues[at].end;
+        }
+        if at > 0 {
+            let more = short(cues).min(spare(&cues[at - 1]));
+            cues[at].start -= more;
+            cues[at - 1].end = cues[at].start;
+        }
     }
 }
 
@@ -2516,7 +2617,9 @@ pub fn drawn_words(cue: &Cue, highlight: &Highlight) -> Vec<DrawnWord> {
             let mut shown = word;
             if !highlight.is_phrase() {
                 shown = shown.trim_matches(['"', '\u{201c}', '\u{201d}']);
-                if at == last {
+                if at == last && highlight.bare {
+                    shown = unstopped(shown);
+                } else if at == last {
                     shown = shown.trim_end_matches(['.', ',', ';', ':']);
                 }
                 if shown.is_empty() {
@@ -2539,6 +2642,17 @@ pub fn drawn_words(cue: &Cue, highlight: &Highlight) -> Vec<DrawnWord> {
             }
         })
         .collect()
+}
+
+/// The last word of a cue without the marks that stop it, a dash and a
+/// trailing-off too. What asks or shouts is kept, and the full stop of *Mr.*
+fn unstopped(word: &str) -> &str {
+    let own = word.trim_end_matches([',', ';', ':', '…', '।', '—', '–', '-']);
+    if ends_sentence(own) {
+        own.trim_end_matches('.')
+    } else {
+        own
+    }
 }
 
 /// Cut the words into the pieces that will each be one cue (D-214, D-248).
@@ -2589,6 +2703,7 @@ fn cut(script: &Script, seconds: f64, budget: usize) -> Vec<Range<usize>> {
             lines: None,
             least: MIN_CUE_SECONDS.max(seconds / MAX_CUES as f64),
             strict: true,
+            voices: None,
         },
         &Said {
             begins: &begins,
@@ -3223,6 +3338,10 @@ impl SubtitleSpec {
                     field.push_str(&format!(",{at}"));
                 }
             }
+            // And whose it is, which only a look that shows it ever sets (D-259).
+            if cue.aloud {
+                field.push_str("|aloud");
+            }
             fields.push(field);
         }
         fields
@@ -3266,7 +3385,15 @@ mod tests {
         heard: Option<&[SpokenWord]>,
         speech: Option<&Speech>,
     ) -> Timed {
-        word_timed(text, seconds, look, &Typewriter(1000.0), heard, speech)
+        word_timed(
+            text,
+            false,
+            seconds,
+            look,
+            &Typewriter(1000.0),
+            heard,
+            speech,
+        )
     }
 
     /// The pieces on their own.
@@ -4797,6 +4924,7 @@ mod tests {
                 end: 1.0,
                 words: Vec::new(),
                 breaks: Vec::new(),
+                aloud: false,
             };
             drawn_words(&cue, &karaoke())
                 .into_iter()
@@ -4869,5 +4997,121 @@ mod tests {
             ..spec.clone()
         };
         assert_ne!(spec.key_fields(frame()), moved.key_fields(frame()));
+    }
+
+    /// D-259. A line of the dialogue look is somebody speaking or it is the
+    /// telling, and never both; it is short, it is up long enough to see whose it
+    /// is, and there is no gap between one and the next.
+    #[test]
+    fn a_line_of_dialogue_is_one_voice() {
+        let look = SubtitleTheme::Dialogue
+            .highlight()
+            .expect("a look by the word");
+        for (text, seconds, wanted) in [
+            (
+                "\"Is the harbour full?\" she asked. By seven, every boat was in.",
+                4.2,
+                vec![
+                    ("\"Is the harbour full?\"", true),
+                    ("she asked.", false),
+                    ("By seven, every boat was in.", false),
+                ],
+            ),
+            (
+                "He said, \"No.\" The dogs lay down again by the stove.",
+                3.6,
+                vec![
+                    ("He said,", false),
+                    ("\"No.\"", true),
+                    ("The dogs lay down again", false),
+                    ("by the stove.", false),
+                ],
+            ),
+            (
+                "They called it \"the long night\" for years.",
+                3.0,
+                vec![
+                    ("They called it", false),
+                    ("\"the long night\" for years.", false),
+                ],
+            ),
+        ] {
+            let cues = by_the_word(text, seconds, &look, None, None).cues;
+            let said: Vec<(&str, bool)> = cues
+                .iter()
+                .map(|cue| (cue.text.as_str(), cue.aloud))
+                .collect();
+            assert_eq!(said, wanted);
+            for two in cues.windows(2) {
+                assert!((two[1].start - two[0].end).abs() < 1e-9, "no gap: {cues:?}");
+            }
+            for cue in &cues {
+                assert!(cue.duration() > LEAST_BETWEEN_VOICES - 1e-9, "{cue:?}");
+                assert!(cue.text.chars().count() <= look.chars + LAST_WORD_OVER);
+            }
+        }
+    }
+
+    /// D-259. Somebody who began to speak in the scene before is still speaking,
+    /// up to their closing mark; and no other look is any different for it.
+    #[test]
+    fn a_speech_goes_on_where_the_scene_before_left_it() {
+        let text = "They had sold the boat.\" She folded the letter.";
+        // A scene in the middle of a speech has no mark in it at all.
+        let look = SubtitleTheme::Dialogue
+            .highlight()
+            .expect("a look by the word");
+        for inside in [true, false] {
+            let line = "We have taken a house by the mill.";
+            let ruler = Typewriter(1000.0);
+            let cues = word_timed(line, inside, 3.0, &look, &ruler, None, None).cues;
+            assert!(!cues.is_empty() && cues.iter().all(|cue| cue.aloud == inside));
+        }
+        let cut = |theme: SubtitleTheme, inside| {
+            let look = theme.highlight().expect("a look by the word");
+            let ruler = Typewriter(1000.0);
+            word_timed(text, inside, 3.6, &look, &ruler, None, None).cues
+        };
+        let whose = |cues: &[Cue]| cues.iter().map(|cue| cue.aloud).collect::<Vec<_>>();
+        assert_eq!(whose(&cut(SubtitleTheme::Dialogue, true)), [true, false]);
+        for theme in SubtitleTheme::ALL {
+            let Some(look) = theme.highlight() else {
+                continue;
+            };
+            assert_eq!(look.aloud.is_some(), theme == SubtitleTheme::Dialogue);
+            if theme != SubtitleTheme::Dialogue {
+                assert_eq!(cut(theme, true), cut(theme, false), "{theme:?}");
+                assert!(whose(&cut(theme, true)).iter().all(|aloud| !aloud));
+            }
+        }
+    }
+
+    /// D-259. A line stops without a mark that says so, keeps the ones inside it,
+    /// and asks and shouts as it was written.
+    #[test]
+    fn a_line_of_dialogue_is_drawn_in_capitals_without_its_last_stop() {
+        let look = SubtitleTheme::Dialogue
+            .highlight()
+            .expect("a look by the word");
+        for (text, wanted) in [
+            ("By seven, it was in.", "BY SEVEN, IT WAS IN"),
+            ("\"Is it full?\"", "IS IT FULL?"),
+            ("He looked at Mr.", "HE LOOKED AT MR."),
+            ("She waited...", "SHE WAITED"),
+            ("Nobody came\u{2014}", "NOBODY CAME"),
+            ("...", "..."),
+        ] {
+            let cue = Cue {
+                text: text.to_owned(),
+                start: 0.0,
+                end: 1.0,
+                words: Vec::new(),
+                breaks: Vec::new(),
+                aloud: false,
+            };
+            let words = drawn_words(&cue, &look);
+            let line: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+            assert_eq!(line.join(" "), wanted);
+        }
     }
 }

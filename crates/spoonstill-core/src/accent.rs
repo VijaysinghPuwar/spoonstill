@@ -122,22 +122,85 @@ pub fn plan(film: &[Moment]) -> Vec<Option<Chosen>> {
     plan
 }
 
-fn passage_case(scene: Moment, before: Moment) -> Option<Chosen> {
-    if scene.seconds < LEAST_TO_DISSOLVE || before.seconds < LEAST_TO_SETTLE {
-        return None;
-    }
+/// How strongly a line opens by saying that time has passed or that the story is
+/// elsewhere, and which, with the words it says it in; after the line before,
+/// which may have broken off on it.
+fn passes(text: &str, before: &str) -> Option<((f64, &'static str), Vec<Word>)> {
     // "…and she locked the gate. The next morning," and the next picture is
     // that morning.
-    let led_in = left_open(before.text).map(|open| format!("{open} {}", scene.text));
+    let led_in = left_open(before).map(|open| format!("{open} {text}"));
     let opens = |text: &str| {
         let words = read(text);
         let in_hindi = || Some((hindi::opens_on_time_passed(text)?, LATER));
         Some((passage(&words).or_else(in_hindi)?, words))
     };
-    let ((mut weight, why), words) = led_in
-        .as_deref()
-        .and_then(opens)
-        .or_else(|| opens(scene.text))?;
+    led_in.as_deref().and_then(opens).or_else(|| opens(text))
+}
+
+/// Whether a line opens on another time or another place, for the Story camera
+/// (D-259).
+///
+/// It asks for less than the Recap camera does, because it has less to show for
+/// it: *"meanwhile"*, *"later,"* and *"after school"* are each a change of
+/// picture that goes across.
+pub(crate) fn moves_on(text: &str, before: &str) -> Option<Elsewhen> {
+    if let Some(((weight, why), _)) = passes(text, before) {
+        let first = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+        let meanwhile = first
+            .get(..9)
+            .is_some_and(|word| word.eq_ignore_ascii_case("meanwhile"));
+        return Some(match why {
+            LATER if weight >= 1.6 => Elsewhen::LongAfter(weight),
+            LATER if !meanwhile => Elsewhen::Later,
+            _ => Elsewhen::Elsewhere,
+        });
+    }
+    let words = read(text);
+    let own = &words[words.iter().take_while(|w| among(LEADS, &w.text)).count()..];
+    if own.first().is_none_or(|word| word.quoted) {
+        return hindi::opens_elsewhere(text).then_some(Elsewhen::Elsewhere);
+    }
+    let line = Line(own);
+    let ends = |at: usize| own.get(at).is_some_and(|word| word.mark >= Mark::Comma);
+    let later =
+        (line.is(0, "later") && ends(0)) || (line.is(0, "soon") && line.is(1, "after") && ends(1));
+    let after = line.is(0, "after")
+        && line.is(
+            line.past(1, "the"),
+            "school class work dinner lunch breakfast practice meeting",
+        );
+    let part = line.is(0, "in") && line.is(1, "the") && line.is(2, PARTS_OF_A_DAY) && ends(2);
+    let side = line.is(0, "on over")
+        && line.is(line.past(1, "the"), "other")
+        && line.is(line.past(1, "the") + 1, "side end");
+    // *At the same time, across the bay*, and not *at the same time, he sat down*.
+    let same_time = line.is(0, "at")
+        && line.is(2, "same")
+        && line.is(3, "time")
+        && ends(3)
+        && line.is(4, "in at on across over far back near");
+    if side || same_time || hindi::opens_elsewhere(text) {
+        return Some(Elsewhen::Elsewhere);
+    }
+    (later || after || part).then_some(Elsewhen::Later)
+}
+
+/// See [`moves_on`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Elsewhen {
+    /// A day or more has gone by, and how long on the scale of [`span`].
+    LongAfter(f64),
+    /// The story is somewhere else.
+    Elsewhere,
+    /// It is where it was, or near it, a little later.
+    Later,
+}
+
+fn passage_case(scene: Moment, before: Moment) -> Option<Chosen> {
+    if scene.seconds < LEAST_TO_DISSOLVE || before.seconds < LEAST_TO_SETTLE {
+        return None;
+    }
+    let ((mut weight, why), words) = passes(scene.text, before.text)?;
     let mut because = vec![why];
     if why != ELSEWHERE && names_a_place(&words) {
         weight += 0.4;
@@ -197,7 +260,7 @@ fn blow_case(scene: Moment, before: Moment) -> Option<Chosen> {
 
 /// What follows a word, from nothing to the end of a shouted sentence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Mark {
+pub(crate) enum Mark {
     Nothing,
     Comma,
     Dash,
@@ -207,20 +270,20 @@ enum Mark {
 
 /// A word of narration as this module reads it.
 #[derive(Debug)]
-struct Word {
+pub(crate) struct Word {
     /// The byte of the line it begins at.
-    at: usize,
+    pub(crate) at: usize,
     /// In lower case, with a plain apostrophe.
-    text: String,
+    pub(crate) text: String,
     /// A name: written with a capital its place in the sentence does not
     /// explain. *Iron Slam* is a spell, and nothing has slammed.
-    named: bool,
+    pub(crate) named: bool,
     /// Somebody is saying it, so it is talk of a thing and not the thing.
-    quoted: bool,
+    pub(crate) quoted: bool,
     /// It opens its sentence.
-    first: bool,
+    pub(crate) first: bool,
     /// What comes after it.
-    mark: Mark,
+    pub(crate) mark: Mark,
 }
 
 /// The bytes of the word `text` opens with, none if it opens with no word. A
@@ -240,7 +303,8 @@ fn word_length(text: &str) -> usize {
     long
 }
 
-fn read(text: &str) -> Vec<Word> {
+/// The words of a line, in order.
+pub(crate) fn read(text: &str) -> Vec<Word> {
     let mut words: Vec<Word> = Vec::new();
     let (mut first, mut quoted, mut opened) = (true, false, false);
     let mut rest = text;
@@ -292,7 +356,7 @@ fn read(text: &str) -> Vec<Word> {
 }
 
 /// Whether a word is one of a list, which is written as one string.
-fn among(list: &str, word: &str) -> bool {
+pub(crate) fn among(list: &str, word: &str) -> bool {
     list.split_whitespace().any(|own| own == word)
 }
 
@@ -577,7 +641,7 @@ const SOUNDS: &str = "bom kabom ka-bom bang crack crash slam thud thump wham bam
 
 /// Whether the word at `at` is a sound being made: standing by itself (*"Boom!"*,
 /// *"…and crack, the ice gave way"*), or as what something happened *with*.
-fn is_a_sound(words: &[Word], at: usize) -> bool {
+pub(crate) fn is_a_sound(words: &[Word], at: usize) -> bool {
     let word = &words[at];
     let mut own: Vec<char> = word.text.chars().collect();
     own.dedup();
@@ -641,7 +705,7 @@ const HARMLESS: &str = "air wind breeze smell scent stench smoke light sunlight 
     jaw jaws";
 
 /// Said of something that has not happened, or not quite.
-const NOT_SO: &str = "would could might may can cannot will shall should must if unless nearly \
+pub(crate) const NOT_SO: &str = "would could might may can cannot will shall should must if unless nearly \
     almost never not no without enough about before until wanted tried trying threatened though";
 
 /// In front of a word that ends in *-ed* or *-ing*, these make it a
@@ -651,7 +715,7 @@ const DESCRIBES: &str = "the a an this these those his her its their my our your
 
 /// Whether the word at `at` is force doing something to a thing, in a sentence
 /// that says it happened.
-fn is_force(words: &[Word], at: usize) -> bool {
+pub(crate) fn is_force(words: &[Word], at: usize) -> bool {
     let word = &words[at];
     let begins = |list: &str| list.split_whitespace().any(|b| word.text.starts_with(b));
     let strikes = begins(STRIKES) || among(STRIKES_WHOLE, &word.text);
@@ -1105,6 +1169,48 @@ mod tests {
             "",
         ] {
             assert_eq!(given(line), None, "{line}");
+        }
+    }
+
+    /// D-259. The Story camera slides across for less than the Recap camera
+    /// dissolves for, and tells another place from another time.
+    #[test]
+    fn a_line_that_opens_elsewhere_or_later_says_which() {
+        let quiet = "She closed the shop.";
+        let long = |went: Option<Elsewhen>| matches!(went, Some(Elsewhen::LongAfter(_)));
+        assert!(long(moves_on(
+            "Three weeks later, the ice was gone.",
+            quiet
+        )));
+        assert!(long(moves_on(
+            "the ice was gone.",
+            "She closed the shop. Three weeks later,"
+        )));
+        for line in [
+            "Meanwhile, the ferry had reached the island.",
+            "Meanwhile the ferry had reached the island.",
+            "At the same time, across the bay, a lamp was lit.",
+            "On the other side of the hill, the dogs woke.",
+        ] {
+            assert_eq!(moves_on(line, quiet), Some(Elsewhen::Elsewhere), "{line}");
+        }
+        for line in [
+            "Later, she counted the coins.",
+            "Soon after, the rain began.",
+            "After school, he went to the pier.",
+            "In the evening, they lit the stove.",
+        ] {
+            assert_eq!(moves_on(line, quiet), Some(Elsewhen::Later), "{line}");
+        }
+        for line in [
+            "The ferry had reached the island.",
+            "He would do it later.",
+            "At the same time, he sat down.",
+            "After him came the dogs.",
+            "On the other hand, it was cheap.",
+            "\"Later,\" she said.",
+        ] {
+            assert_eq!(moves_on(line, quiet), None, "{line}");
         }
     }
 }

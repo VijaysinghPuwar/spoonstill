@@ -302,19 +302,24 @@ struct RenderArgs {
     #[arg(long, conflicts_with = "srt")]
     no_srt: bool,
 
-    /// How the camera moves and the film is cut: `classic` or `recap` (D-220).
+    /// How the camera moves and the film is cut: `classic`, `recap` or `story`
+    /// (D-220, D-259).
     ///
     /// `classic` is an even, slow zoom or pan on every still. `recap` films
     /// each picture as a scene: it goes to a face and on to what they are
     /// thinking, from one person to another, up a figure or out to the whole
     /// room, timed by the line, and holds still when there are words to read
-    /// (D-254). Without the flag, `camera:` in `project.yaml` decides, and
+    /// (D-254). `story` tells it plainly: every picture comes slowly closer,
+    /// a tall one is shown from the feet up, a page of panels slides from one
+    /// to the next, and only what happens in the story — another place, a blow,
+    /// an explosion — is more than a cut. It goes with `--subtitles dialogue`.
+    /// Without the flag, `camera:` in `project.yaml` decides, and
     /// without that, `classic`.
     #[arg(long, value_name = "CAMERA")]
     camera: Option<String>,
 
-    /// What the pictures are, for the Recap camera: `auto`, `landscape`,
-    /// `manhwa` or `manga` (D-255).
+    /// What the pictures are, for the recap and story cameras: `auto`,
+    /// `landscape`, `manhwa` or `manga` (D-255).
     ///
     /// A comic page is shown panel by panel, in time with the line. `auto`
     /// looks at every picture and does that where there is no doubt that it is
@@ -343,11 +348,12 @@ struct RenderArgs {
     #[arg(long, value_name = "ON|OFF", value_parser = parse_on_or_off)]
     living: Option<bool>,
 
-    /// Transitions under the Recap camera: `on` (the default) or `off`
-    /// (D-254). On, a cut that has a reason for it is more than a cut: time
+    /// Transitions under the recap and story cameras: `on` (the default) or
+    /// `off` (D-254). On, a cut that has a reason for it is more than a cut: time
     /// passes in a slow dissolve, the camera's own move carries on into the
-    /// next picture, a thought opens into the next scene. Off, every cut is a
-    /// plain one.
+    /// next picture, a thought opens into the next scene. Under `story` they
+    /// are its effects: the slide to another place, the fade over a stretch of
+    /// time, the flash, the shake. Off, every cut is a plain one.
     #[arg(long, value_name = "ON|OFF", value_parser = parse_on_or_off)]
     transitions: Option<bool>,
 
@@ -1676,7 +1682,7 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
         (Some(theme), _) => {
             let parsed = SubtitleTheme::parse(theme).ok_or_else(|| {
                 format!(
-                    "{theme:?} is not a subtitle theme. It is one of {} —                      run `still subtitles` to see what each one looks like.",
+                    "{theme:?} is not a subtitle theme. It is one of {} — run `still subtitles` to see what each one looks like.",
                     SubtitleTheme::names()
                 )
             })?;
@@ -1693,13 +1699,13 @@ fn render_project(args: RenderArgs) -> Result<(), String> {
             })?),
         };
 
-    let camera = match &args.camera {
-        None => None,
-        Some(name) => Some(
-            Camera::parse(name)
-                .ok_or_else(|| format!("{name:?} is not a camera. It is classic or recap."))?,
-        ),
-    };
+    let camera =
+        match &args.camera {
+            None => None,
+            Some(name) => Some(Camera::parse(name).ok_or_else(|| {
+                format!("{name:?} is not a camera. It is classic, recap or story.")
+            })?),
+        };
 
     if let Some(speed) = args.speed
         && !(0.5..=2.0).contains(&speed)

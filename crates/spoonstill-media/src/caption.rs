@@ -85,14 +85,15 @@ const DEVA_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSansDevanagari-Bold
 const HEAVY: &[u8] = include_bytes!("../assets/fonts/Montserrat-ExtraBold.ttf");
 
 /// Genre display faces — Fraunces (SemiBold Soft and Black Soft), Bebas Neue,
-/// Orbitron and Bangers — all SIL Open Font License 1.1, each placed in front of Inter
-/// and Noto Sans Devanagari so every character Inter or Noto can draw stays
-/// covered.
+/// Orbitron, Bangers and Noto Sans Black — all SIL Open Font License 1.1,
+/// each placed in front of Inter and Noto Sans Devanagari so every character
+/// Inter or Noto can draw stays covered.
 const FRAUNCES_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Fraunces-SemiBoldSoft.ttf");
 const FRAUNCES_BLACK: &[u8] = include_bytes!("../assets/fonts/Fraunces-BlackSoft.ttf");
 const BEBAS_NEUE: &[u8] = include_bytes!("../assets/fonts/BebasNeue.ttf");
 const ORBITRON: &[u8] = include_bytes!("../assets/fonts/Orbitron.ttf");
 const BANGERS: &[u8] = include_bytes!("../assets/fonts/Bangers.ttf");
+const NOTO_BLACK: &[u8] = include_bytes!("../assets/fonts/NotoSans-Black.ttf");
 
 /// Smallest the type may be shrunk to when a cue will not fit in
 /// [`ThemeStyle::max_lines`], as a fraction of the theme's own size.
@@ -496,7 +497,8 @@ impl Face {
 /// change, so each stack is parsed at most once.
 fn faces(weight: Weight) -> &'static [Face] {
     use std::sync::OnceLock;
-    static FACES: [OnceLock<Vec<Face>>; 9] = [
+    static FACES: [OnceLock<Vec<Face>>; 10] = [
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -558,6 +560,13 @@ fn faces(weight: Weight) -> &'static [Face] {
         Weight::Comic => FACES[8].get_or_init(|| {
             vec![
                 Face::parse(BANGERS, false),
+                Face::parse(BOLD, false),
+                Face::parse(DEVA_BOLD, true),
+            ]
+        }),
+        Weight::Humanist => FACES[9].get_or_init(|| {
+            vec![
+                Face::parse(NOTO_BLACK, false),
                 Face::parse(BOLD, false),
                 Face::parse(DEVA_BOLD, true),
             ]
@@ -961,9 +970,25 @@ pub fn cut(
     heard: Option<&[SpokenWord]>,
     speech: Option<&Speech>,
 ) -> Timed {
+    cut_inside(text, false, seconds, theme, output, heard, speech)
+}
+
+/// [`cut`], for a scene that begins in the middle of what somebody in the story
+/// is saying when `inside` ([`spoonstill_core::dialogue::goes_on`]). Only a look
+/// that shows who is talking is any different for it.
+#[must_use]
+pub fn cut_inside(
+    text: &str,
+    inside: bool,
+    seconds: f64,
+    theme: SubtitleTheme,
+    output: OutputSpec,
+    heard: Option<&[SpokenWord]>,
+    speech: Option<&Speech>,
+) -> Timed {
     if let Some(highlight) = theme.highlight() {
         let ruler = Ruler::new(theme, output);
-        return captions::word_timed(text, seconds, &highlight, &ruler, heard, speech);
+        return captions::word_timed(text, inside, seconds, &highlight, &ruler, heard, speech);
     }
     let style = theme.style();
     let mut timed = captions::timed(text, seconds, style.max_chars, speech);
@@ -1302,13 +1327,14 @@ pub(crate) fn draw_moment(
 ) -> WordsImage {
     let cue = &spec.cues[*cue];
     let mut image = if let Some(highlight) = spec.theme.highlight() {
-        render_words(
+        render_said(
             &captions::drawn_words(cue, &highlight),
             *lit,
             poses,
             spec.theme,
             spec.placement,
             output,
+            cue.aloud,
         )
     } else {
         let image = draw_cue(cue, spec.theme, spec.placement, output);
@@ -1433,9 +1459,27 @@ pub fn render_words(
     placement: Placement,
     output: OutputSpec,
 ) -> WordsImage {
+    render_said(words, active, poses, theme, placement, output, false)
+}
+
+/// [`render_words`], in the colour of what somebody in the story is saying when
+/// `aloud`, for a look that has one ([`captions::Highlight::aloud`]).
+fn render_said(
+    words: &[DrawnWord],
+    active: Option<usize>,
+    poses: &Poses,
+    theme: SubtitleTheme,
+    placement: Placement,
+    output: OutputSpec,
+    aloud: bool,
+) -> WordsImage {
     let setting = Setting::new(theme, output);
     let (style, fonts) = (&setting.style, &setting.fonts);
     let highlight = theme.highlight();
+    let fill = highlight
+        .and_then(|look| look.aloud)
+        .filter(|_| aloud)
+        .unwrap_or(style.fill);
     let (grow, lit_fill) = highlight.map_or((1.0, style.fill), |h| (h.grow.max(1.0), h.fill));
     // D-222: a revealing theme hides what is not yet said and pops only the
     // newest word; a boxed one sets the word being said on a box.
@@ -1655,8 +1699,8 @@ pub fn render_words(
         )
         .paint(&mut canvas, colour);
     }
-    plain.paint(&mut canvas, style.fill);
-    lit.paint(&mut canvas, lit_fill);
+    plain.paint(&mut canvas, fill);
+    lit.paint(&mut canvas, if aloud { fill } else { lit_fill });
     if let Some(colour) = ahead {
         coming.paint(&mut canvas, colour);
     }
@@ -3441,7 +3485,7 @@ mod tests {
         // OFL names separately from the licence body. A second family was
         // added by D-157, and the point of the loop is that a third cannot be
         // added without its licence following it.
-        let families: [(&str, &str, &[&str]); 7] = [
+        let families: [(&str, &str, &[&str]); 8] = [
             (
                 "LICENSE-Inter.txt",
                 "Copyright 2020 The Inter Project Authors",
@@ -3480,6 +3524,11 @@ mod tests {
                 "LICENSE-Bangers.txt",
                 "Copyright 2010 The Bangers Project Authors",
                 &["Bangers.ttf"],
+            ),
+            (
+                "LICENSE-NotoSans.txt",
+                "Copyright 2022 The Noto Project Authors",
+                &["NotoSans-Black.ttf"],
             ),
         ];
         for entry in std::fs::read_dir(&fonts).expect("the fonts") {
@@ -3666,5 +3715,38 @@ mod tests {
             navy_plate > 4000,
             "System HUD navy plate missing: only {navy_plate} pixels"
         );
+    }
+
+    /// D-259. White is somebody speaking and yellow is the telling, on the frame
+    /// and not only in the plan.
+    #[test]
+    fn speech_is_drawn_white_and_the_telling_yellow() {
+        let theme = SubtitleTheme::Dialogue;
+        let text = "\"Is the harbour full?\" By seven, every boat was in.";
+        let cues = cut(text, 4.0, theme, out(), None, None).cues;
+        assert_eq!(cues.len(), 2, "{cues:?}");
+        let spec = SubtitleSpec {
+            theme,
+            placement: Placement::Bottom,
+            lift: 0.0,
+            cues,
+        };
+        let (white, yellow) = ((254, 254, 254), (251, 235, 6));
+        for (cue, own, other) in [
+            (&spec.cues[0], white, yellow),
+            (&spec.cues[1], yellow, white),
+        ] {
+            let when = (cue.start + cue.end) / 2.0;
+            let image = shown_at(&spec, when, out()).expect("it is up");
+            let (much, middle) = colour_at(&image, own);
+            assert!(much > 3000, "{}: {much}", cue.text);
+            assert_eq!(colour_at(&image, other).0, 0, "{}", cue.text);
+            // It does not move, and is in the middle.
+            let later = shown_at(&spec, cue.end - 0.05, out()).expect("it is up");
+            assert_eq!(image, later);
+            #[allow(clippy::cast_precision_loss)]
+            let on_the_frame = image.x as f64 + middle;
+            assert!((on_the_frame - 960.0).abs() < 25.0, "{on_the_frame}");
+        }
     }
 }

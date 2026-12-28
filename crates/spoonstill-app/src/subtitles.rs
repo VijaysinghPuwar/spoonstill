@@ -59,6 +59,10 @@ pub fn themes() -> Vec<ThemeChoice> {
 /// handles the caption they will actually have.
 pub const SAMPLE: &str = "The tide came in before dawn, and by seven the harbour was full.";
 
+/// And for a look that shows who is talking, one in which somebody does.
+pub const SAMPLE_SAID: &str =
+    "\"Is the harbour full?\" she asked. By seven, every boat was in. \"Then we wait.\"";
+
 /// A drawn preview frame.
 #[derive(Debug, Clone)]
 pub struct Preview {
@@ -246,7 +250,14 @@ fn sample(
         Aspect::parse(aspect).ok_or_else(|| format!("{aspect:?} is not one of 16:9, 9:16, 1:1"))?
     };
     let output = OutputSpec::new(aspect, short_edge, 30).map_err(|e| e.to_string())?;
-    let text = if text.trim().is_empty() { SAMPLE } else { text };
+    let shows_who = chosen
+        .and_then(SubtitleTheme::highlight)
+        .is_some_and(|look| look.aloud.is_some());
+    let text = match text.trim() {
+        "" if shows_who => SAMPLE_SAID,
+        "" => SAMPLE,
+        _ => text,
+    };
 
     let spec = chosen.map(|theme| {
         let seconds = spoonstill_core::chapter::estimate(text);

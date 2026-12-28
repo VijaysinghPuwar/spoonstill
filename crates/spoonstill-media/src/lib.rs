@@ -24,6 +24,7 @@
 
 pub mod atomic;
 pub mod audio;
+mod backdrop;
 pub mod caption;
 pub mod command;
 pub mod concat;

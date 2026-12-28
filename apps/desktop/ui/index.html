@@ -583,8 +583,10 @@
               <select id="out-camera" class="select"></select>
             </label>
             <p class="whisper left" id="out-camera-note"></p>
+            <!-- D-259. The Story camera's own subtitles, one press away. -->
+            <button id="out-pair" class="paired" hidden>Use the dialogue subtitles with it</button>
             <!-- D-255. Whether a page of panels is shown panel by panel, and
-                 which way it is read. Only under the Recap camera. -->
+                 which way it is read. Not under the Classic camera. -->
             <div id="out-artwork-row">
               <label class="field">
                 Pictures
@@ -601,7 +603,7 @@
             <!-- D-254. Off, every scene begins with a plain cut. -->
             <label class="check" id="out-transitions-row">
               <input type="checkbox" id="out-transitions" checked />
-              Transitions — some scenes flow into the next, where the story or the camera gives a reason
+              <span id="out-transitions-said">Transitions — some scenes flow into the next, where the story or the camera gives a reason</span>
             </label>
           </section>
 

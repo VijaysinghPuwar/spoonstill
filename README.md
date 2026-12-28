@@ -30,8 +30,9 @@ command-line tool, `still`. Both run the same engine.
 - **Camera**: classic Ken Burns, or a recap camera that films each picture as a
   scene: from a face to what they are thinking, from one person to another, out
   to the whole room, with depth. A page of comic panels is read panel by panel,
-  and a small picture set into a corner of a drawing is gone into.
-- **Subtitles**: 28 styles, 11 of them timed word by word and 6 that pop or
+  and a small picture set into a corner of a drawing is gone into. Or a story
+  camera that comes slowly closer and does more only when the story does.
+- **Subtitles**: 29 styles, 11 of them timed word by word and 6 that pop or
   fade in and out, and an optional `.srt`.
 - **Output**: H.264 and AAC in MP4, at 16:9, 9:16 or 1:1, from 720p to 4K.
 - **Caching**: scenes render in parallel and are cached by content, so a
@@ -235,7 +236,7 @@ still render holiday --no-subtitles --srt        # clean picture, .srt beside th
 
 | | Styles |
 |---|---|
-| Static | `classic` (default), `episode`, `boxed`, `band`, `card`, `punch`, `minimal`, `recap`, `bold`, `glow`, `pill`, `stranger`, `system` |
+| Static | `classic` (default), `episode`, `dialogue`, `boxed`, `band`, `card`, `punch`, `minimal`, `recap`, `bold`, `glow`, `pill`, `stranger`, `system` |
 | A few words at a time | `storyglow` |
 | Word by word | `follow`, `karaoke`, `pop`, `reveal`, `wordbox`, `storybook`, `cinematic`, `lyric` |
 | Pop in and out | `bounce`, `wordpop`, `comic`, `bubble`, `slam`, `float` (fades) |
@@ -245,6 +246,13 @@ narrated films: a whole phrase at a time on one or two lines, in quiet white
 that does not move. In `follow` the word being said turns pale gold. When a
 picture has a sign or a status window where they would be, both sit just above
 it, so that neither covers the other.
+
+`dialogue` shows who is talking. What is in quotation marks in your script comes
+up white and the telling comes up yellow, one still line of capitals at a time,
+and a line never has both in it. A quotation that runs on over several scenes
+stays white to its end. A quoted nickname and a thought (*"Not again," he
+thought*) are part of the telling. A script with no quotation marks is yellow
+throughout.
 
 The six that pop spring up as the words are said and are gone just before the
 next ones come: `bounce` hops each word in yellow, `wordpop` brings up one word
@@ -294,6 +302,23 @@ their thought bubbles, and a depth model lets near and far parts slide against
 each other (`--living off` turns that off). Speech balloons, signs and status
 windows are found without it. In a wide film a tall picture is shown whole.
 
+**`story`** (`--camera story`) tells it plainly, the way long manhwa recaps on
+YouTube do. Every picture comes slowly closer. A tall one is shown from the feet
+up to the face, a page of panels slides from one to the next, and when a picture
+stays up for two scenes the camera carries on from where it was. Pictures that
+are not the film's shape sit on a soft copy of themselves that does not move.
+
+Cuts are plain. The picture does more only when the story does: it slides
+sideways when the story is somewhere else, fades through black after a long
+time, flashes white at an explosion, shakes at a heavy blow, and lands with a
+small jolt when somebody freezes. That is a few scenes in a hundred, never two
+close together, and the log says which and why. `--transitions off` leaves all of
+it out.
+
+```bash
+still render holiday --camera story --subtitles dialogue
+```
+
 ### Comic pages
 
 A picture that is a page of panels is told panel by panel. The camera is at the
@@ -307,7 +332,7 @@ A drawing with one smaller picture in a corner of it, such as a hand, a face or
 the thing being talked about, is shown whole first. Then the camera goes into the
 small picture where the line pauses, and after a long line comes out again.
 
-Say what your pictures are with `--artwork`, with `artwork:` in `project.yaml`, or
+Both planned cameras read pages. Say what your pictures are with `--artwork`, with `artwork:` in `project.yaml`, or
 under Output in the window:
 
 | `--artwork` | For | What it does |
@@ -411,9 +436,10 @@ Every command takes `--help`.
 | `--subtitles [STYLE]` · `--no-subtitles` | Burn subtitles in, or not. |
 | `--subtitle-position top\|bottom` | Which edge they sit on. |
 | `--srt` · `--no-srt` | Write a `.srt` beside the film, or not. |
-| `--camera classic\|recap` | Camera. |
-| `--artwork auto\|landscape\|manhwa\|manga` | What the pictures are, under `recap`: [comic pages](#comic-pages) are shown panel by panel. |
-| `--living on\|off` · `--transitions on\|off` | Depth parallax, and cuts that are more than a cut, under `recap`. |
+| `--camera classic\|recap\|story` | Camera. |
+| `--artwork auto\|landscape\|manhwa\|manga` | What the pictures are, under `recap` and `story`: [comic pages](#comic-pages) are shown panel by panel. |
+| `--living on\|off` | Depth parallax, under `recap`. |
+| `--transitions on\|off` | Cuts that are more than a cut, under `recap`, and the effects of `story`. |
 | `--aspect RATIO` | `16:9`, `9:16`, `1:1`, or a name such as `shorts`. |
 | `--resolution SIZE` · `--short-edge PIXELS` | Output size, one or the other. |
 | `--fit blur\|crop` | A picture of another shape: whole on a blurred background, or cropped. |
@@ -435,8 +461,8 @@ aspect: 16:9            # 16:9 · 9:16 · 1:1
 resolution: 1080p       # 720p · 1080p · 1440p · 2160p  (or short_edge: 1080)
 fps: 30
 fit: blur               # or crop: how a picture of another shape is shown
-camera: classic         # or recap
-artwork: auto           # under recap: auto · landscape · manhwa · manga
+camera: classic         # classic · recap · story
+artwork: auto           # under recap and story: auto · landscape · manhwa · manga
 # manifest: shots.csv   # a scene list under another name; scenes.csv is found without this
 motion_seed: v2         # v2 ties each move to its picture, so reordering re-encodes nothing
 
@@ -595,13 +621,13 @@ scripts; the app updating itself on both systems; and, on macOS, the
 
 | | |
 |---|---|
-| Rust | **~103,500 lines** across 6 crates and the Tauri app |
+| Rust | **~107,800 lines** across 6 crates and the Tauri app |
 | UI | ~6,600 lines of hand-written HTML, CSS and JS; no framework, no build step |
-| Tests | **1377 `#[test]` functions** and 28 integration suites |
+| Tests | **1432 `#[test]` functions** and 29 integration suites |
 
 | Document | |
 |---|---|
-| [`decisions.md`](decisions.md) | 225 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
+| [`decisions.md`](decisions.md) | 226 numbered decisions, each with the evidence behind it. Read it before proposing a design change. |
 | [`plan.md`](plan.md) | Milestones and their exit gates. |
 | [`ffmpeg-findings.md`](ffmpeg-findings.md) | Benchmarks, with commands to reproduce them. |
 | [`PROCESS.md`](PROCESS.md) | How changes are made and proven. |
@@ -613,7 +639,7 @@ No licence has been chosen for spoonstill's own code yet. Until one is, all
 rights are reserved by the author.
 
 The fonts built into the binary (Inter, Noto Sans Devanagari, Montserrat,
-Fraunces, Bebas Neue, Orbitron, Bangers) are under the SIL Open Font License. Their
+Fraunces, Bebas Neue, Orbitron, Bangers, Noto Sans) are under the SIL Open Font License. Their
 notices ship with every release in
 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md), and `still licences`
 prints them.

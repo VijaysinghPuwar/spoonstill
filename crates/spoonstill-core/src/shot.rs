@@ -103,6 +103,9 @@ pub enum ShotKind {
     Page,
     /// Into the smaller picture laid over a drawing ([`crate::inset`], D-256).
     Inset,
+    /// A little closer all the time, and nothing else: most of what the Story
+    /// camera does ([`crate::story`], D-259).
+    Creep,
 }
 
 impl ShotKind {
@@ -130,6 +133,7 @@ impl ShotKind {
             ShotKind::Scroll => "scroll",
             ShotKind::Page => "page",
             ShotKind::Inset => "inset",
+            ShotKind::Creep => "creep",
         }
     }
 }
@@ -173,6 +177,8 @@ pub struct Shot {
     /// place, counted from 1, or 0 for all of it (D-255).
     parts: u8,
     looks: [u8; MOST_KEYS],
+    /// Whether it may look past the edge of the canvas ([`Shot::loose`]).
+    loose: bool,
 }
 
 impl Shot {
@@ -205,6 +211,7 @@ impl Shot {
             subject: (end.at.x, end.at.y),
             parts: 0,
             looks: [0; MOST_KEYS],
+            loose: false,
         };
         // A long last leg is passed through on the way to its end, and so is
         // the only one of a shot that is a single move.
@@ -241,6 +248,55 @@ impl Shot {
         let look = |at: usize| looks.get(at).or(looks.last()).map_or(0, |look| *look as u8);
         self.parts = u8::try_from(parts).unwrap_or(0);
         self.looks = std::array::from_fn(look);
+        self
+    }
+
+    /// The same shot, free to go past the edge of the canvas: for a camera that
+    /// has something to show there. The Story camera (D-259) moves a picture
+    /// about over a background that stays.
+    #[must_use]
+    pub const fn loose(mut self) -> Shot {
+        self.loose = true;
+        self
+    }
+
+    /// See [`Shot::loose`].
+    #[must_use]
+    pub const fn is_loose(&self) -> bool {
+        self.loose
+    }
+
+    /// The same shot, with each of its quick moves begun at the nearest of some
+    /// moments, when there is one within `within` seconds and room to go there:
+    /// a caption that changes as the picture slides is one change and not two
+    /// (D-259). Where and when it ends stays as it was.
+    #[must_use]
+    pub fn begun_at(mut self, moments: &[f64], within: f64) -> Shot {
+        /// The longest move that is a quick one, and the least time to look at
+        /// anything between two.
+        const QUICK: f64 = 0.6;
+        const ROOM: f64 = 0.35;
+        for from in 1..self.count - 2 {
+            let (a, b) = (self.keys[from], self.keys[from + 1]);
+            let goes = a.at.apart(&b.at) + (a.at.w / b.at.w).ln().abs();
+            if b.t <= a.t || b.t - a.t > QUICK || goes < 0.05 {
+                continue;
+            }
+            // It is seen to begin when the first of the softness reaches it.
+            let begins = a.t - self.soft / 2.0;
+            let away = |moment: &f64| moment - begins;
+            let Some(by) = (moments.iter().map(away))
+                .min_by(|one, other| one.abs().total_cmp(&other.abs()))
+                .filter(|by| by.abs() <= within)
+            else {
+                continue;
+            };
+            let (after, before) = (self.keys[from - 1].t + ROOM, self.keys[from + 2].t - ROOM);
+            if a.t + by >= after && b.t + by <= before {
+                self.keys[from].t += by;
+                self.keys[from + 1].t += by;
+            }
+        }
         self
     }
 
@@ -360,7 +416,7 @@ impl Shot {
 
     /// The same shot from some moment on, which is before its end.
     fn after(mut self, from: f64) -> Shot {
-        let start = along(self.run(from), from);
+        let start = self.along(self.run(from), from);
         let gone = (self.keys().iter().take_while(|key| key.t <= from)).count();
         // Its first place is one of those that are gone, and its last is not.
         let gone = gone.clamp(1, self.count - 1);
@@ -381,7 +437,7 @@ impl Shot {
     pub fn at(&self, seconds: f64) -> Window {
         let run = self.run(seconds);
         if self.soft < 1e-3 {
-            return along(run, seconds);
+            return self.along(run, seconds);
         }
         // The average of where it would be over the moments around this one,
         // the near ones counting most. An average of windows that are all
@@ -390,12 +446,24 @@ impl Shot {
         for step in 0..SOFT_STEPS {
             let off = (f64::from(step) + 0.5) / f64::from(SOFT_STEPS) - 0.5;
             let share = (1.0 + (std::f64::consts::TAU * off).cos()) / f64::from(SOFT_STEPS);
-            let there = along(run, seconds + off * self.soft);
+            let there = self.along(run, seconds + off * self.soft);
             w += share * there.w;
             x += share * there.x;
             y += share * there.y;
         }
         Window { w, x, y }
+    }
+
+    /// Where a camera that turned its corners sharply would be.
+    fn along(&self, run: &[Key], seconds: f64) -> Window {
+        if run.len() < 2 {
+            return run[0].at;
+        }
+        let leg = (1..run.len() - 1).find(|to| seconds < run[*to].t);
+        let to = leg.unwrap_or(run.len() - 1);
+        let (a, b) = (&run[to - 1], &run[to]);
+        let there = a.at.toward(&b.at, (seconds - a.t) / (b.t - a.t));
+        if self.loose { there } else { there.inside() }
     }
 
     /// The places between two cuts inside the picture that hold at a moment.
@@ -442,8 +510,9 @@ impl Shot {
             let looks = self.looks[..self.count].iter().map(u8::to_string);
             format!(":{}/{}", self.parts, looks.collect::<Vec<_>>().join("-"))
         };
+        let loose = if self.loose { ":loose" } else { "" };
         format!(
-            "{}:{}:{:.3}:{x:.4}/{y:.4}{looks}",
+            "{}:{}:{:.3}:{x:.4}/{y:.4}{looks}{loose}",
             self.kind.as_str(),
             keys.join(","),
             self.soft
@@ -454,17 +523,6 @@ impl Shot {
 /// Two places at one moment.
 fn is_a_cut(two: &[Key]) -> bool {
     two[1].t <= two[0].t
-}
-
-/// Where a camera that turned its corners sharply would be.
-fn along(run: &[Key], seconds: f64) -> Window {
-    if run.len() < 2 {
-        return run[0].at;
-    }
-    let leg = (1..run.len() - 1).find(|to| seconds < run[*to].t);
-    let to = leg.unwrap_or(run.len() - 1);
-    let (a, b) = (&run[to - 1], &run[to]);
-    a.at.toward(&b.at, (seconds - a.t) / (b.t - a.t)).inside()
 }
 
 /// A piece of a line as it is said: a word, as a rule.
@@ -586,6 +644,16 @@ pub fn estimated_seconds(narration: Option<&str>) -> f64 {
     } else {
         4.0
     }
+}
+
+/// When a line says the word at byte `at`, as a share of its length.
+#[must_use]
+pub fn when_said(narration: &str, at: usize) -> f64 {
+    let (pieces, seconds) = said(narration);
+    let piece = pieces
+        .partition_point(|piece| piece.from <= at)
+        .checked_sub(1);
+    piece.map_or(0.0, |piece| pieces[piece].begins / seconds)
 }
 
 /// Where a line turns toward something, as a share of its length: *"He opened
@@ -1077,5 +1145,85 @@ mod tests {
                 share: 1.0
             }
         );
+    }
+
+    /// D-259. A quick slide waits for the caption that changes with it; a slow
+    /// move does not, nor does one that would leave no time to look.
+    #[test]
+    fn a_quick_move_begins_with_the_words_and_a_slow_one_as_it_was() {
+        let to = |x: f64| Window { w: 0.8, x, y: 0.5 };
+        let slides = |leaves: f64, takes: f64| {
+            let keys = [
+                Key {
+                    t: 0.0,
+                    at: to(0.4),
+                },
+                Key {
+                    t: leaves,
+                    at: to(0.4),
+                },
+                Key {
+                    t: leaves + takes,
+                    at: to(0.6),
+                },
+                Key {
+                    t: 5.0,
+                    at: to(0.6),
+                },
+            ];
+            Shot::new(ShotKind::Page, &keys, 0.2)
+        };
+        let quick = slides(2.1, 0.3);
+        // It is seen to begin at 2.0, when the softness reaches it.
+        let leaves = |shot: &Shot| (shot.keys()[1].t, shot.keys()[2].t);
+        let near = |shot: Shot, a: f64| {
+            let (from, until) = leaves(&shot);
+            (from - a).abs() < 1e-9 && (until - a - 0.3).abs() < 1e-9
+        };
+        assert!(near(quick.begun_at(&[0.0, 1.8, 3.1], 0.35), 1.9));
+        assert!(near(quick.begun_at(&[2.3], 0.35), 2.4));
+        assert_eq!(quick.begun_at(&[0.0, 1.2, 3.1], 0.35), quick);
+        assert_eq!(quick.begun_at(&[], 0.35), quick);
+        let slow = slides(1.0, 2.0);
+        assert_eq!(slow.begun_at(&[1.1], 0.35), slow);
+        let late = slides(4.2, 0.3);
+        assert_eq!(late.begun_at(&[4.35], 0.35), late, "no time to look at it");
+        assert_eq!(quick.begun_at(&[2.3], 0.35).seconds(), 5.0);
+    }
+
+    /// D-259. Only a loose shot looks past the edge of the canvas, and it is not
+    /// the same shot in a segment's key.
+    #[test]
+    fn only_a_loose_shot_goes_past_the_edge() {
+        let past = Window {
+            w: 1.0,
+            x: 0.58,
+            y: 0.5,
+        };
+        let keys = [
+            Key {
+                t: 0.0,
+                at: Window::WHOLE,
+            },
+            Key { t: 2.0, at: past },
+        ];
+        let held = Shot::new(ShotKind::Page, &keys, 0.0);
+        assert!((held.at(2.0).x - 0.5).abs() < 1e-9);
+        assert!((held.loose().at(2.0).x - 0.58).abs() < 1e-9);
+        assert_eq!(
+            held.loose().descriptor(),
+            format!("{}:loose", held.descriptor())
+        );
+        assert!(held.loose().lasting(4.0).is_loose());
+    }
+
+    /// D-259. A word is said after what is before it.
+    #[test]
+    fn a_word_is_said_at_its_place_in_the_line() {
+        let line = "She put the lamp down. Then the boiler exploded.";
+        assert!(when_said(line, 0) < 0.05);
+        let at = when_said(line, line.find("exploded").expect("there"));
+        assert!((0.6..0.95).contains(&at), "{at}");
+        assert_eq!(when_said("", 0), 0.0);
     }
 }

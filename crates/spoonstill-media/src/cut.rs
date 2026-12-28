@@ -38,6 +38,14 @@ const LOST_FOCUS: f64 = 0.012;
 /// further from the next one it comes out.
 const THROUGH: (f64, f64) = (1.55, 1.18);
 
+/// How far apart the two pictures of a glide are, as a share of the frame's
+/// width, and how soon it slows down (D-259).
+const GLIDES: f64 = 0.5625;
+const SETTLES: f64 = 3.65;
+
+/// How much of coming out of black is black.
+const BLACK: f64 = 0.21;
+
 /// How soft the edges of the circle and of the ink are: as a share of the
 /// frame's width, and of the way across it.
 const CIRCLE_EDGE: f64 = 0.05;
@@ -121,6 +129,12 @@ impl Cut {
             Transition::FadeIn => {
                 own.frame(seconds, out, scratch);
                 return dim(size, out, 1.0, smooth(p) as f32);
+            }
+            Transition::Dawn => {
+                own.frame(seconds, out, scratch);
+                let gone = f64::from(at) / f64::from(self.frames);
+                let light = smooth(((gone - BLACK) / (1.0 - BLACK)).max(0.0));
+                return dim(size, out, 1.0, light as f32);
             }
             Transition::Flash => {
                 own.frame(seconds, out, scratch);
@@ -255,6 +269,7 @@ impl Cut {
                     Move::of(moves, p, 0.5 * f64::from(step)),
                 );
             }
+            Transition::Glide => glide(size, 1.0 - (1.0 - p).powf(SETTLES), (one, two), out),
             Transition::Ink(_) => {
                 let reach = p as f32 * (1.0 + INK_EDGE);
                 light(size, one, two, out, |y, row| {
@@ -264,7 +279,65 @@ impl Cut {
                     }
                 });
             }
-            Transition::FadeIn | Transition::Flash | Transition::Through | Transition::Iris => {}
+            Transition::FadeIn
+            | Transition::Flash
+            | Transition::Dawn
+            | Transition::Through
+            | Transition::Iris => {}
+        }
+    }
+}
+
+/// Both pictures going left together, `p` of the way there, the second coming
+/// through the first as it does. Where only one of them is, it is all there is.
+fn glide(size: (usize, usize), p: f64, (one, two): (&[u8], &[u8]), out: &mut [u8]) {
+    #[allow(clippy::cast_precision_loss)]
+    let wide = size.0 as f64;
+    let (gone, to_go) = (GLIDES * p * wide, GLIDES * (1.0 - p) * wide);
+    let planes = (planes(size, one).into_iter()).zip(planes(size, two));
+    for ((k, out), (one, two)) in planes_mut(size, out).into_iter().enumerate().zip(planes) {
+        let (w, per) = if k == 0 {
+            (size.0, 1.0)
+        } else {
+            (size.0 / 2, 0.5)
+        };
+        // Where in each picture a pixel of the frame is, or that it is past its
+        // edge; the same for every row.
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let find = |off: f64| -> Vec<(usize, usize, f32, f32)> {
+            let last = w - 1;
+            (0..w)
+                .map(|x| {
+                    let at = x as f64 + off * per;
+                    // How much of the pixel is on the picture.
+                    let on = ((at + 1.0).min(w as f64) - at.max(0.0)).clamp(0.0, 1.0);
+                    let at = at.clamp(0.0, last as f64);
+                    let first = at as usize;
+                    (first, (first + 1).min(last), at.fract() as f32, on as f32)
+                })
+                .collect()
+        };
+        let (left, comes) = (find(gone), find(-to_go));
+        let p = p as f32;
+        let rows = one.chunks_exact(w).zip(two.chunks_exact(w));
+        for (out, (one, two)) in out.chunks_exact_mut(w).zip(rows) {
+            let seen = |row: &[u8], at: &(usize, usize, f32, f32)| {
+                let (a, b) = (f32::from(row[at.0]), f32::from(row[at.1]));
+                a + (b - a) * at.2
+            };
+            for ((px, left), comes) in out.iter_mut().zip(&left).zip(&comes) {
+                let (one, two) = (seen(one, left), seen(two, comes));
+                // The second at `p`, but all of it where the first has left.
+                let share = comes.3 * (1.0 - left.3 * (1.0 - p));
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    *px = (one + (two - one) * share + 0.5) as u8;
+                }
+            }
         }
     }
 }
@@ -390,11 +463,19 @@ fn light(
 
 /// Take a frame toward black: `kept` of its light, `colour` of its colour on
 /// top of that.
-fn dim(size: (usize, usize), frame: &mut [u8], colour: f32, kept: f32) {
+pub(crate) fn dim(size: (usize, usize), frame: &mut [u8], colour: f32, kept: f32) {
     let [y, u, v] = planes_mut(size, frame);
     toward(y, 16.0, kept);
     toward(u, 128.0, kept * colour);
     toward(v, 128.0, kept * colour);
+}
+
+/// Take a frame toward white, `kept` of it left.
+pub(crate) fn whiten(size: (usize, usize), frame: &mut [u8], kept: f32) {
+    let [y, u, v] = planes_mut(size, frame);
+    toward(y, 235.0, kept);
+    toward(u, 128.0, kept);
+    toward(v, 128.0, kept);
 }
 
 /// Every pixel moved toward `to`, `kept` of its distance left.
@@ -1025,6 +1106,8 @@ mod tests {
             Transition::Flash,
             Transition::Through,
             Transition::Iris,
+            Transition::Glide,
+            Transition::Dawn,
         ];
         for way in WAYS {
             all.extend([
@@ -1099,10 +1182,12 @@ mod tests {
 
     /// Each begins in the scene before, ends in its own, and gets from the one
     /// to the other without a jump: not at its first frame, not at its last,
-    /// and at none between.
+    /// and at none between. A glide is left out: it sets off at its fastest, as
+    /// a plain cut does, and only its end is soft (D-259).
     #[test]
     fn every_transition_goes_from_the_one_picture_to_the_other_without_a_jump() {
-        for kind in all().into_iter().filter(|kind| kind.needs_previous()) {
+        let soft = |kind: &Transition| kind.needs_previous() && *kind != Transition::Glide;
+        for kind in all().into_iter().filter(soft) {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let frames = (kind.seconds() * 30.0).round() as u32;
             let own = slope(SIZE);
@@ -1555,5 +1640,91 @@ mod tests {
             assert_eq!(cut.is_none(), kind.needs_previous(), "{kind:?}");
             assert!(Cut::new(kind, 0, Some(hills(SIZE)), &own, 1).is_none());
         }
+    }
+
+    /// D-259. A glide is one move: each picture goes left by its own amount, the
+    /// second is over the first by as much as it has come, and past the end of
+    /// the first there is nothing but the second.
+    #[test]
+    fn a_glide_carries_both_pictures_the_same_way() {
+        // A dark picture and a bright one, each with a bar down it.
+        let bar = |at: usize, of: u8, under: u8| {
+            held(
+                SIZE,
+                move |x, _| if x.abs_diff(at) < 5 { of } else { under },
+                (128, 128),
+            )
+        };
+        let own = bar(160, 230, 120);
+        let film = drawn(Transition::Glide, 10, bar(160, 20, 60), &own);
+        let (mut left, mut came) = (Vec::new(), Vec::new());
+        for frame in &film {
+            let row = &frame[..SIZE.0];
+            assert!(luma(frame, SIZE).chunks(SIZE.0).all(|other| other == row));
+            // The middle of a bar is where the row is furthest from what is on
+            // both sides of it.
+            let edge = |x: &usize| {
+                let side = f64::from(row[x - 9]) + f64::from(row[x + 9]);
+                f64::from(row[*x]) - side / 2.0
+            };
+            let light = (12..SIZE.0 - 12).max_by(|a, b| edge(a).total_cmp(&edge(b)));
+            let light = light.expect("a row");
+            came.push(light - 4);
+            // The dark one is ahead of it, until it has gone under.
+            let dark = (24..light - 24).min_by(|a, b| edge(a).total_cmp(&edge(b)));
+            left.extend(dark.filter(|x| edge(x) < -12.0).map(|x| x + 4));
+        }
+        assert!(left.len() >= 3, "{left:?} {came:?}");
+        // By then it has gone past the edge of the frame.
+        left.truncate(3);
+        for bars in [&left, &came] {
+            assert!(bars.windows(2).all(|two| two[1] <= two[0]), "{bars:?}");
+        }
+        // Both by as much, 0.5625 of the frame apart.
+        for (dark, light) in left.iter().zip(&came) {
+            assert!((light - dark).abs_diff(180) <= 2, "{left:?} {came:?}");
+        }
+        let rests = *came.last().expect("some");
+        assert!(rests.abs_diff(160) <= 1, "it comes to rest at {rests}");
+        let steps: Vec<usize> = came.windows(2).map(|two| two[0] - two[1]).collect();
+        assert!(
+            steps.windows(2).all(|two| two[1] <= two[0]),
+            "slower and slower"
+        );
+        // The right of the frame, where the first has left, is all the second.
+        let middle = &film[4][SIZE.0 - 30..SIZE.0];
+        assert!(middle.iter().all(|px| px.abs_diff(120) <= 2), "{middle:?}");
+    }
+
+    /// D-259. Out of black: nothing for four frames, then the picture, and more
+    /// of it in every frame.
+    #[test]
+    fn dawn_is_black_and_then_light() {
+        let own = slope(SIZE);
+        let film = drawn(Transition::Dawn, 19, hills(SIZE), &own);
+        let light: Vec<f64> = film.iter().map(|frame| mean(luma(frame, SIZE))).collect();
+        for (at, light) in light.iter().take(4).enumerate() {
+            assert!((light - 16.0).abs() < 0.6, "frame {at}: {light}");
+        }
+        assert!(
+            light[4..].windows(2).all(|two| two[1] > two[0]),
+            "{light:?}"
+        );
+        let whole = mean(luma(&plain(&own, 0.0), SIZE));
+        assert!(light[18] > 0.95 * whole, "{} of {whole}", light[18]);
+        assert!(light.windows(2).all(|two| two[1] - two[0] < 0.2 * whole));
+    }
+
+    /// D-259. White is white, whatever the colour was, and none of it is none.
+    #[test]
+    fn whitening_ends_in_white() {
+        let own = slope(SIZE);
+        let plain = plain(&own, 0.0);
+        let mut frame = plain.clone();
+        whiten(SIZE, &mut frame, 1.0);
+        assert_eq!(frame, plain);
+        whiten(SIZE, &mut frame, 0.0);
+        let (luma, colour) = frame.split_at(SIZE.0 * SIZE.1);
+        assert!(luma.iter().all(|px| *px == 235) && colour.iter().all(|px| *px == 128));
     }
 }

@@ -25,6 +25,8 @@
 //! the English line says about time, movement and force, against what these say
 //! of its Hindi.
 
+use crate::shock::Jolt;
+
 /// Whether a character is written in Devanagari, signs included. The danda and
 /// the double danda are punctuation, and are not.
 const fn is_letter(c: char) -> bool {
@@ -63,10 +65,15 @@ fn fold(word: &str) -> String {
 /// `char::is_alphanumeric` cannot be used for this: a virama or a nukta is
 /// neither, so splitting on it cuts *"चिल्लाया"* into *"चिल"* and *"लाया"*.
 fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !(is_letter(c) || matches!(c, '\u{200C}' | '\u{200D}')))
-        .map(fold)
-        .filter(|w| !w.is_empty())
-        .collect()
+    placed(text).map(|(_, word)| word).collect()
+}
+
+/// The same, each with the byte it begins at.
+fn placed(text: &str) -> impl Iterator<Item = (usize, String)> {
+    let own = |c: char| is_letter(c) || matches!(c, '\u{200C}' | '\u{200D}');
+    text.split(move |c: char| !own(c))
+        .map(|word| (word.as_ptr() as usize - text.as_ptr() as usize, fold(word)))
+        .filter(|(_, word)| !word.is_empty())
 }
 
 /// The words of a line, and whether somebody is saying each of them. A single
@@ -894,6 +901,107 @@ pub fn blow_at(text: &str) -> Option<f64> {
     Some(share)
 }
 
+/// How a line opens that is somewhere else at the same time.
+const MEANWHILE: [&[&str]; 6] = [
+    &["इस", "बीच"],
+    &["इसी", "बीच"],
+    &["उधर"],
+    &["दूसरी", "ओर"],
+    &["दूसरी", "तरफ"],
+    &["वहीं", "दूसरी"],
+];
+
+/// Whether a line opens by saying that the story is somewhere else (D-259):
+/// *"इस बीच"*, *"उधर"*, *"दूसरी ओर"*.
+#[must_use]
+pub fn opens_elsewhere(text: &str) -> bool {
+    let words = read(first_sentence(text));
+    let opens = |own: &&[&str]| {
+        let own = own.iter();
+        words.len() > own.len()
+            && words
+                .iter()
+                .zip(own)
+                .all(|((w, quoted), o)| !quoted && w == o)
+    };
+    MEANWHILE.iter().any(opens)
+}
+
+/// All of a sudden, when a clause opens with it.
+const SUDDENLY: [&str; 3] = ["अचानक", "एकाएक", "यकायक"];
+/// What somebody does who is struck by something, by how it begins.
+const STARTLED: [&str; 3] = ["चौंक", "ठिठक", "सहम"];
+/// And who is afraid, or shouts.
+const SHAKEN: [&str; 6] = ["कांप", "थरथरा", "चीख", "चिल्ला", "दहाड", "घबरा"];
+/// What goes off.
+const GOES_OFF: [&str; 3] = ["धमाका", "धमाके", "विस्फोट"];
+/// What lightning does.
+const LIGHTNING: [&str; 6] = ["गिरी", "कडकी", "चमकी", "कौंध", "कौंधी", "टूटी"];
+/// Exclamations that nobody jumps at.
+const CIVIL: [&str; 11] = [
+    "हां",
+    "जी",
+    "धन्यवाद",
+    "शुक्रिया",
+    "नमस्ते",
+    "ठीक",
+    "अच्छा",
+    "वाह",
+    "बधाई",
+    "बिल्कुल",
+    "सही",
+];
+
+/// What makes a viewer jump in a Hindi line, and the byte it is said at, for the
+/// Story camera (D-259, [`crate::shock`]).
+pub(crate) fn jolt_at(text: &str) -> Option<(usize, Jolt)> {
+    let words: Vec<(usize, String)> = placed(text).collect();
+    let is = |at: usize, own: &[&str]| {
+        (words.get(at)).is_some_and(|(_, word)| own.contains(&word.as_str()))
+    };
+    let shout = |(at, _): &(usize, String)| {
+        let sentence = first_sentence(&text[*at..]);
+        let said = self::words(sentence);
+        let loud = text[at + sentence.len()..].starts_with('!');
+        loud && said.len() <= 2 && !said.iter().any(|word| CIVIL.contains(&word.as_str()))
+    };
+    if words.first().is_some_and(shout) {
+        let struck = is(0, &STRUCK);
+        return Some((words[0].0, if struck { Jolt::Flash } else { Jolt::Bounce }));
+    }
+    if (words.iter()).any(|(_, w)| NOT_SO.contains(&w.as_str()) || is_to_come(w)) {
+        return None;
+    }
+    // Who is saying it, word by word, so that talk of a thing is not the thing.
+    let quoted: Vec<bool> = read(text).into_iter().map(|(_, quoted)| quoted).collect();
+    (0..words.len()).find_map(|at| {
+        let (byte, word) = &words[at];
+        if quoted.get(at).copied().unwrap_or(false) {
+            return None;
+        }
+        let begins = |own: &[&str]| own.iter().any(|own| word.starts_with(own));
+        let opens = at == 0
+            || text[..*byte]
+                .trim_end()
+                .ends_with([',', '\u{0964}', '.', '!', '?']);
+        let near = |own: &[&str]| (at + 1..=at + 3).any(|k| is(k, own));
+        let jolt = if is(at, &GOES_OFF) || (word == "बिजली" && near(&LIGHTNING)) {
+            Jolt::Flash
+        } else if (is(at, &SUDDENLY) && opens)
+            || begins(&STARTLED)
+            || (word == "सन्न" && is(at + 1, &["रह"]))
+            || (["धडकन", "धडकनें", "दिल"].contains(&word.as_str()) && near(&["रुक", "थम", "बैठ"]))
+        {
+            Jolt::Land
+        } else if begins(&SHAKEN) || BLOWS.contains(&word.as_str()) {
+            Jolt::Shake
+        } else {
+            return None;
+        };
+        Some((*byte, jolt))
+    })
+}
+
 /// Quiet, slowness, sleep and remembering.
 const CALM: [&str; 17] = [
     "धीरे",
@@ -930,7 +1038,7 @@ mod tests {
     /// chandrabindu in it could never match anything.
     #[test]
     fn every_entry_is_written_the_way_words_are_compared() {
-        let lists: [&[&str]; 13] = [
+        let lists: [&[&str]; 20] = [
             &OPENERS,
             &LEADS,
             &LEANS,
@@ -943,6 +1051,24 @@ mod tests {
             &BLOW_STARTS,
             &NOT_SO,
             &CALM,
+            &SUDDENLY,
+            &STARTLED,
+            &SHAKEN,
+            &GOES_OFF,
+            &LIGHTNING,
+            &CIVIL,
+            &[
+                "इस",
+                "इसी",
+                "दूसरी",
+                "ओर",
+                "तरफ",
+                "वहीं",
+                "बिजली",
+                "सन्न",
+                "धडकन",
+                "दिल",
+            ],
             &["बाद", "अगली", "बीच", "उधर", "पहले", "होगी"],
         ];
         for list in lists {
@@ -1119,5 +1245,36 @@ mod tests {
         assert!(leads("और") && leads("\"एक") && !leads("कमरा"));
         assert!(!leads("और,"), "punctuation ends it");
         assert!(opens_clause("\"लेकिन") && !opens_clause("कमरा"));
+    }
+
+    /// D-259. What makes a viewer jump, and a change of place, in Hindi; and the
+    /// same words where it has not happened or somebody only says it.
+    #[test]
+    fn a_hindi_line_jolts_and_moves_elsewhere_as_an_english_one_does() {
+        for (line, wanted, at) in [
+            ("घाट पर धमाका हुआ।", Jolt::Flash, "धमाका"),
+            ("पेड़ पर बिजली गिरी।", Jolt::Flash, "बिजली"),
+            ("अचानक दीया बुझ गया।", Jolt::Land, "अचानक"),
+            ("वह चौंक गया।", Jolt::Land, "चौंक"),
+            ("नाविक डर से कांपने लगा।", Jolt::Shake, "कांपने"),
+            ("रुको! नाव मत खोलो।", Jolt::Bounce, "रुको"),
+        ] {
+            let (byte, jolt) = jolt_at(line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(jolt, wanted, "{line}");
+            assert!(line[byte..].starts_with(at), "{line}: at {byte}");
+        }
+        for line in [
+            "बूढ़े ने नदी को देखा और टोपी उठाई।",
+            "धन्यवाद! रोटी अच्छी है।",
+            "\"धमाका हुआ,\" उसने कहा।",
+            "The boiler exploded.",
+            "",
+        ] {
+            assert_eq!(jolt_at(line), None, "{line}");
+        }
+        assert!(opens_elsewhere("इस बीच, नाव टापू पर पहुंच गई।"));
+        assert!(opens_elsewhere("उधर, कुत्ते जाग गए।"));
+        assert!(!opens_elsewhere("नाव टापू पर पहुंच गई।"));
+        assert!(!opens_elsewhere("इस नाव में पानी है।"));
     }
 }

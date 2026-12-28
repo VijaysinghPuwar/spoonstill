@@ -24,7 +24,7 @@ const WIDTH: u32 = 640;
 const ROW: u32 = 20;
 
 /// Every transition there is, each that goes somewhere going one way.
-const ALL: [Transition; 13] = [
+const ALL: [Transition; 15] = [
     Transition::FadeIn,
     Transition::Dissolve,
     Transition::Linger,
@@ -38,6 +38,8 @@ const ALL: [Transition; 13] = [
     Transition::Ink(Way::Down),
     Transition::Through,
     Transition::Iris,
+    Transition::Glide,
+    Transition::Dawn,
 ];
 
 /// Every FFmpeg command a render ran.
@@ -293,7 +295,9 @@ fn a_transition_begins_where_the_scene_before_stopped() {
     let last = &before[before.len() - 1];
     let usual = apart(&before[before.len() - 2], last);
     let plain = make(&scene(&two, pull, living(&two_depth, &pull), "plain"));
-    for kind in ALL.into_iter().filter(|kind| kind.needs_previous()) {
+    // A glide sets off at its fastest, so its first frame is a step (D-259).
+    let soft = |kind: &Transition| kind.needs_previous() && *kind != Transition::Glide;
+    for kind in ALL.into_iter().filter(soft) {
         let mut next = scene(&two, pull, living(&two_depth, &pull), kind.as_str());
         next.transition = Some(TransitionIn {
             kind,

@@ -112,7 +112,7 @@ let chosenFit = null;
 // (D-220). Null means "whatever `project.yaml` says", like everything above.
 let chosenProvider = null;
 let chosenCamera = null;
-// D-255: what the pictures are, for the Recap camera. Null is the project's own.
+// D-255: what the pictures are, for a camera that is planned. Null is the project's own.
 let chosenArtwork = null;
 // D-225, D-226: living pictures (on unless turned off) and how fast the lines
 // are read (1 is the voice's own pace). Overrides for the next render.
@@ -256,7 +256,7 @@ function drawSpeed() {
 }
 
 // D-226. The voices on this computer, offered in a dialog when they are
-// missing — or, under the Recap camera, when they lack the models that look at
+// missing — or, under a camera that is planned, when they lack the models that look at
 // the pictures. Asked once a session unless the operator chose "On this
 // computer" themselves.
 let kitOffered = false;
@@ -320,8 +320,7 @@ async function offerKit(chosen) {
   } catch {
     return;
   }
-  const recap = (chosenCamera ?? project?.camera) === "recap";
-  if (kit.ready && (kit.complete || !recap)) return;
+  if (kit.ready && (kit.complete || effectiveCamera() === "classic")) return;
   if (kitOffered && !chosen) return;
   kitOffered = true;
   el("kit-title").textContent = kit.ready
@@ -332,7 +331,7 @@ async function offerKit(chosen) {
       "(about 190 MB, once): the camera then finds the people and the thought bubbles in " +
       "each picture, and near and far move apart."
     : "Kokoro's voices — Atlas, Kai, Nova and twelve more — run on this computer, " +
-      "with no account and no internet once installed. The same install lets the Recap " +
+      "with no account and no internet once installed. The same install lets the " +
       "camera find the people and the thought bubbles in each picture, and move near and " +
       "far apart. About 850 MB, once; a few minutes.";
   el("kit-doing").textContent = "";
@@ -2280,6 +2279,18 @@ const ARTWORK = {
   manga: "Manga pages — read right to left",
 };
 
+// What each camera is called in the menu, and what it does: "Recap" alone says
+// nothing until it has been chosen and its sentence appears below.
+const CAMERA = {
+  classic: "Classic — an even zoom or pan",
+  recap: "Recap — a camera that follows the picture and the story",
+  story: "Story — a slow push, and an effect only where something happens",
+};
+
+function effectiveCamera() {
+  return chosenCamera ?? project?.camera ?? "classic";
+}
+
 // The project's own camera, or this run's, and what it does in a sentence.
 function drawCamera() {
   if (!cameras || !artworks || !project) return;
@@ -2288,20 +2299,16 @@ function drawCamera() {
   for (const choice of cameras) {
     const option = document.createElement("option");
     option.value = choice.id;
-    // What it does, in the menu itself: "Recap" alone says nothing until it
-    // has been chosen and its sentence appears below.
-    const what = choice.id === "recap"
-      ? "Recap — a camera that follows the picture and the story"
-      : "Classic — an even zoom or pan";
+    const what = CAMERA[choice.id] ?? choice.id;
     option.textContent = choice.id === project.camera ? `${what} (the project's own)` : what;
     select.appendChild(option);
   }
-  const current = chosenCamera ?? project.camera;
+  const current = effectiveCamera();
   select.value = current;
   el("out-camera-note").textContent =
     cameras.find((choice) => choice.id === current)?.description ?? "";
-  // Only the Recap camera goes from panel to panel (D-255).
-  el("out-artwork-row").hidden = current !== "recap";
+  // The Classic camera does not go from panel to panel (D-255).
+  el("out-artwork-row").hidden = current === "classic";
   const pictures = el("out-artwork");
   pictures.innerHTML = "";
   for (const choice of artworks) {
@@ -2317,9 +2324,20 @@ function drawCamera() {
   // Living pictures belong to the Recap camera (D-225).
   el("out-living-row").hidden = current !== "recap";
   el("out-living").checked = chosenLiving;
-  // And so do transitions (D-254).
-  el("out-transitions-row").hidden = current !== "recap";
+  // Transitions belong to it and to the Story camera, whose effects they are
+  // (D-254, D-259).
+  el("out-transitions-row").hidden = current === "classic";
   el("out-transitions").checked = chosenTransitions;
+  el("out-transitions-said").textContent = current === "story"
+    ? "Effects — a slide to another place, a flash, a shake, where the story gives a reason"
+    : "Transitions — some scenes flow into the next, where the story or the camera gives a reason";
+}
+
+// The Story camera and the dialogue subtitles were made for each other (D-259),
+// and are chosen on two screens.
+function drawPair() {
+  el("out-pair").hidden =
+    effectiveCamera() !== "story" || (subtitlesOn() && effectiveTheme() === "dialogue");
 }
 
 function effectiveArtwork() {
@@ -2493,17 +2511,18 @@ function lookText() {
   if (!project) return "\u2014";
   // Short enough for the rail: the look's own name says it is subtitles.
   const subtitles = subtitlesOn() ? effectiveTheme() : "no subtitles";
-  const recap = (chosenCamera ?? project.camera) === "recap";
+  const camera = effectiveCamera();
   // Which way pages are read is said wherever it was chosen: it is the one
   // answer that makes a film wrong rather than plain (D-255).
-  const kind = recap && effectiveArtwork() !== "auto" ? ` \u00b7 ${effectiveArtwork()}` : "";
-  return `${subtitles} \u00b7 ${recap ? "Recap camera" : "Classic camera"}${kind}`;
+  const kind = camera !== "classic" && effectiveArtwork() !== "auto" ? ` \u00b7 ${effectiveArtwork()}` : "";
+  return `${subtitles} \u00b7 ${CAMERA[camera]?.split(" ")[0] ?? camera} camera${kind}`;
 }
 
 function drawLook() {
   const text = lookText();
   el("rail-look").textContent = text;
   if (!rendering) el("r-look").textContent = text;
+  drawPair();
 }
 
 // What the next render will make, drawn when the Render screen opens rather
@@ -2574,7 +2593,7 @@ function restoreChoices() {
     if (typeof saved.chosenCamera === "string") chosenCamera = saved.chosenCamera;
     // D-226. A project that never chose opens on the Recap camera — the
     // reference's look — rather than the plain one it was made under.
-    else if (project.camera !== "recap") chosenCamera = "recap";
+    else if (project.camera === "classic") chosenCamera = "recap";
     if (typeof saved.chosenArtwork === "string" && saved.chosenArtwork in ARTWORK) {
       chosenArtwork = saved.chosenArtwork;
     }
@@ -3926,6 +3945,11 @@ el("out-aspect").addEventListener("change", chooseFormat);
 el("out-size").addEventListener("change", chooseFormat);
 el("out-fit").addEventListener("change", chooseFormat);
 el("out-camera").addEventListener("change", chooseCamera);
+el("out-pair").addEventListener("click", () => {
+  chooseTheme("dialogue");
+  // The button is gone now, and with it where the keyboard was.
+  el("out-camera").focus();
+});
 el("out-artwork").addEventListener("change", chooseArtwork);
 
 // One step to the next, in the rail's order: the screens are a sequence as
@@ -4094,10 +4118,15 @@ async function drawPreview() {
   const token = ++previewToken;
   previewMotion = null;
   drawPlay();
+  const lines = (project?.scenes ?? []).map((s) => s.caption).filter(Boolean);
+  // The look that shows who is talking is shown on a line where somebody does.
+  const spoken = effectiveTheme() === "dialogue"
+    ? lines.find((line) => /["\u201c\u00ab].+["\u201d\u00bb]/.test(line))
+    : undefined;
   const asked = {
     // With nothing typed, the film's own first words: a Hindi project was
     // shown its subtitles in English (D-236).
-    text: el("subs-text").value.trim() || (project?.scenes.find((s) => s.caption)?.caption ?? ""),
+    text: el("subs-text").value.trim() || (spoken ?? lines[0] ?? ""),
     // Empty means "no subtitles" — the bare frame, which is what that row
     // actually produces. A preview showing a caption under a header reading
     // "Nothing is burned into the picture" contradicts itself.

@@ -101,6 +101,12 @@ pub enum Transition {
     Through,
     /// The next one opens out of a place in the last.
     Iris,
+    /// Both go across together, quickly and then slowly, the next one coming
+    /// through as it does: the Story camera's change of place (D-259).
+    Glide,
+    /// Out of black, after a scene that ended on it: the Story camera's change
+    /// of day (D-259).
+    Dawn,
 }
 
 impl Transition {
@@ -121,6 +127,8 @@ impl Transition {
             Transition::Ink(_) => "ink",
             Transition::Through => "through",
             Transition::Iris => "iris",
+            Transition::Glide => "glide",
+            Transition::Dawn => "dawn",
         }
     }
 
@@ -152,13 +160,20 @@ impl Transition {
             Transition::Cover(_) => 0.72,
             Transition::Through => 0.70,
             Transition::Iris => 0.80,
+            // Ten frames of 30, and four of black and fifteen of light: as the
+            // film they were measured on has them.
+            Transition::Glide => 0.334,
+            Transition::Dawn => 0.634,
         }
     }
 
     /// Whether the scene before is drawn on under it.
     #[must_use]
     pub const fn needs_previous(self) -> bool {
-        !matches!(self, Transition::FadeIn | Transition::Flash)
+        !matches!(
+            self,
+            Transition::FadeIn | Transition::Flash | Transition::Dawn
+        )
     }
 
     /// Whether it is seen as an effect rather than as a change of picture.

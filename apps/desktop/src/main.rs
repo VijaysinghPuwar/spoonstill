@@ -216,7 +216,7 @@ struct ProjectView {
     subtitle_placement: String,
     /// Whether `project.yaml` asks for a `.srt` beside the film (D-214).
     subtitle_file: bool,
-    /// Which camera it names (D-220): `classic` or `recap`.
+    /// Which camera it names (D-220, D-259): `classic`, `recap` or `story`.
     camera: String,
     /// What it says its pictures are (D-255): `auto`, `landscape`, `manhwa` or
     /// `manga`.
@@ -1553,8 +1553,8 @@ fn edited_scene(scene: &spoonstill_app::ResolvedScene) -> EditedScene {
 }
 
 /// The voices-on-this-computer kit, for the window's install prompt (D-226):
-/// whether it speaks, and whether it also has the models the Recap camera
-/// looks at pictures with (D-225, D-254).
+/// whether it speaks, and whether it also has the models the Recap and
+/// Story cameras look at pictures with (D-225, D-254).
 #[derive(Debug, Clone, Serialize)]
 struct VoiceKitView {
     ready: bool,
@@ -2328,14 +2328,15 @@ struct RenderRequest {
     /// Move the camera this way, for this run only (D-220). `None` leaves the
     /// project's own.
     camera: Option<String>,
-    /// What the pictures are under the Recap camera, for this run only (D-255).
-    /// `None` leaves the project's own.
+    /// What the pictures are under the Recap and Story cameras, for this run
+    /// only (D-255). `None` leaves the project's own.
     #[serde(default)]
     artwork: Option<String>,
     /// Living pictures under the Recap camera (D-225). `None` is on.
     #[serde(default)]
     living: Option<bool>,
-    /// Transitions under the Recap camera (D-254). `None` is on.
+    /// Transitions under the Recap camera (D-254), and the Story camera's
+    /// effects (D-259). `None` is on.
     #[serde(default)]
     transitions: Option<bool>,
     /// How fast the lines are read, 0.5 to 2.0. `None` is the voice's own pace.
@@ -2649,13 +2650,13 @@ async fn render_project_inner(
 
     // Refused here like the theme below: a name the window should never have
     // sent is a bug worth seeing (D-055).
-    let camera = match camera.filter(|c| !c.is_empty()) {
-        None => None,
-        Some(name) => Some(
-            spoonstill_core::Camera::parse(&name)
-                .ok_or_else(|| format!("{name:?} is not a camera. It is classic or recap."))?,
-        ),
-    };
+    let camera =
+        match camera.filter(|c| !c.is_empty()) {
+            None => None,
+            Some(name) => Some(spoonstill_core::Camera::parse(&name).ok_or_else(|| {
+                format!("{name:?} is not a camera. It is classic, recap or story.")
+            })?),
+        };
     let artwork = match artwork.filter(|a| !a.is_empty()) {
         None => None,
         Some(name) => Some(spoonstill_core::Artwork::parse(&name).ok_or_else(|| {

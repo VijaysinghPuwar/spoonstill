@@ -3946,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "spoonstill-app"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "csv",
  "objc2",
@@ -3962,7 +3962,7 @@ dependencies = [
 
 [[package]]
 name = "spoonstill-cli"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "clap",
  "ctrlc",
@@ -3974,11 +3974,11 @@ dependencies = [
 
 [[package]]
 name = "spoonstill-core"
-version = "0.1.42"
+version = "0.1.43"
 
 [[package]]
 name = "spoonstill-desktop"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "serde",
  "serde_json",
@@ -3993,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "spoonstill-media"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "fontdue",
  "harfrust",
@@ -4004,14 +4004,14 @@ dependencies = [
 
 [[package]]
 name = "spoonstill-state"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "spoonstill-core",
 ]
 
 [[package]]
 name = "spoonstill-tts"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "spoonstill-core",
  "spoonstill-media",

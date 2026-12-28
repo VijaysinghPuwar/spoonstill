@@ -6,7 +6,9 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::cut::Cut;
+use spoonstill_core::story::CLOSING;
+
+use crate::cut::{self, Cut};
 use crate::draw::{Drawer, Scratch, Vignette};
 
 /// How much of a frame is handed to FFmpeg at a time (D-254).
@@ -36,7 +38,10 @@ pub(crate) struct Reel {
     own: Drawer,
     /// Gone once its frames are drawn, and the picture it holds with it.
     cut: Option<Cut>,
-    vignette: Arc<Vignette>,
+    /// The Recap camera's lens; the Story camera has none.
+    vignette: Option<Arc<Vignette>>,
+    /// Whether it ends in black (D-259).
+    closes: bool,
     frames: u32,
     fps: u32,
 }
@@ -47,9 +52,20 @@ impl Reel {
         Reel {
             own,
             cut,
-            vignette: Vignette::for_size(w, h),
+            vignette: Some(Vignette::for_size(w, h)),
+            closes: false,
             frames,
             fps,
+        }
+    }
+
+    /// The same as the Story camera has it (D-259): with nothing over the
+    /// picture, and ending in black if it `closes`.
+    pub(crate) fn told(self, closes: bool) -> Reel {
+        Reel {
+            vignette: None,
+            closes,
+            ..self
         }
     }
 
@@ -75,7 +91,23 @@ impl Reel {
             Some(cut) => cut.draw(i, seconds, &self.own, out, scratch),
             None => self.own.frame(seconds, out, scratch),
         }
-        self.vignette.over(out);
+        if let Some(vignette) = &self.vignette {
+            vignette.over(out);
+        }
+        let size = self.own.size();
+        let white = self.own.white(seconds);
+        if white > 0.0 {
+            #[allow(clippy::cast_possible_truncation)]
+            cut::whiten(size, out, (1.0 - white) as f32);
+        }
+        if self.closes {
+            // The last frame is black, and what is before it on its way there.
+            let left = f64::from(self.frames - 1 - i) / f64::from(self.fps) / CLOSING;
+            if left < 1.0 {
+                #[allow(clippy::cast_possible_truncation)]
+                cut::dim(size, out, 1.0, left as f32);
+            }
+        }
     }
 
     /// Write every frame to `sink`, stopping early when `stop` says so or the
@@ -277,5 +309,77 @@ mod tests {
         assert_eq!(sink.largest, PIECE);
         // A stopped render does not wait for memory.
         assert!(give(&mut short(u32::MAX), &frame, &|| true).is_err());
+    }
+
+    /// D-259. The Story camera's lens darkens no corner; a scene that closes is
+    /// as it was until its last moments, and black in its last frame.
+    #[test]
+    fn a_story_scene_has_no_vignette_and_can_end_in_black() {
+        let story = |closes| Reel::new(shown(120), None, 30, 30).told(closes);
+        let (mut open, mut closes) = (story(false), story(true));
+        let mut recap = Reel::new(shown(120), None, 30, 30);
+        let mut scratch = Scratch::default();
+        let mut frame = |reel: &mut Reel, i| {
+            let mut out = vec![0; reel.frame_len()];
+            reel.draw(i, &mut out, &mut scratch);
+            out
+        };
+        let mean = |frame: &[u8]| {
+            let luma = &frame[..64 * 36];
+            luma.iter().map(|px| f64::from(*px)).sum::<f64>() / f64::from(64 * 36)
+        };
+        assert!(mean(&frame(&mut recap, 0)) < mean(&frame(&mut open, 0)));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let black = (CLOSING * 30.0) as u32;
+        let mut last = f64::INFINITY;
+        for i in 0..30 {
+            let (a, b) = (frame(&mut open, i), frame(&mut closes, i));
+            assert_eq!(a == b, i + black < 30, "frame {i}");
+            if i + black >= 30 {
+                assert!(mean(&b) < last, "frame {i} is darker than the one before");
+                last = mean(&b);
+            }
+        }
+        assert!((last - 16.0).abs() < 0.01, "{last}");
+    }
+
+    /// D-259. A flash is a white frame that is gone in a few; a picture that
+    /// lands begins smaller and is then where it would have been.
+    #[test]
+    fn a_beat_is_drawn_and_then_gone() {
+        use spoonstill_core::shock::Jolt;
+        use spoonstill_core::story::Beat;
+        let with = |jolt| {
+            let beat = Beat {
+                jolt,
+                at: 0.0,
+                because: "",
+            };
+            Reel::new(shown(120).with_beat(Some(beat)), None, 30, 30).told(false)
+        };
+        let mut plain = Reel::new(shown(120), None, 30, 30).told(false);
+        let mut scratch = Scratch::default();
+        for (jolt, over) in [
+            (Jolt::Flash, 5),
+            (Jolt::Land, 7),
+            (Jolt::Bounce, 12),
+            (Jolt::Shake, 27),
+        ] {
+            let mut reel = with(jolt);
+            let (mut a, mut b) = (vec![0; reel.frame_len()], vec![0; reel.frame_len()]);
+            for i in 0..30 {
+                reel.draw(i, &mut a, &mut scratch);
+                plain.draw(i, &mut b, &mut scratch);
+                if i > over {
+                    assert_eq!(a, b, "{jolt:?} is over by frame {i}");
+                }
+                if i == 1 {
+                    assert_ne!(a, b, "{jolt:?}");
+                }
+                if jolt == Jolt::Flash && i == 0 {
+                    assert!(a[..64 * 36].iter().all(|px| *px > 215));
+                }
+            }
+        }
     }
 }

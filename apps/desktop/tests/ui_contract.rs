@@ -1625,6 +1625,50 @@ fn whatever_offers_the_recap_camera_says_what_it_does_now() {
     assert!(read("index.html").contains("id=\"out-transitions\""));
 }
 
+/// D-259. Every camera is offered by name wherever a camera is chosen, and the
+/// window's menu says what each does.
+#[test]
+fn every_camera_is_offered_everywhere() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let of = |path: &str| {
+        std::fs::read_to_string(root.join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .replace("\r\n", "\n")
+    };
+    let page = read("app.js");
+    let (_, menu) = page.split_once("const CAMERA = {").expect("the menu");
+    let menu = &menu[..menu.find("};").expect("its end")];
+    let help = of("crates/spoonstill-cli/src/main.rs");
+    let (help, _) = help.split_once("camera: Option<String>").expect("--camera");
+    let help = &help[help.rfind("/// How the camera moves").expect("its help")..];
+    let readme = of("README.md");
+    let (_, chapter) = readme.split_once("\n## Camera\n").expect("a chapter");
+    let settings = of("crates/spoonstill-app/src/import/settings.rs");
+    let window = of("apps/desktop/src/main.rs");
+    let terminal = of("crates/spoonstill-cli/src/main.rs");
+    let mut names = Vec::new();
+    for camera in spoonstill_core::Camera::ALL {
+        let name = camera.as_str();
+        names.push(name);
+        assert!(menu.contains(&format!("\n  {name}: ")), "the menu: {name}");
+        assert!(help.contains(&format!("`{name}`")), "--help: {name}");
+        assert!(
+            chapter.contains(&format!("**`{name}`**")),
+            "README.md: {name}"
+        );
+    }
+    let last = names.pop().expect("a camera");
+    let either = format!("It is {} or {last}.", names.join(", "));
+    for (place, text) in [("the terminal", &terminal), ("the window", &window)] {
+        assert!(text.contains(&either), "{place} refuses without: {either}");
+    }
+    let either = format!("{} or {last}", names.join(", "));
+    assert!(
+        settings.contains(&either),
+        "project.yaml refuses without: {either}"
+    );
+}
+
 /// D-255. Everything a project's pictures can be is offered by name in the
 /// window's menu, in `still render --help` and in the README, and the page asks
 /// for the list and draws it.

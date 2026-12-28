@@ -281,11 +281,16 @@ pub enum Camera {
     /// ([`crate::living`]), and a cut with a reason to be more than a cut is a
     /// transition ([`crate::transition`]), under the reference's grade.
     Recap,
+    /// The story-channel look (D-259): every picture as it is, coming a little
+    /// closer, what does not fit gone over once, and a plain cut to the next;
+    /// and now and then, when the words call for it, one thing more
+    /// ([`crate::story`]).
+    Story,
 }
 
 impl Camera {
     /// Every camera, in the order a chooser should offer them.
-    pub const ALL: [Camera; 2] = [Camera::Classic, Camera::Recap];
+    pub const ALL: [Camera; 3] = [Camera::Classic, Camera::Recap, Camera::Story];
 
     /// The name in `project.yaml`, on the command line and in the cache key.
     #[must_use]
@@ -293,6 +298,7 @@ impl Camera {
         match self {
             Camera::Classic => "classic",
             Camera::Recap => "recap",
+            Camera::Story => "story",
         }
     }
 
@@ -306,7 +312,17 @@ impl Camera {
             Camera::Recap => {
                 "Films each picture like a scene: to a face, on to what they are thinking, from one person to another, or out to the whole room, in time with the words. It holds still on a picture that is mostly writing, and what it does changes from scene to scene."
             }
+            Camera::Story => {
+                "Tells it plainly: every picture comes slowly closer, a tall one is shown from the feet up to the face, a page slides from panel to panel, and a cut is a cut. When the story changes place, or something goes off, or somebody freezes, the picture says so. Goes with the dialogue subtitles."
+            }
         }
+    }
+
+    /// Whether spoonstill plans this camera's shots for the whole film and draws
+    /// their frames itself (D-225), rather than giving each scene a seeded move.
+    #[must_use]
+    pub const fn is_planned(self) -> bool {
+        !matches!(self, Camera::Classic)
     }
 
     /// Parse the `camera:` value or `--camera`. Case-insensitive.
@@ -514,11 +530,11 @@ impl MotionSpec {
         );
         match self.camera {
             Camera::Classic => plain,
-            Camera::Recap => {
+            Camera::Recap | Camera::Story => {
                 let shot = self
                     .shot
                     .map_or_else(String::new, |shot| format!("+shot:{}", shot.descriptor()));
-                format!("{plain}+recap{shot}")
+                format!("{plain}+{}{shot}", self.camera.as_str())
             }
         }
     }
@@ -564,7 +580,9 @@ pub fn build_filter(
     let frames = frames.max(1);
     let anchor = anchor_on_canvas(source, output, fit, motion);
     let expressions = match motion.camera {
-        Camera::Classic => {
+        // A Story scene on its own has no film to be told in, and what that
+        // camera does with most pictures is the plain one's zoom.
+        Camera::Classic | Camera::Story => {
             let p = progress_expr(frames);
             (
                 zoom_expr(motion, &p),
@@ -588,32 +606,10 @@ fn still_on_canvas(
     (width, height): (u32, u32),
     scaler: &str,
 ) -> String {
-    let mut chain = String::with_capacity(320);
-
-    // Square-pixel correction, emitted only when the source needs it. `scale`
-    // works on stored pixel dimensions and knows nothing about SAR, so an
-    // anamorphic source would otherwise be squashed by the cover-fit below.
-    // Computed here as integers rather than left to an `iw*sar` expression, so
-    // the emitted chain is fully determined by values we probed.
-    if !source.has_square_pixels() {
-        let (num, den) = source.sar();
-        let corrected = (u64::from(source.width()) * u64::from(num) / u64::from(den)).max(2);
-        // Even, because every downstream filter and the encoder assume it.
-        let corrected = corrected.div_ceil(2) * 2;
-        chain.push_str(&format!("scale={corrected}:{},", source.height()));
-    }
-
+    let mut chain = squared(source);
     // D-037: out_range=tv here, where the full-range JPEG first meets a scaler.
     let Some(panel) = source.panel(&output, fit) else {
-        chain.push_str(&format!(
-            "scale={width}:{height}:force_original_aspect_ratio=increase:out_range=tv{scaler},\
-             crop={width}:{height}"
-        ));
-        // Where it lies is said only when it is not the middle, which is what
-        // `crop` does when it is not told (D-255).
-        if let Some((left, top)) = source.off_the_middle() {
-            chain.push_str(&format!(":(iw-ow)*{left:.3}:(ih-oh)*{top:.3}"));
-        }
+        chain.push_str(&covering(source, (width, height), scaler));
         return chain;
     };
 
@@ -640,6 +636,40 @@ fn still_on_canvas(
          [pfc]scale={w}:{h}:out_range=tv{scaler},setsar=1,format=yuv420p[ppc];\
          [pgc][ppc]overlay={x}:{y}"
     ));
+    chain
+}
+
+/// The step that gives a still square pixels, if it has not got them.
+fn squared(source: SourceGeometry) -> String {
+    let mut chain = String::with_capacity(320);
+
+    // Square-pixel correction, emitted only when the source needs it. `scale`
+    // works on stored pixel dimensions and knows nothing about SAR, so an
+    // anamorphic source would otherwise be squashed by the cover-fit below.
+    // Computed here as integers rather than left to an `iw*sar` expression, so
+    // the emitted chain is fully determined by values we probed.
+    if !source.has_square_pixels() {
+        let (num, den) = source.sar();
+        let corrected = (u64::from(source.width()) * u64::from(num) / u64::from(den)).max(2);
+        // Even, because every downstream filter and the encoder assume it.
+        let corrected = corrected.div_ceil(2) * 2;
+        chain.push_str(&format!("scale={corrected}:{},", source.height()));
+    }
+
+    chain
+}
+
+/// The still scaled to cover a canvas, and what goes past it cut off (D-034).
+fn covering(source: SourceGeometry, (width, height): (u32, u32), scaler: &str) -> String {
+    let mut chain = format!(
+        "scale={width}:{height}:force_original_aspect_ratio=increase:out_range=tv{scaler},\
+         crop={width}:{height}"
+    );
+    // Where it lies is said only when it is not the middle, which is what
+    // `crop` does when it is not told (D-255).
+    if let Some((left, top)) = source.off_the_middle() {
+        chain.push_str(&format!(":(iw-ow)*{left:.3}:(ih-oh)*{top:.3}"));
+    }
     chain
 }
 
@@ -700,6 +730,30 @@ pub fn drawn_canvas_filter(
 ) -> String {
     let canvas = still_on_canvas((source, fit), output, (width, height), ":flags=lanczos");
     format!("{canvas},{GRADE},format=yuv420p")
+}
+
+/// The still a [`Camera::Story`] shot is drawn from (D-259): on its canvas as in
+/// [`drawn_canvas_filter`], its colours as they are, and with nothing around a
+/// picture that does not fill it. What is behind one is drawn on its own, since
+/// it stays where it is while the picture moves.
+#[must_use]
+pub fn picture_canvas_filter(
+    source: SourceGeometry,
+    output: OutputSpec,
+    fit: Fit,
+    width: u32,
+    height: u32,
+) -> String {
+    let squared = squared(source);
+    let Some(panel) = source.panel(&output, fit) else {
+        let covering = covering(source, (width, height), ":flags=lanczos");
+        return format!("{squared}{covering},setsar=1,format=yuv420p");
+    };
+    let (x, y, w, h) = panel.pixels(width, height);
+    format!(
+        "{squared}scale={w}:{h}:out_range=tv:flags=lanczos,setsar=1,format=yuv420p,\
+         pad={width}:{height}:{x}:{y}"
+    )
 }
 
 /// Progress through the move as an FFmpeg expression in `on`, always in `[0,1]`.
@@ -807,7 +861,7 @@ pub fn seen_at(
     p: f64,
 ) -> Area {
     let window = match motion.shot {
-        Some(shot) if motion.camera == Camera::Recap => shot.at(p * shot.seconds()),
+        Some(shot) if motion.camera.is_planned() => shot.at(p * shot.seconds()),
         // What `zoom_expr` and `axis_expr` write for FFmpeg.
         _ => {
             let (ax, ay) = anchor_on_canvas(source, output, fit, motion);

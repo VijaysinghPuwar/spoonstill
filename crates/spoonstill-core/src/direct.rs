@@ -341,7 +341,7 @@ const fn family(kind: ShotKind) -> u8 {
         ShotKind::Pull | ShotKind::Reveal | ShotKind::Context => 1,
         ShotKind::Slide | ShotKind::Drift | ShotKind::Between => 2,
         ShotKind::Tilt | ShotKind::Scroll | ShotKind::Read => 3,
-        ShotKind::Hold | ShotKind::Steady | ShotKind::Orbit => 4,
+        ShotKind::Hold | ShotKind::Steady | ShotKind::Orbit | ShotKind::Creep => 4,
         ShotKind::Bubble => 5,
         ShotKind::CutIn | ShotKind::Close => 6,
         ShotKind::Speaker => 7,
@@ -543,6 +543,62 @@ fn takes(from: &Window, to: &Window) -> f64 {
 
 const fn key(t: f64, at: Window) -> Key {
     Key { t, at }
+}
+
+/// A window on a picture laid over the drawing: all of it, as large as it
+/// may be, over where the captions are when there is room for that; and from
+/// a little further back when that is what it takes not to cut through
+/// somebody's face beside it.
+pub(crate) fn on_an_inset(aside: &Area, most: f64, heads: &[Area], panel: Option<Panel>) -> Window {
+    const FILLS: (f64, f64) = (0.92, 0.74);
+    let (wide, high) = (aside.right - aside.left, aside.height());
+    let w = (wide / FILLS.0)
+        .max(high / FILLS.1)
+        .clamp(1.0 / most.max(1.0), 1.0);
+    let (x, y) = aside.middle();
+    let mut best = (f64::INFINITY, Window::WHOLE);
+    for wider in [1.0, 1.08, 1.16, 1.25] {
+        let w = (w * wider).min(1.0);
+        for across in [0.0, -0.08, 0.08, -0.16, 0.16, -0.24, 0.24] {
+            for down in [0.09, 0.0, 0.18] {
+                let window = Window {
+                    w,
+                    x: x + across * w,
+                    y: y + down * w,
+                };
+                let window = tour::clear_of_the_blur(window.inside(), panel);
+                let cost = window.cuts(heads)
+                    + window.beheads(heads)
+                    + 20.0 * (0.999 - window.shows(aside)).max(0.0)
+                    + 0.8 * f64::abs(across)
+                    + 1.5 * f64::abs(down - 0.09)
+                    + 2.0 * f64::ln(wider);
+                if cost < best.0 - 1e-9 {
+                    best = (cost, window);
+                }
+            }
+        }
+    }
+    best.1
+}
+
+/// The same window as it is after some seconds there: closer, and with the
+/// corner of it that the small picture is nearest to where it was, so that
+/// no edge of that goes out of the frame.
+pub(crate) fn crept_into(aside: &Area, window: Window, seconds: f64) -> Window {
+    let w = crept(window, seconds).w;
+    let (x, y) = aside.middle();
+    let hold = |at: f64, of: f64| at + 0.5 * (window.w - w) * (of - at).signum();
+    let near = Window {
+        w,
+        x: hold(window.x, x),
+        y: hold(window.y, y),
+    };
+    if near.shows(aside) > 0.999 {
+        near
+    } else {
+        window
+    }
 }
 
 impl<'a> Set<'a> {
@@ -753,63 +809,6 @@ impl<'a> Set<'a> {
         self.scene.aside.is_some_and(|(aside, _)| {
             (aside.left..=aside.right).contains(&x) && (aside.top..=aside.bottom).contains(&y)
         })
-    }
-
-    /// A window on a picture laid over the drawing: all of it, as large as it
-    /// may be, over where the captions are when there is room for that; and from
-    /// a little further back when that is what it takes not to cut through
-    /// somebody's face beside it.
-    fn into(&self, aside: &Area, most: f64) -> Window {
-        const FILLS: (f64, f64) = (0.92, 0.74);
-        let (wide, high) = (aside.right - aside.left, aside.height());
-        let w = (wide / FILLS.0)
-            .max(high / FILLS.1)
-            .clamp(1.0 / most.max(1.0), 1.0);
-        let (x, y) = aside.middle();
-        let mut best = (f64::INFINITY, Window::WHOLE);
-        for wider in [1.0, 1.08, 1.16, 1.25] {
-            let w = (w * wider).min(1.0);
-            for across in [0.0, -0.08, 0.08, -0.16, 0.16, -0.24, 0.24] {
-                for down in [0.09, 0.0, 0.18] {
-                    let window = Window {
-                        w,
-                        x: x + across * w,
-                        y: y + down * w,
-                    };
-                    let window = self.clear_of_the_blur(window.inside());
-                    let heads = &self.scene.heads;
-                    let cost = window.cuts(heads)
-                        + window.beheads(heads)
-                        + 20.0 * (0.999 - window.shows(aside)).max(0.0)
-                        + 0.8 * f64::abs(across)
-                        + 1.5 * f64::abs(down - 0.09)
-                        + 2.0 * f64::ln(wider);
-                    if cost < best.0 - 1e-9 {
-                        best = (cost, window);
-                    }
-                }
-            }
-        }
-        best.1
-    }
-
-    /// The same window as it is after some seconds there: closer, and with the
-    /// corner of it that the small picture is nearest to where it was, so that
-    /// no edge of that goes out of the frame.
-    fn crept_into(aside: &Area, window: Window, seconds: f64) -> Window {
-        let w = crept(window, seconds).w;
-        let (x, y) = aside.middle();
-        let hold = |at: f64, of: f64| at + 0.5 * (window.w - w) * (of - at).signum();
-        let near = Window {
-            w,
-            x: hold(window.x, x),
-            y: hold(window.y, y),
-        };
-        if near.shows(aside) > 0.999 {
-            near
-        } else {
-            window
-        }
     }
 
     /// The pause in the line nearest to a share of the scene, or that moment
@@ -1100,7 +1099,7 @@ fn asides(set: &Set) -> Vec<Idea> {
     };
     let d = set.d;
     let whole = Window::WHOLE;
-    let there = set.into(&aside, most);
+    let there = on_an_inset(&aside, most, &set.scene.heads, set.scene.panel);
     let way = ((whole.w / there.w).ln() / IN.0)
         .max(whole.apart(&there) / IN.1)
         .max(LEAST_IN);
@@ -1117,7 +1116,7 @@ fn asides(set: &Set) -> Vec<Idea> {
         key(0.0, whole),
         key(at - way, crept(whole, at - way)),
         key(at, there),
-        key(d, Set::crept_into(&aside, there, d - at)),
+        key(d, crept_into(&aside, there, d - at)),
     ];
     let shot = |keys: &[Key]| Shot::new(ShotKind::Inset, keys, 0.5).of(aside.middle());
     let mut ideas = vec![set.of_shot(shot(&keys), 0, 1.0)];
@@ -1131,7 +1130,7 @@ fn asides(set: &Set) -> Vec<Idea> {
                 key(0.0, whole),
                 key(at - way, crept(whole, at - way)),
                 key(at, there),
-                key(leave, Set::crept_into(&aside, there, leave - at)),
+                key(leave, crept_into(&aside, there, leave - at)),
                 key(leave + back, out),
                 key(d, out.toward(&Window::WHOLE, 0.5)),
             ];

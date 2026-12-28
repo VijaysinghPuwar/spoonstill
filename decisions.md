@@ -13935,3 +13935,86 @@ three shapes and in Hindi.
 slanted. The preview's words are timed by their length, not by a voice. The words
 that matter in a line are not picked out by size or colour: nothing here knows which
 those are.
+
+### D-259 — A camera that tells the story plainly, and subtitles that show who is talking · Accepted
+
+**Asked for 2026-12-28**, with a film to make it like: *"add theme and effect like
+how this video made, make sure to analyse the entire video."*
+
+**The film was measured, all of it**: 10,500 seconds, 315,000 frames, about 2,535
+cuts, and every caption in it read. There was no sound in the file.
+
+| | |
+|---|---|
+| cuts | half of the shots are shorter than 4.0 s; 96 in 100 are plain cuts |
+| every picture | comes 1.5% closer in a second, evenly, from the first frame to the last; it never goes out again |
+| a picture that is not wide | on the middle of itself, very large and out of focus, which stays where it is while the picture moves |
+| a tall one | shown from the feet up to the face in two seconds |
+| two panels | slide by 0.16 of the frame in half a second, as the second is told |
+| a small picture on a drawing | one quick push into it |
+| the other 4 in 100 | both pictures go across together (10 frames), through black (4 frames of it and 15 of light), a white flash, a picture that drops into place, one that swells, one that shakes |
+| colour | the picture's own: no grade, no dark corners |
+| captions | one line of capitals, still; white for what is said in quotation marks and yellow for the rest; 4 words and 22 letters at the median, 1.1 s, no gap between two |
+
+What it does is little, and what makes it work is how seldom it does more. That is
+also what D-249 and D-254 learned from the author's own complaints: effects on every
+cut look like a machine made them.
+
+**`camera: story`** is a third camera, beside `classic` and `recap`, not a change to
+either. Recap films a picture as a scene; this one turns the page. All of the table
+above is in `core::story`, decided for the whole film before anything is rendered.
+
+**When it does more is decided by the line** (`core::shock`, `accent::moves_on`).
+The editor of that film chose by hand, and which cuts were chosen cannot be read off
+the words: a planner run over its captions found few of the same places. So nothing
+is imitated there. An effect has to have a reason in the line: the story is somewhere
+else, a long time has gone by, something goes off, somebody freezes, shouts or shakes.
+A strong word is not enough: *would explode*, *the lake froze*, a spell with
+*thunder* in its name and what somebody only says are none of them. The strongest
+reason in a film is given its effect first and nothing else happens within four
+scenes of it; two pictures that jump are twelve scenes apart, two fades through black
+forty. On five scripts of 139 to 575 scenes that is 3 to 6 scenes in a hundred. The
+log says which, and why. `--transitions off` leaves all of them out.
+
+**A slide and a jump wait for the caption.** A caption that changes while a picture
+slides is one change; a third of a second later it is two. When a caption changes is
+known only once the line has been spoken, so a move that was planned within 0.35 s of
+one is moved onto it then.
+
+**The same picture for two scenes goes on from where it was**, so that the cut is not
+seen.
+
+**The background is worked out once for a scene** and every frame is laid over it. A
+pixel at the picture's edge is as much picture as the picture covers of it while the
+shutter is open: without that the edge crawls, because 1.5% in a second is a third of
+a pixel a frame. It is drawn from the picture alone, so the canvas round the picture
+is filled with the picture's own edge first, or that edge would have a dark line.
+
+**`subtitles: dialogue`** is the 29th look (`core::dialogue`). It is told whose words
+are whose by the quotation marks in the script. A quoted name (*they called it "the
+long night"*) and a thought are the telling. A speech that is cut over several scenes
+has a mark only in the first and the last, so up to eight scenes on either side are
+read. A cue never has two voices in it, and *she said* between two speeches is up for
+at least 0.45 s, taken from its neighbours. The letters are Noto Sans Black, which is
+under the same licence as the other faces and is named in the notices. In Hindi it is
+Noto Sans Devanagari, as in every other look.
+
+**Nothing that is there changed.** The keys and the frames of `classic` and `recap`
+and of the 28 looks are what they were, held by a Recap key taken from the code of
+v0.1.42 and by whole films rendered by both.
+
+**In the window** a project still opens on Recap when it never chose (D-226), and one
+that names `story` opens on that. Under Story the Output screen offers the dialogue
+subtitles with one press, because the two are chosen on two screens.
+
+**Checked by** tests of each rule, on the plan and on rendered frames. Twenty-nine of the
+rules were taken out one at a time in a copy, and each time a test failed; three did
+not at first, and the tests were made to see them.
+
+And by a film of 575 scenes on 575 pictures of the author's: 88,137 frames, 41 ms from
+what was expected, made again from its cache in 26 seconds with the same bytes. A film
+that was killed 23 times on the way, over 12 rounds, came out as the one that was not.
+
+**Not done.** No depth in Story pictures: that film has none. The end of the film is a
+cut, as it is there. Nobody is told apart by voice or by name: a second speaker is
+white as well.

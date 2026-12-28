@@ -23,6 +23,7 @@ use spoonstill_core::captions::{Highlight, Pose, SubtitleSpec};
 use spoonstill_core::diagnostics::{Diagnostics, Event};
 use spoonstill_core::motion::{Camera, drawn_frames_filter};
 use spoonstill_core::shot::Shot;
+use spoonstill_core::story::Beat;
 use spoonstill_core::transition::Transition;
 use spoonstill_core::{
     Fit, MotionSpec, OutputSpec, SAMPLE_RATE, SourceGeometry, build_filter, hash, timing,
@@ -32,7 +33,7 @@ use crate::atomic::{ensure_parent, move_into_place, partial_path};
 use crate::caption::{self, Poses, WordsImage};
 use crate::command::{FfmpegCommand, Progress};
 use crate::cut::Cut;
-use crate::draw::Drawer;
+use crate::draw::{Drawer, Finish};
 use crate::error::MediaError;
 use crate::hardware::VideoEncoder;
 use crate::living::LivingShot;
@@ -127,6 +128,11 @@ pub struct SceneRequest {
     /// Where the panels of a page are on the canvas, corner by corner, in the
     /// order its shot counts them in (D-255). Empty for one drawing.
     pub panels: Vec<Vec<(f64, f64)>>,
+    /// What the picture does once in the scene, and whether the scene ends in
+    /// black: a [`Camera::Story`] scene's (D-259).
+    pub beat: Option<Beat>,
+    /// See [`SceneRequest::beat`].
+    pub closes: bool,
     /// Pre-measured source geometry, when the caller has already probed the
     /// still during project validation. `None` probes the still here.
     pub source_geometry: Option<SourceGeometry>,
@@ -185,6 +191,8 @@ impl SceneRequest {
             transition: None,
             living: None,
             panels: Vec::new(),
+            beat: None,
+            closes: false,
             source_geometry: None,
             narration_duration: None,
         }
@@ -688,7 +696,11 @@ fn render_scene_inner(
 
     // D-225, D-254: the frames of a planned shot are drawn here.
     let mut undrawn = false;
-    let planned = motion.shot.filter(|_| motion.camera == Camera::Recap);
+    let planned = motion.shot.filter(|_| motion.camera.is_planned());
+    let finish = match motion.camera {
+        Camera::Story => Finish::AsItIs,
+        Camera::Classic | Camera::Recap => Finish::Graded,
+    };
     let mut reel = match planned {
         Some(shot) => {
             let shot = shot.lasting(duration);
@@ -698,10 +710,16 @@ fn render_scene_inner(
                 shot,
                 living: request.living.as_ref(),
                 panels: &request.panels,
+                finish,
             };
             let own = own.drawer(tools, request, log, &mut undrawn)?;
-            let cut = cut_into(tools, request, &own, log, &mut undrawn);
-            Some(Reel::new(own, cut, frames, fps))
+            let own = own.with_beat(request.beat);
+            let cut = cut_into(tools, request, &own, finish, log, &mut undrawn);
+            let reel = Reel::new(own, cut, frames, fps);
+            Some(match finish {
+                Finish::AsItIs => reel.told(request.closes),
+                Finish::Graded => reel,
+            })
         }
         None => None,
     };
@@ -722,6 +740,13 @@ fn render_scene_inner(
             "transition",
             format!("{}/{}", cut.kind.as_str(), cut.frames),
         );
+    }
+    if let Some(beat) = &request.beat {
+        let what = format!("{} ({})", beat.descriptor(), beat.because);
+        resolved = resolved.with("beat", what);
+    }
+    if request.closes {
+        resolved = resolved.with("closes", "black");
     }
     log.record(
         &resolved
@@ -827,6 +852,7 @@ struct Drawn<'a> {
     shot: Shot,
     living: Option<&'a LivingShot>,
     panels: &'a [Vec<(f64, f64)>],
+    finish: Finish,
 }
 
 impl Drawn<'_> {
@@ -842,7 +868,7 @@ impl Drawn<'_> {
     ) -> Result<Drawer, MediaError> {
         let with = |living: Option<&LivingShot>| {
             twice(|| {
-                let into = (request.output, request.fit);
+                let into = (request.output, request.fit, self.finish);
                 Drawer::new(tools, self.image, self.source, into, self.shot, living)
                     .map(|drawer| drawer.with_panels(self.panels))
             })
@@ -875,6 +901,7 @@ fn cut_into(
     tools: &Tools,
     request: &SceneRequest,
     own: &Drawer,
+    finish: Finish,
     log: &dyn Diagnostics,
     undrawn: &mut bool,
 ) -> Option<Cut> {
@@ -899,6 +926,7 @@ fn cut_into(
             shot: previous.shot,
             living: previous.living.as_ref(),
             panels: &previous.panels,
+            finish,
         };
         before.drawer(tools, request, log, undrawn)
     });
@@ -1293,6 +1321,7 @@ mod tests {
             text: "The ferry left early.".to_owned(),
             words: Vec::new(),
             breaks: Vec::new(),
+            aloud: false,
         };
         let spec = SubtitleSpec {
             theme: SubtitleTheme::Classic,
@@ -1331,6 +1360,7 @@ mod tests {
                 })
                 .collect(),
             breaks: Vec::new(),
+            aloud: false,
         };
         SubtitleSpec {
             theme,
@@ -1493,6 +1523,7 @@ mod tests {
             text: words.to_owned(),
             words: words.split(' ').enumerate().map(word).collect(),
             breaks: vec![4],
+            aloud: false,
         };
         let spec = SubtitleSpec {
             theme: SubtitleTheme::Reveal,
@@ -1630,6 +1661,7 @@ mod tests {
             text: words.to_owned(),
             words: words.split(' ').enumerate().map(word).collect(),
             breaks: vec![4],
+            aloud: false,
         };
         let (mut compared, mut odd_ones_wrong) = (0, 0);
         for aspect in [Aspect::Landscape16x9, Aspect::Portrait9x16] {
